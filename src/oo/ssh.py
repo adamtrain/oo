@@ -61,7 +61,9 @@ def binary(name: str) -> str:
 def configured(env_id: str) -> bool:
     """Whether ssh knows how to reach the environment, from `ona environment ssh-config`."""
     name = host(env_id)
-    done = subprocess.run([binary("ssh"), "-G", name], capture_output=True, text=True)
+    done = subprocess.run(
+        [binary("ssh"), "-G", name], stdin=subprocess.DEVNULL, capture_output=True, text=True
+    )
     if done.returncode:
         return False
     settings = dict(line.partition(" ")[::2] for line in done.stdout.splitlines())

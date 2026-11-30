@@ -15,6 +15,7 @@ from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult, SuspendNotSupported
 from textual.binding import Binding, BindingType
+from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, RichLog, Static
@@ -32,8 +33,12 @@ from .new import NewScreen
 from .session import ClaudeScreen
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
-REFRESH = 5.0
-GITHUB_EVERY = 30.0
+REFRESH = 10.0
+GITHUB_EVERY = 60.0
+# Seconds between the keeper's own looks at whether bk needs signing in anywhere, and how old
+# the list on screen can get before it asks Ona what's running for itself.
+KEEP_EVERY = REFRESH
+STALE_AFTER = 2 * REFRESH
 
 FLAG = "▲"
 
@@ -42,6 +47,14 @@ class EnvTable(DataTable):
     """The list itself. Enter is its own key, so this is where the footer learns what it does."""
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "select_cursor", "SSH")]
+
+
+class Tended(Message):
+    """What the keeper did in a round, on its way to the screen."""
+
+    def __init__(self, kept: Kept):
+        super().__init__()
+        self.kept = kept
 
 
 class _Say:
@@ -86,8 +99,11 @@ class FleetScreen(Screen[None]):
         self.keeper.off = ops.flag_cleared(BK_TOKEN_VAR)
         self.threads: list[threading.Thread] = []
         self._home = threading.get_ident()
+        self.keeping: threading.Thread | None = None  # what keeps bk signed in, if anything is
+        self._nudge = threading.Event()  # set to have the keeper look now
+        self._leaving = threading.Event()
+        self._listed = 0.0  # when Ona last gave us the list, on the monotonic clock
         self._loading = False
-        self._tending = False
         self._answered = False  # whether Ona has ever given us the list
         self._problem = ""  # why the list couldn't be refreshed, while it can't
         self._no_gh = False
@@ -112,6 +128,13 @@ class FleetScreen(Screen[None]):
         self.show_working("Asking Ona…")
         self.reload()
         self.set_interval(REFRESH, self.reload)
+        if not self.keeper.off:
+            self.keeping = threading.Thread(target=self._keep, daemon=True)
+            self.keeping.start()
+
+    def on_unmount(self) -> None:
+        self._leaving.set()
+        self._nudge.set()
 
     # Threads: everything that waits on ona, gh, bk or ssh runs off to one side, and comes
     # back through `on_ui` to touch the screen.
@@ -203,10 +226,9 @@ class FleetScreen(Screen[None]):
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
         self.draw()
-        running = [e.id for e in envs if e.running]
-        if running and not self._tending and not self.keeper.off:
-            self._tending = True
-            self.spawn(partial(self._tend, running))
+        # Something may have started running, so the keeper looks now rather than in a while.
+        self._listed = time.monotonic()
+        self._nudge.set()
 
     def _load_failed(self, message: str, detail: str | None) -> None:
         if not self._answered:
@@ -227,16 +249,43 @@ class FleetScreen(Screen[None]):
 
     # Keeping bk signed in.
 
-    def _tend(self, running: list[str]) -> None:
-        try:
-            kept = self.keeper.tend(running, prepare=ops.ensure_ssh)
-        finally:
-            self._tending = False
-        if kept:
-            self.on_ui(self._kept, kept)
+    def _keep(self) -> None:
+        """Keep bk signed in on whatever's running, until oo closes. Runs in a thread of its own.
 
-    def _kept(self, kept: Kept) -> None:
+        It looks whenever the list is refreshed, and every KEEP_EVERY seconds regardless. It
+        never waits on the screen, so it carries on while oo has stepped aside for an SSH
+        session, when nothing on the screen is being refreshed. What it does reaches the
+        screen as a message, to be shown once the screen is back.
+        """
+        while True:
+            self._nudge.wait(KEEP_EVERY)
+            self._nudge.clear()
+            if self._leaving.is_set():
+                return
+            try:
+                running = self._running_ids()
+                kept = self.keeper.tend(running, prepare=ops.ensure_ssh) if running else None
+            except Exception as e:
+                # A bug in here shouldn't pass for bk being looked after.
+                self.post_message(Tended(Kept(problem=f"Something went wrong in oo: {e!r}")))
+                return
+            if kept and not self._leaving.is_set():
+                self.post_message(Tended(kept))
+
+    def _running_ids(self) -> list[str]:
+        """The IDs of what's running: going by the list on screen, or by Ona once that's stale."""
+        envs = self.envs
+        if time.monotonic() - self._listed > STALE_AFTER:
+            try:
+                envs = ona.list_envs(timeout=30)
+            except OnaError:
+                return []
+        return [e.id for e in envs if e.running]
+
+    @on(Tended)
+    def _kept(self, message: Tended) -> None:
         """Say what the keeper did: in the log, and in a notification when it's news."""
+        kept = message.kept
         if kept.problem:
             self.log_line(render.warning_line(f"Not keeping bk signed in. {kept.problem}"))
             return

@@ -65,7 +65,12 @@ def login(timeout: float = 60) -> Login:
         )
     try:
         done = subprocess.run(
-            [bk, "auth", "token", "--json"], capture_output=True, text=True, timeout=timeout
+            [bk, "auth", "token", "--json"],
+            # It can be asked in the background, while something else has the terminal.
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired:
         raise BuildkiteError("bk took too long to answer.") from None

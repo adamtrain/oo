@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import asyncio
+import threading
+import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 
@@ -120,12 +122,20 @@ async def settle(pilot: Pilot) -> None:
 def drive(scenario: Callable[[Pilot], Awaitable[None]], size: tuple[int, int] = (120, 40)) -> None:
     """Run the app without a terminal, and put `scenario` at the keyboard."""
 
+    keeping: list[threading.Thread] = []
+
     async def go() -> None:
         async with OoApp().run_test(size=size) as pilot:
+            if keeper := fleet(pilot).keeping:
+                keeping.append(keeper)
             await settle(pilot)
             await scenario(pilot)
 
     asyncio.run(go())
+    # The keeper stops when the app does. Nothing of it may outlive the test's fakes.
+    for keeper in keeping:
+        keeper.join(5)
+        assert not keeper.is_alive()
 
 
 def rows(pilot: Pilot) -> list[list[str]]:
@@ -340,16 +350,22 @@ def test_p_opens_the_pull_request_or_says_there_isnt_one(world):
     drive(scenario)
 
 
+async def signed_in(pilot: Pilot, world: World, count: int) -> None:
+    """Wait for the keeper, which works to its own clock, to have signed bk in `count` times."""
+    await until(pilot, lambda: len(world.signed_in) >= count, f"{count} sign-ins")
+    await pilot.pause()
+
+
 def test_keeps_bk_signed_in_on_what_runs_and_says_so(world):
     async def scenario(pilot: Pilot) -> None:
+        await signed_in(pilot, world, 2)
         assert world.signed_in == [("1111-busy", "tok-1"), ("2222-idle", "tok-1")]
+        await until(pilot, lambda: "Signed bk in on" in logged(pilot), "the log")
         assert "✓ Signed bk in on sam/busy and sam/idle expires in" in logged(pilot)
         # An environment that starts running gets the token on the next look.
-        await pilot.press("down", "down", "s")
-        await settle(pilot)
         world.envs[2] = Env.from_json(raw_env("3333-work", "sam/work", "running", active=ago()))
         fleet(pilot).reload()
-        await settle(pilot)
+        await signed_in(pilot, world, 3)
         assert world.signed_in[2:] == [("3333-work", "tok-1")]
 
     drive(scenario)
@@ -357,13 +373,57 @@ def test_keeps_bk_signed_in_on_what_runs_and_says_so(world):
 
 def test_says_when_the_token_was_renewed(world, monkeypatch):
     async def scenario(pilot: Pilot) -> None:
+        await signed_in(pilot, world, 2)
         fresh = Login("tok-2", "acme", NOW + timedelta(hours=2))
         monkeypatch.setattr(buildkite, "login", lambda: fresh)
         fleet(pilot).keeper._login = Login("tok-1", "acme", NOW - timedelta(seconds=1))
         fleet(pilot).reload()
-        await settle(pilot)
+        await signed_in(pilot, world, 4)
         assert world.signed_in[2:] == [("1111-busy", "tok-2"), ("2222-idle", "tok-2")]
+        await until(pilot, lambda: "Renewed" in logged(pilot), "the log")
         assert "✓ Renewed your Buildkite token in sam/busy and sam/idle" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_the_token_is_renewed_while_ssh_has_the_terminal(world, monkeypatch):
+    """In an SSH session the screen does nothing at all, and the keeper mustn't wait on it."""
+    monkeypatch.setattr(tui, "KEEP_EVERY", 0.02)
+    during: list[int] = []
+
+    def connect(self, env):
+        # Stands in for the session: the app's own thread is stuck here until it's over.
+        fresh = Login("tok-2", "acme", NOW + timedelta(hours=2))
+        monkeypatch.setattr(buildkite, "login", lambda: fresh)
+        self.keeper._login = Login("tok-1", "acme", NOW - timedelta(seconds=1))
+        deadline = time.monotonic() + 5
+        while len(world.signed_in) < 4 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        during.append(len(world.signed_in))
+
+    monkeypatch.setattr(FleetScreen, "connect", connect)
+
+    async def scenario(pilot: Pilot) -> None:
+        await signed_in(pilot, world, 2)
+        await pilot.press("enter")
+        assert during == [4]
+        assert world.signed_in[2:] == [("1111-busy", "tok-2"), ("2222-idle", "tok-2")]
+        # What it did while the screen was away shows up once the screen is back.
+        await until(pilot, lambda: "Renewed" in logged(pilot), "the log")
+
+    drive(scenario)
+
+
+def test_the_keeper_asks_ona_itself_once_the_list_on_screen_is_stale(world, monkeypatch):
+    async def scenario(pilot: Pilot) -> None:
+        await signed_in(pilot, world, 2)
+        # Something starts running, and the screen hasn't heard: its list is from long ago.
+        world.envs[2] = Env.from_json(raw_env("3333-work", "sam/work", "running", active=ago()))
+        fleet(pilot)._listed -= tui.STALE_AFTER + 1
+        fleet(pilot)._nudge.set()
+        await signed_in(pilot, world, 3)
+        assert world.signed_in[2:] == [("3333-work", "tok-1")]
+        assert [row[2] for row in rows(pilot)][2] == "○ stopped"
 
     drive(scenario)
 
@@ -372,23 +432,44 @@ def test_bk_can_be_left_alone(world, monkeypatch):
     monkeypatch.setenv("OO_BK_TOKEN", "0")
 
     async def scenario(pilot: Pilot) -> None:
+        assert fleet(pilot).keeping is None
         assert world.signed_in == []
 
     drive(scenario)
 
 
 def test_an_environment_without_bk_is_only_mentioned_once(world, monkeypatch):
+    tried: list[str] = []
+
     def sign_in(env_id, login):
+        tried.append(env_id)
         raise ssh.SshError("bk wouldn't sign in there.", hint="bk isn't installed there.")
 
     monkeypatch.setattr(buildkite, "sign_in", sign_in)
 
     async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: len(tried) == 2, "the first try")
+        await until(pilot, lambda: "sam/idle" in logged(pilot), "the log")
+        # Another go at the same two, as a renewed token would bring.
         fleet(pilot).keeper._refused.clear()
-        fleet(pilot).reload()
-        await settle(pilot)
+        fleet(pilot)._nudge.set()
+        await until(pilot, lambda: len(tried) == 4, "the second try")
+        await pilot.pause()
         assert logged(pilot).count("Couldn't sign bk in on sam/busy.") == 1
         assert "bk isn't installed there." in logged(pilot)
+
+    drive(scenario)
+
+
+def test_a_bug_in_the_keeper_is_said_rather_than_swallowed(world, monkeypatch):
+    def sign_in(env_id, login):
+        raise ZeroDivisionError("oops")
+
+    monkeypatch.setattr(buildkite, "sign_in", sign_in)
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: "Not keeping bk signed in" in logged(pilot), "the log")
+        assert "ZeroDivisionError" in logged(pilot)
 
     drive(scenario)
 

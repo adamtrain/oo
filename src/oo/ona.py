@@ -59,7 +59,12 @@ def error_from(message: str, output: str) -> OnaError:
 def _list(what: str, *args: str, timeout: float | None = None) -> list[dict[str, Any]]:
     try:
         done = subprocess.run(
-            [_binary(), *args, "--format", "json"], capture_output=True, text=True, timeout=timeout
+            [_binary(), *args, "--format", "json"],
+            # A list can be asked for in the background, while something else has the terminal.
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
         )
     except subprocess.TimeoutExpired as e:
         raise OnaError(f"ona took too long to list {what}.") from e

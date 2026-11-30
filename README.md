@@ -171,8 +171,8 @@ were when it stopped.
 
 ### The full-screen list
 
-`oo ui` shows the same list, full screen, and keeps it up to date: it asks Ona again every 5
-seconds and GitHub every 30. It's made to sit beside the Claude desktop app, not to replace any
+`oo ui` shows the same list, full screen, and keeps it up to date: it asks Ona again every 10
+seconds and GitHub every 60. It's made to sit beside the Claude desktop app, not to replace any
 of it. The app shows your sessions, and `oo ui` shows the environments they run in.
 
 | Key | |
@@ -203,9 +203,10 @@ narrow for that column leaves it out, and the reason shows under the list instea
 While `oo ui` is open, it also keeps `bk` signed in on every running environment. It copies
 your Buildkite CLI token to each one when it opens, to any that start running later, and to
 all of them again as soon as the token expires and `bk` on your machine has renewed it. It
-says so each time, and never asks. That's every running environment, whether or not it had a
-token before, so set `OO_BK_TOKEN=0` if you'd rather it left them alone. Without `bk` on your
-machine, it does nothing.
+says so each time, and never asks. It carries on while you're in an SSH session you started
+from the list, and tells you what it did when you come back. That's every running environment,
+whether or not it had a token before, so set `OO_BK_TOKEN=0` if you'd rather it left them
+alone. Without `bk` on your machine, it does nothing.
 
 ### Prompts
 
