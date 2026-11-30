@@ -67,11 +67,6 @@ def flag_set(var: str) -> bool:
     return os.environ.get(var, "").strip().lower() in ("1", "true", "t", "yes", "y", "on")
 
 
-def flag_cleared(var: str) -> bool:
-    """Whether a setting like $OO_BK_TOKEN has been turned off, rather than just left unset."""
-    return os.environ.get(var, "").strip().lower() in ("0", "false", "f", "no", "n", "off")
-
-
 def short(env: Env) -> str:
     """What you'd type after `oo c` to mean `env`."""
     return env.short_branch(branch_prefix())
@@ -217,7 +212,6 @@ class NewRequest:
     branch: str = ""
     gh_hosts: bool = False
     pesterchum: bool = False
-    then: str = ""  # ssh, open or claude, or nothing to stay in the list
 
 
 def _exec(

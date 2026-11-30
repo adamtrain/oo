@@ -1,14 +1,21 @@
-"""Small questions the list asks before it does something you can't take back."""
+"""The small boxes that come up over the list: a question, your settings, a group, a name."""
 
 from __future__ import annotations
 
+import shutil
 from typing import ClassVar
 
+from rich.text import Text
+from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical
 from textual.screen import ModalScreen
-from textual.widgets import Button, Label
+from textual.widgets import Button, Checkbox, Input, Label, OptionList, Static
+from textual.widgets.option_list import Option
+
+from .. import render
+from ..store import Settings
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -42,3 +49,116 @@ class ConfirmScreen(ModalScreen[bool]):
 
     def action_answer(self, yes: bool) -> None:
         self.dismiss(yes)
+
+
+class SettingsScreen(ModalScreen[Settings | None]):
+    """What oo ui does of its own accord, for you to turn on or off. It's kept on this machine."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, settings: Settings):
+        super().__init__()
+        self.settings = settings
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box"):
+            yield Label("Settings", classes="title")
+            yield Checkbox(
+                "Keep bk signed in on every running environment",
+                value=self.settings.keep_bk,
+                id="keep-bk",
+                compact=True,
+            )
+            about = (
+                "oo copies your Buildkite CLI token into each running environment, and again "
+                "whenever it runs out and bk here has renewed it."
+            )
+            if not shutil.which("bk"):
+                about += " bk isn't installed on this machine, so this does nothing until it is."
+            yield Static(about, classes="hint", markup=False)
+            with Horizontal(classes="buttons"):
+                yield Button("Save", variant="primary", id="save")
+                yield Button("Cancel", id="cancel")
+
+    @on(Button.Pressed, "#save")
+    def _save(self) -> None:
+        self.dismiss(Settings(keep_bk=self.query_one("#keep-bk", Checkbox).value))
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+# What choosing no group at all is called in the list of them.
+NONE = "none"
+
+
+class GroupScreen(ModalScreen[str | None]):
+    """Which group an environment goes in: one you have, a new one, or none.
+
+    Dismisses with the group's name, with nothing for no group, or with None if you back out.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, what: str, names: list[str], current: str | None):
+        super().__init__()
+        self.what = what
+        self.names = names
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box"):
+            yield Label(f"A group for {self.what}", classes="title", markup=False)
+            options = [
+                Option(
+                    Text.assemble((name, "bold"), ("  ✓" if name == self.current else "")),
+                    id=f"g{i}",
+                )
+                for i, name in enumerate(self.names)
+            ]
+            none = Text("No group" + ("  ✓" if not self.current else ""), style=render.FAINT)
+            yield OptionList(*options, Option(none, id=NONE), id="groups")
+            yield Input(
+                placeholder="Or type a new group's name, then Enter", id="new", compact=True
+            )
+
+    def on_mount(self) -> None:
+        # With no groups yet, the only thing to do is name one.
+        self.query_one("#new" if not self.names else "#groups").focus()
+
+    @on(OptionList.OptionSelected)
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        picked = event.option.id or NONE
+        self.dismiss("" if picked == NONE else self.names[int(picked.removeprefix("g"))])
+
+    @on(Input.Submitted)
+    def _named(self, event: Input.Submitted) -> None:
+        if event.value.strip():
+            self.dismiss(event.value.strip())
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class NameScreen(ModalScreen[str | None]):
+    """A name to type, starting from the one it has."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
+
+    def __init__(self, title: str, name: str = ""):
+        super().__init__()
+        self.heading = title
+        self.was = name
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box"):
+            yield Label(self.heading, classes="title", markup=False)
+            yield Input(value=self.was, id="name", compact=True)
+
+    @on(Input.Submitted)
+    def _named(self, event: Input.Submitted) -> None:
+        self.dismiss(event.value.strip() or None)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)

@@ -1,0 +1,134 @@
+"""What oo keeps on this machine between runs: your settings for `oo ui`, and your groups.
+
+They live as JSON files in the same folder as your library, which reads only .md and .txt
+files, so they stay out of its way.
+"""
+
+from __future__ import annotations
+
+import json
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+
+from . import prompts
+from .envs import Env, by_branch
+
+SETTINGS = "settings.json"
+GROUPS = "groups.json"
+
+
+def _read(name: str) -> dict[str, Any]:
+    """What a file in oo's folder holds. One that's missing or mangled holds nothing."""
+    try:
+        data = json.loads((prompts.folder() / name).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def _write(name: str, data: dict[str, Any]) -> None:
+    """Replace a file in oo's folder, all at once, making the folder if it isn't there."""
+    folder = prompts.folder()
+    folder.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile("w", dir=folder, prefix=f".{name}.", delete=False) as f:
+        temp = Path(f.name)
+        try:
+            json.dump(data, f, indent=2)
+            f.write("\n")
+        except BaseException:
+            f.close()
+            temp.unlink(missing_ok=True)
+            raise
+    temp.replace(folder / name)
+
+
+@dataclass(slots=True)
+class Settings:
+    """What you've chosen in `oo ui`'s settings."""
+
+    # Whether oo ui keeps bk signed in on every running environment. It copies a credential
+    # into them, so it's yours to turn on.
+    keep_bk: bool = False
+
+    @classmethod
+    def load(cls) -> Settings:
+        return cls(keep_bk=_read(SETTINGS).get("keep_bk") is True)
+
+    def save(self) -> None:
+        _write(SETTINGS, {"keep_bk": self.keep_bk})
+
+
+@dataclass(slots=True)
+class Groups:
+    """Your own way of grouping environments, which Ona knows nothing about.
+
+    An environment is in one group at most, and is remembered by its ID, so that it stays
+    put when its branch changes.
+    """
+
+    names: list[str] = field(default_factory=list)  # every group, in the order they were made
+    of: dict[str, str] = field(default_factory=dict)  # each grouped environment's group, by ID
+
+    @classmethod
+    def load(cls) -> Groups:
+        groups = cls()
+        for group in _read(GROUPS).get("groups") or []:
+            name = group.get("name") if isinstance(group, dict) else None
+            if isinstance(name, str) and name.strip() and name.strip() not in groups.names:
+                groups.names.append(name.strip())
+                for env_id in group.get("environments") or []:
+                    if isinstance(env_id, str):
+                        groups.of.setdefault(env_id, name.strip())
+        return groups
+
+    def save(self) -> None:
+        listed = [
+            {"name": name, "environments": sorted(i for i, g in self.of.items() if g == name)}
+            for name in self.names
+        ]
+        _write(GROUPS, {"groups": listed})
+
+    def assign(self, env_id: str, name: str | None) -> None:
+        """Put an environment in a group, making the group if it's new, or in none."""
+        name = (name or "").strip()
+        if not name:
+            self.of.pop(env_id, None)
+            return
+        if name not in self.names:
+            self.names.append(name)
+        self.of[env_id] = name
+
+    def rename(self, old: str, new: str) -> bool:
+        """Call a group something else. False if that's nothing, or another group's name."""
+        new = new.strip()
+        if old not in self.names or not new or (new != old and new in self.names):
+            return False
+        self.names[self.names.index(old)] = new
+        self.of = {env_id: new if group == old else group for env_id, group in self.of.items()}
+        return True
+
+    def remove(self, name: str) -> None:
+        """Forget a group. What was in it is in no group."""
+        if name in self.names:
+            self.names.remove(name)
+        self.of = {env_id: group for env_id, group in self.of.items() if group != name}
+
+    def forget(self, env_id: str) -> None:
+        """An environment is gone for good."""
+        self.of.pop(env_id, None)
+
+    def sections(self, envs: list[Env]) -> list[tuple[str | None, list[Env]]]:
+        """The list in sections: each group A to Z with what's in it, then what's in none.
+
+        With no groups there's one section, with no name. Each is in order of branch.
+        """
+        if not self.names:
+            return [(None, by_branch(envs))]
+        ordered = sorted(self.names, key=str.lower)
+        found: list[tuple[str | None, list[Env]]] = [
+            (name, by_branch([e for e in envs if self.of.get(e.id) == name])) for name in ordered
+        ]
+        rest = by_branch([e for e in envs if self.of.get(e.id) not in self.names])
+        return [*found, (None, rest)] if rest else found

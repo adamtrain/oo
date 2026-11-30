@@ -30,14 +30,6 @@ from ..projects import (
 )
 from . import ops
 
-# What to do with it once it's ready, as `oo new --then` has it, plus staying put.
-THEN = (
-    ("stay in the list", "stay"),
-    ("SSH into it", "ssh"),
-    ("open it in my editor", "open"),
-    ("open it in the Claude app", "claude"),
-)
-
 
 class NewScreen(ModalScreen[ops.NewRequest | None]):
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
@@ -75,9 +67,6 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                     placeholder=f"optional: one on GitHub, or a new one like {prefix}fde-123",
                     compact=True,
                 )
-            with Horizontal(classes="row"):
-                yield Label("Then", classes="name")
-                yield Select[str](THEN, id="then", value="stay", allow_blank=False, compact=True)
             yield Checkbox(
                 "Copy my GitHub CLI logins into it",
                 value=ops.flag_set(GH_HOSTS_VAR),
@@ -180,7 +169,6 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                 branch=branch,
                 gh_hosts=self.query_one("#gh-hosts", Checkbox).value,
                 pesterchum=self.query_one("#pesterchum", Checkbox).value,
-                then=str(self.query_one("#then", Select).value).replace("stay", ""),
             )
         )
 

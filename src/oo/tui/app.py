@@ -23,14 +23,15 @@ from textual.widgets import DataTable, Footer, Header, RichLog, Static
 
 from .. import attention, github, ona, prompts, render, tmux
 from ..buildkite import Keeper, Kept
-from ..cli import ACTIVE, BK_TOKEN_VAR
+from ..cli import ACTIVE
 from ..envs import Env, branch_prefix, by_branch
 from ..github import BranchStatus, GitHubError, NoGh
 from ..ona import OnaError
+from ..store import Groups, Settings
 from . import clipboard, ops
 from .details import DetailsScreen
 from .library import COPY, DESKTOP, RUN, Chosen, LibraryScreen
-from .modals import ConfirmScreen
+from .modals import ConfirmScreen, GroupScreen, NameScreen, SettingsScreen
 from .new import NewScreen
 from .terminal import TerminalScreen
 
@@ -43,6 +44,8 @@ KEEP_EVERY = REFRESH
 STALE_AFTER = 2 * REFRESH
 
 FLAG = "▲"
+# What the key of a group's heading in the list starts with, ahead of the group's name.
+GROUP = "group:"
 
 
 def ssh_command(env: Env) -> list[str]:
@@ -94,6 +97,8 @@ class FleetScreen(Screen[None]):
         Binding("s", "start_stop", "Start/stop"),
         Binding("d", "delete", "Delete"),
         Binding("n", "new", "New"),
+        Binding("g", "group", "Group"),
+        Binding("comma", "settings", "Settings", key_display=","),
         Binding("r", "reload", "Refresh", show=False),
         Binding("q", "leave", "Quit"),
     ]
@@ -103,11 +108,13 @@ class FleetScreen(Screen[None]):
         self.envs: list[Env] = []
         self.github: dict[str, BranchStatus] | None = None  # None until GitHub has answered
         self.say = _Say(self)
+        self.settings = Settings.load()
+        self.groups = Groups.load()
         self.keeper = Keeper()
-        self.keeper.off = ops.flag_cleared(BK_TOKEN_VAR)
+        self.keeper.off = not self.settings.keep_bk
         self.threads: list[threading.Thread] = []
         self._home = threading.get_ident()
-        self.keeping: threading.Thread | None = None  # what keeps bk signed in, if anything is
+        self.keeping: threading.Thread | None = None  # what keeps bk signed in, when it's on
         self._nudge = threading.Event()  # set to have the keeper look now
         self._leaving = threading.Event()
         self._listed = 0.0  # when Ona last gave us the list, on the monotonic clock
@@ -136,9 +143,8 @@ class FleetScreen(Screen[None]):
         self.show_working("Asking Ona…")
         self.reload()
         self.set_interval(REFRESH, self.reload)
-        if not self.keeper.off:
-            self.keeping = threading.Thread(target=self._keep, daemon=True)
-            self.keeping.start()
+        self.keeping = threading.Thread(target=self._keep, daemon=True)
+        self.keeping.start()
 
     def on_unmount(self) -> None:
         self._leaving.set()
@@ -308,6 +314,8 @@ class FleetScreen(Screen[None]):
             self._nudge.clear()
             if self._leaving.is_set():
                 return
+            if self.keeper.off:
+                continue  # until it's turned on in the settings
             try:
                 running = self._running_ids()
                 kept = self.keeper.tend(running, prepare=ops.ensure_ssh) if running else None
@@ -354,31 +362,57 @@ class FleetScreen(Screen[None]):
 
     # What's on the screen.
 
+    def _under_cursor(self) -> str:
+        """What the row the cursor is on stands for: an environment's ID, or a group's heading."""
+        row = self.query_one(EnvTable).cursor_row
+        return self._shown[row] if 0 <= row < len(self._shown) else ""
+
     @property
     def selected(self) -> Env | None:
         """The environment the cursor is on."""
-        row = self.query_one(EnvTable).cursor_row
-        chosen = self._shown[row] if 0 <= row < len(self._shown) else None
+        chosen = self._under_cursor()
         return next((e for e in self.envs if e.id == chosen), None)
+
+    @property
+    def selected_group(self) -> str | None:
+        """The group whose heading the cursor is on, if it's on one that has a name."""
+        chosen = self._under_cursor()
+        return chosen.removeprefix(GROUP) if chosen.startswith(GROUP) and chosen != GROUP else None
 
     def _status(self, env: Env) -> BranchStatus | None:
         return (self.github or {}).get(env.id)
 
     def draw(self) -> None:
-        """Bring the table in line with what we know, keeping the cursor on its environment."""
+        """Bring the table in line with what we know, keeping the cursor on what it was on."""
         table = self.query_one(EnvTable)
         now = datetime.now(UTC)
-        flagged = [attention.flags(e, self._status(e), now) for e in self.envs]
-        headings, rows = render.env_cells(self.envs, branch_prefix(), github=self.github)
+        sections = self.groups.sections(self.envs)
+        envs = [env for _, members in sections for env in members]
+        flagged = {e.id: attention.flags(e, self._status(e), now) for e in envs}
+        headings, cells = render.env_cells(envs, branch_prefix(), github=self.github)
         headings = ["flag", *headings, "Attention"]
-        rows = [
-            [
-                Text(FLAG if flags or self._waiting(env) else "", style=render.AMBER),
+        by_id = {
+            env.id: [
+                Text(FLAG if flagged[env.id] or self._waiting(env) else "", style=render.AMBER),
                 *row,
-                self._attention(env, flags),
+                self._attention(env, flagged[env.id]),
             ]
-            for env, flags, row in zip(self.envs, flagged, rows, strict=True)
-        ]
+            for env, row in zip(envs, cells, strict=True)
+        }
+        # With groups, each gets a heading of its own, and so does what's in none.
+        keys: list[str] = []
+        rows: list[list[Text]] = []
+        for name, members in sections:
+            if self.groups.names:
+                keys.append(f"{GROUP}{name or ''}")
+                heading = Text.assemble(
+                    (name or "No group", f"bold {render.ACCENT}" if name else render.FAINT),
+                    (f"  {len(members)}", render.FAINT),
+                )
+                rows.append([Text(""), heading, *(Text("") for _ in headings[2:])])
+            for env in members:
+                keys.append(env.id)
+                rows.append(by_id[env.id])
         # Each column is as wide as its widest cell, with a space either side. In a pane too
         # narrow for them all, the reasons go: the flag still shows, and the detail explains it.
         needs = [
@@ -387,8 +421,7 @@ class FleetScreen(Screen[None]):
         ]
         if sum(needs) > self.size.width:
             headings, rows = headings[:-1], [row[:-1] for row in rows]
-        ids = [e.id for e in self.envs]
-        chosen = self.selected
+        chosen, was_at = self._under_cursor(), table.cursor_row
         for env in self.envs:
             if details := self.oo.details.get(env.id):
                 details.follow(env, self._status(env))
@@ -397,19 +430,23 @@ class FleetScreen(Screen[None]):
             for heading in headings:
                 table.add_column("" if heading == "flag" else heading, key=heading)
             self._headings, self._shown = headings, []
-        if ids == self._shown:
-            for env_id, row in zip(ids, rows, strict=True):
+        if keys == self._shown:
+            for key, row in zip(keys, rows, strict=True):
                 for heading, cell in zip(headings, row, strict=True):
-                    table.update_cell(env_id, heading, cell, update_width=True)
+                    table.update_cell(key, heading, cell, update_width=True)
         else:
             table.clear()
-            for env_id, row in zip(ids, rows, strict=True):
-                table.add_row(*row, key=env_id)
-            self._shown = ids
-            if chosen and chosen.id in ids:
-                table.move_cursor(row=ids.index(chosen.id))
-        wanted = zip(self.envs, flagged, strict=True)
-        self._title(sum(1 for env, flags in wanted if flags or self._waiting(env)))
+            for key, row in zip(keys, rows, strict=True):
+                table.add_row(*row, key=key)
+            self._shown = keys
+            if chosen in keys:
+                table.move_cursor(row=keys.index(chosen))
+            elif not chosen and keys and keys[0].startswith(GROUP) and len(keys) > 1:
+                table.move_cursor(row=1)  # start on an environment, not a heading
+            elif chosen and keys:
+                # What the cursor was on has gone. It stays where it was, not back at the top.
+                table.move_cursor(row=min(was_at, len(keys) - 1))
+        self._title(sum(1 for env in envs if flagged[env.id] or self._waiting(env)))
         self.describe()
 
     def _attention(self, env: Env, flags: list[attention.Flag]) -> Text:
@@ -458,6 +495,11 @@ class FleetScreen(Screen[None]):
         """Say more about the environment the cursor is on, under the list."""
         detail = self.query_one("#detail", Static)
         env = self.selected
+        if group := self.selected_group:
+            detail.update(
+                Text(f"{group} is a group of yours. g renames it, and d deletes it.", render.FAINT)
+            )
+            return
         if env is None:
             empty = self._answered and not self.envs
             detail.update("You don't have any environments yet. Press n to create one." * empty)
@@ -566,17 +608,86 @@ class FleetScreen(Screen[None]):
                 self.toast(f"{render.names([env])} is {env.phase}. Give it a moment.", "warning")
 
     def action_delete(self) -> None:
-        if env := self._chosen():
+        if group := self.selected_group:
+            self._delete_group(group)
+        elif env := self._chosen():
             work = attention.unsaved(env, self._status(env))
             caution = f"It has {work}, which GitHub doesn't have." if work else ""
 
             def answered(yes: bool | None) -> None:
                 if yes:
+                    self.groups.forget(env.id)
+                    self.groups.save()
                     self.job(partial(ops.delete, env, self.say))
 
             self.app.push_screen(
                 ConfirmScreen(f"Delete {render.names([env])}?", caution, yes="Delete"), answered
             )
+
+    # Groups: your own, kept on this machine. Ona knows nothing about them.
+
+    def _delete_group(self, group: str) -> None:
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.groups.remove(group)
+                self.groups.save()
+                self.draw()
+
+        self.app.push_screen(
+            ConfirmScreen(
+                f"Delete the group {group}?",
+                "Its environments stay as they are, in no group.",
+                yes="Delete",
+            ),
+            answered,
+        )
+
+    def action_group(self) -> None:
+        """Put the environment the cursor is on in a group, or rename the group it's on."""
+        if group := self.selected_group:
+
+            def renamed(name: str | None) -> None:
+                if not name:
+                    return
+                if not self.groups.rename(group, name):
+                    self.toast(f"There's already a group called {name.strip()}.", "warning")
+                    return
+                self.groups.save()
+                self.draw()
+                # The heading has a new name, and the cursor stays on it.
+                heading = f"{GROUP}{name.strip()}"
+                if heading in self._shown:
+                    self.query_one(EnvTable).move_cursor(row=self._shown.index(heading))
+
+            self.app.push_screen(NameScreen("Rename the group", group), renamed)
+        elif env := self._chosen():
+
+            def chosen(name: str | None) -> None:
+                if name is not None:
+                    self.groups.assign(env.id, name)
+                    self.groups.save()
+                    self.draw()
+
+            current = self.groups.of.get(env.id)
+            names = sorted(self.groups.names, key=str.lower)
+            self.app.push_screen(GroupScreen(render.names([env]), names, current), chosen)
+
+    def action_settings(self) -> None:
+        def chosen(settings: Settings | None) -> None:
+            if settings is None or settings == self.settings:
+                return
+            self.settings = settings
+            settings.save()
+            if settings.keep_bk:
+                # Starting afresh, so that every running environment gets the token now.
+                self.keeper = Keeper()
+                self._nudge.set()
+                self.log_line(render.success_line("Keeping bk signed in on what's running"))
+            else:
+                self.keeper.off = True
+                self.log_line(render.success_line("No longer keeping bk signed in"))
+
+        self.app.push_screen(SettingsScreen(self.settings), chosen)
 
     def action_new(self) -> None:
         self.app.push_screen(NewScreen(), self._create)
@@ -591,18 +702,7 @@ class FleetScreen(Screen[None]):
         if request.env_class:
             line.append(f" · {request.env_class}", style=render.FAINT)
         self.log_line(line)
-        self.job(partial(ops.create, request, self.say), partial(self._created, request))
-
-    def _created(self, request: ops.NewRequest, env: Env) -> None:
-        """Do what the form asked for once the new environment was ready."""
-        if request.then == "ssh":
-            self.connect(env)
-        elif request.then == "open":
-            editor = os.environ.get("OO_EDITOR") or None
-            self.job(partial(ops.open_editor, env, editor, self.say))
-        elif request.then == "claude":
-            others = [e for e in self.envs if e.id != env.id]
-            self.job(partial(ops.open_in_claude, env, [*others, env], self.say))
+        self.job(partial(ops.create, request, self.say))
 
     def action_library(self) -> None:
         self.open_library(self.selected)

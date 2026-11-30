@@ -45,9 +45,9 @@ $ oo c login
 - **Quiet.** ona's own output stays behind a spinner with a timer. If something goes wrong, you
   see ona's error and any fixes it suggests.
 - **Just a wrapper.** Everything goes through the `ona` and `gh` CLIs you already have set up.
-  oo has no config file of its own. The one exception is `oo claude`, which writes SSH host
-  entries; see [docs/claude-desktop.md](docs/claude-desktop.md) for what it changes and how to
-  undo it.
+  oo has no config file of its own. The exceptions are `oo claude`, which writes SSH host
+  entries (see [docs/claude-desktop.md](docs/claude-desktop.md) for what it changes and how to
+  undo it), and `oo ui`, which keeps your groups and settings beside your library.
 
 ## Install
 
@@ -189,7 +189,9 @@ environment's close-up all open over the list, which carries on underneath.
 | `p` | Open its pull request in your browser |
 | `s` | Stop it if it's running, or start it if it's stopped |
 | `d` | Delete it, once you've said yes. oo warns you first about work GitHub doesn't have. |
-| `n` | Create an environment, from a form with `oo new`'s options set to what you used last |
+| `n` | Create an environment, from a form with `oo new`'s options set to what you used last. You stay in the list while it's made. |
+| `g` | Put it in a [group](#groups) of your own |
+| `,` | Open the settings |
 | `r` | Ask Ona and GitHub again right now |
 | `q` | Quit. Claude Code sessions carry on in their environments. oo asks first if a task's agents are still working. |
 
@@ -214,12 +216,31 @@ and `t` brings it back. It closes itself when you exit the shell. The mouse whee
 It's `xterm-256color` to what runs in it, and full-screen programs like `vim` get a page of
 their own, so leaving one puts back what was there. Programs can't use the mouse in it.
 
-While `oo ui` is open, it also keeps `bk` signed in on every running environment. It copies
-your Buildkite CLI token to each one when it opens, to any that start running later, and to
-all of them again as soon as the token expires and `bk` on your machine has renewed it. The
-log says when the token will next be refreshed. That's every running environment, whether or
-not it had a token before, so set `OO_BK_TOKEN=0` if you'd rather it left them alone. Without
-`bk` on your machine, it does nothing.
+#### Groups
+
+Groups are your own way of sorting the list, like "Server Driven Inventory" for the
+environments on that project. Ona knows nothing about them.
+
+- `g` on an environment puts it in a group: pick one you have, type the name of a new one, or
+  choose no group. An environment is in one group at a time.
+- With any groups, the list has a heading for each, A to Z, and "No group" for the rest.
+- `g` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
+- Deleting an environment takes it out of its group.
+
+They're kept in `groups.json` in the same folder as your [library](#the-library), by
+environment ID, so an environment stays in its group when its branch changes.
+
+#### Settings
+
+`,` opens the settings, which are kept in `settings.json` in that folder too. There's one so
+far:
+
+- **Keep bk signed in on every running environment.** Off to begin with. On, oo copies your
+  Buildkite CLI token to each running environment when it opens, to any that start running
+  later, and to all of them again as soon as the token expires and `bk` on your machine has
+  renewed it. The log says when the token will next be refreshed. That's every running
+  environment, whether or not it had a token before, so only turn it on if you'd trust them
+  all with it. Without `bk` on your machine it does nothing, and the settings say so.
 
 ### An environment up close
 
@@ -459,9 +480,9 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PROJECT` | Default project for `oo new` |
 | `OO_CLASS` | Default environment class for `oo new` |
 | `OO_GH_HOSTS` | Set to `1` to have `oo new` copy your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
-| `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment. Set to `0` to stop `oo ui` keeping `bk` signed in on running ones. |
+| `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
-| `OO_PROMPTS` | The folder your library is in, instead of `~/.local/share/oo` |
+| `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits` |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
@@ -581,6 +602,7 @@ src/oo/
 ├── changes.py   # what an environment has changed since main, asked of git there
 ├── summary.py   # what those changes are for, written by Claude Code here
 ├── prompts.py   # your library of prompts and tasks, and the blanks in them
+├── store.py     # what `oo ui` keeps on this machine: your groups and settings
 ├── render.py    # everything you see
 └── tui/         # `oo ui`
     ├── app.py       # the list, its keys, and what keeps it up to date
@@ -592,7 +614,7 @@ src/oo/
     ├── asking.py    # what an agent puts to you: may it use this tool, which of these
     ├── terminal.py  # SSH in a terminal over the list
     ├── library.py   # picking a prompt or task and filling it in
-    ├── modals.py    # the question before deleting
+    ├── modals.py    # the small boxes: a question, the settings, a group, a name
     └── clipboard.py # copying a prompt
 docs/
 └── claude-desktop.md  # why `oo claude` needs its SSH workaround, and how to undo it

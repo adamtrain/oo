@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -39,7 +40,7 @@ from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
 from oo.tui.kept import KeptTab
 from oo.tui.library import FillScreen, LibraryScreen
-from oo.tui.modals import ConfirmScreen
+from oo.tui.modals import ConfirmScreen, GroupScreen, NameScreen, SettingsScreen
 from oo.tui.new import NewScreen
 from oo.tui.session import ClaudePane
 from oo.tui.terminal import Terminal, TerminalScreen, typed
@@ -236,6 +237,13 @@ def oo(pilot: Pilot) -> OoApp:
     return pilot.app
 
 
+@pytest.fixture
+def bk_on(world, tmp_path):
+    """The setting that has oo keep bk signed in, turned on before oo starts."""
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "settings.json").write_text('{"keep_bk": true}')
+
+
 def fleet(pilot: Pilot) -> FleetScreen:
     return next(s for s in pilot.app.screen_stack if isinstance(s, FleetScreen))
 
@@ -335,6 +343,135 @@ def test_the_list_is_in_order_of_branch_whatever_each_is_doing(world):
         fleet(pilot).reload()
         await settle(pilot)
         assert [row[1] for row in rows(pilot)][3] == "sam/fde-10"
+
+    drive(scenario)
+
+
+def branches(pilot: Pilot) -> list[str]:
+    """The Branch column, top to bottom, which is where a group's heading goes too."""
+    return [row[1] for row in rows(pilot)]
+
+
+async def group(pilot: Pilot, *typed: str) -> None:
+    """Press g on what the cursor is on, and type a new group's name."""
+    await pilot.press("g")
+    await pilot.pause()
+    assert isinstance(pilot.app.screen, GroupScreen)
+    if not pilot.app.screen.names:
+        await pilot.press(*typed, "enter")
+    else:
+        pilot.app.screen.query_one("#new", Input).focus()
+        await pilot.press(*typed, "enter")
+    await pilot.pause()
+
+
+def test_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        assert branches(pilot) == ["sam/busy", "sam/idle", "sam/work", "sam/wrapped"]
+        await pilot.press("down", "down")
+        await group(pilot, *"Inventory")
+        assert branches(pilot) == [
+            "Inventory  1", "sam/work", "No group  3", "sam/busy", "sam/idle", "sam/wrapped",
+        ]  # fmt: skip
+        assert chosen(pilot) == "3333-work"  # the cursor went with it
+        # Another joins it from the list of groups there are, and a second group is made.
+        await pilot.press("down", "down")
+        assert chosen(pilot) == "1111-busy"
+        await pilot.press("g")
+        await pilot.pause()
+        await pilot.press("enter")  # the first in the list: Inventory
+        await pilot.pause()
+        await pilot.press("down", "down", "down", "down")
+        assert chosen(pilot) == "4444-done"
+        await group(pilot, *"billing")
+        assert branches(pilot) == [
+            "billing  1", "sam/wrapped", "Inventory  2", "sam/busy", "sam/work",
+            "No group  1", "sam/idle",
+        ]  # fmt: skip
+        kept = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        assert kept == {
+            "groups": [
+                {"name": "Inventory", "environments": ["1111-busy", "3333-work"]},
+                {"name": "billing", "environments": ["4444-done"]},
+            ]
+        }
+        assert world.calls == []  # Ona hears nothing of it
+
+    drive(scenario)
+
+
+def test_groups_are_there_the_next_time_and_an_environment_can_leave_one(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle", "long-gone"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        assert branches(pilot)[:2] == ["Inventory  1", "sam/idle"]
+        assert chosen(pilot) == "2222-idle"  # it starts on an environment, not a heading
+        await pilot.press("g")
+        await pilot.pause()
+        picker = pilot.app.screen
+        assert isinstance(picker, GroupScreen) and picker.current == "Inventory"
+        await pilot.press("down", "enter")  # No group
+        await pilot.pause()
+        # The group stays, empty, until it's deleted.
+        assert branches(pilot) == [
+            "Inventory  0", "No group  4", "sam/busy", "sam/idle", "sam/work", "sam/wrapped",
+        ]  # fmt: skip
+
+    drive(scenario)
+
+
+def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("up")
+        assert fleet(pilot).selected_group == "Inventory" and fleet(pilot).selected is None
+        assert "is a group of yours" in shown(pilot.app.screen.query_one("#detail", Static))
+        await pilot.press("s", "c", "t", "enter")  # there's no environment here to act on
+        await settle(pilot)
+        assert world.calls == [] and isinstance(pilot.app.screen, FleetScreen)
+        await pilot.press("g")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, NameScreen)
+        # The name it has is there to add to, or to type over.
+        await pilot.press("end", *" Two", "enter")
+        await pilot.pause()
+        assert branches(pilot)[0] == "Inventory Two  1"
+        assert fleet(pilot).selected_group == "Inventory Two"  # the cursor stayed on it
+        await pilot.press("d")
+        await pilot.pause()
+        confirm = pilot.app.screen
+        assert isinstance(confirm, ConfirmScreen)
+        assert confirm.question == "Delete the group Inventory Two?"
+        await pilot.press("y")
+        await pilot.pause()
+        assert branches(pilot) == ["sam/busy", "sam/idle", "sam/work", "sam/wrapped"]
+        assert world.calls == []  # the environments are untouched
+        assert json.loads((tmp_path / "prompts" / "groups.json").read_text()) == {"groups": []}
+
+    drive(scenario)
+
+
+def test_deleting_an_environment_takes_it_out_of_its_group(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("d")
+        await pilot.pause()
+        await pilot.press("y")
+        await settle(pilot)
+        assert world.calls == [("environment", "delete", "2222-idle", "--dont-wait")]
+        kept = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        assert kept == {"groups": [{"name": "Inventory", "environments": []}]}
 
     drive(scenario)
 
@@ -643,7 +780,7 @@ async def signed_in(pilot: Pilot, world: World, count: int) -> None:
     await pilot.pause()
 
 
-def test_keeps_bk_signed_in_on_what_runs_and_says_so(world):
+def test_keeps_bk_signed_in_on_what_runs_and_says_so(world, bk_on):
     async def scenario(pilot: Pilot) -> None:
         await signed_in(pilot, world, 2)
         assert world.signed_in == [("1111-busy", "tok-1"), ("2222-idle", "tok-1")]
@@ -659,7 +796,7 @@ def test_keeps_bk_signed_in_on_what_runs_and_says_so(world):
     drive(scenario)
 
 
-def test_says_when_the_token_was_renewed(world, monkeypatch):
+def test_says_when_the_token_was_renewed(world, monkeypatch, bk_on):
     async def scenario(pilot: Pilot) -> None:
         await signed_in(pilot, world, 2)
         fresh = Login("tok-2", "acme", NOW + timedelta(hours=2))
@@ -674,7 +811,7 @@ def test_says_when_the_token_was_renewed(world, monkeypatch):
     drive(scenario)
 
 
-def test_the_keeper_never_waits_on_the_screen(world, monkeypatch):
+def test_the_keeper_never_waits_on_the_screen(world, monkeypatch, bk_on):
     """Whatever has the screen tied up, the token is still renewed when it runs out."""
     monkeypatch.setattr(tui, "KEEP_EVERY", 0.02)
     during: list[int] = []
@@ -702,7 +839,7 @@ def test_the_keeper_never_waits_on_the_screen(world, monkeypatch):
     drive(scenario)
 
 
-def test_the_keeper_asks_ona_itself_once_the_list_on_screen_is_stale(world, monkeypatch):
+def test_the_keeper_asks_ona_itself_once_the_list_on_screen_is_stale(world, monkeypatch, bk_on):
     async def scenario(pilot: Pilot) -> None:
         await signed_in(pilot, world, 2)
         # Something starts running, and the screen hasn't heard: its list is from long ago.
@@ -716,17 +853,47 @@ def test_the_keeper_asks_ona_itself_once_the_list_on_screen_is_stale(world, monk
     drive(scenario)
 
 
-def test_bk_can_be_left_alone(world, monkeypatch):
-    monkeypatch.setenv("OO_BK_TOKEN", "0")
-
+def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path):
     async def scenario(pilot: Pilot) -> None:
-        assert fleet(pilot).keeping is None
         assert world.signed_in == []
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        box = settings.query_one("#keep-bk", Checkbox)
+        assert box.value is False
+        box.value = True
+        settings.query_one("#save", Button).press()
+        await signed_in(pilot, world, 2)
+        assert world.signed_in == [("1111-busy", "tok-1"), ("2222-idle", "tok-1")]
+        assert "Keeping bk signed in on what's running" in logged(pilot)
+        assert json.loads((tmp_path / "prompts" / "settings.json").read_text()) == {"keep_bk": True}
+        # And off again: nothing more is copied anywhere.
+        await pilot.press("comma")
+        await pilot.pause()
+        pilot.app.screen.query_one("#keep-bk", Checkbox).value = False
+        pilot.app.screen.query_one("#save", Button).press()
+        await pilot.pause()
+        world.envs[2] = Env.from_json(raw_env("3333-work", "sam/work", "running", active=ago()))
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert len(world.signed_in) == 2 and "No longer keeping bk signed in" in logged(pilot)
 
     drive(scenario)
 
 
-def test_an_environment_without_bk_is_only_mentioned_once(world, monkeypatch):
+def test_the_setting_is_remembered_by_the_next_oo(world, bk_on):
+    async def scenario(pilot: Pilot) -> None:
+        await signed_in(pilot, world, 2)
+        await pilot.press("comma")
+        await pilot.pause()
+        assert pilot.app.screen.query_one("#keep-bk", Checkbox).value is True
+        await pilot.press("escape")
+
+    drive(scenario)
+
+
+def test_an_environment_without_bk_is_only_mentioned_once(world, monkeypatch, bk_on):
     tried: list[str] = []
 
     def sign_in(env_id, login):
@@ -749,7 +916,7 @@ def test_an_environment_without_bk_is_only_mentioned_once(world, monkeypatch):
     drive(scenario)
 
 
-def test_a_bug_in_the_keeper_is_said_rather_than_swallowed(world, monkeypatch):
+def test_a_bug_in_the_keeper_is_said_rather_than_swallowed(world, monkeypatch, bk_on):
     def sign_in(env_id, login):
         raise ZeroDivisionError("oops")
 
@@ -822,20 +989,6 @@ def test_the_form_wont_take_a_branch_git_would_misread(world):
         await pilot.press("escape")
         await settle(pilot)
         assert world.calls == []
-
-    drive(scenario)
-
-
-def test_the_form_can_open_the_new_environment_in_claude(world):
-    async def scenario(pilot: Pilot) -> None:
-        form = await open_form(pilot)
-        form.query_one("#then", Select).value = "claude"
-        await pilot.press("enter")
-        await settle(pilot)
-        await settle(pilot)
-        assert world.opened == [
-            claude.link("9999-new", "/workspaces/widgets", host="9999-new.claude.oo")
-        ]
 
     drive(scenario)
 
