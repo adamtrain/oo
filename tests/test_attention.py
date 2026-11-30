@@ -27,7 +27,7 @@ def test_nothing_to_say_about_a_tidy_stopped_environment():
 def test_a_running_environment_nobody_has_touched_is_idle():
     [flag] = attention.flags(env("running", active="2026-09-30T12:00:00Z"), None, now=NOW)
     assert (flag.kind, flag.short) == ("idle", "idle 3h")
-    assert "Press s" in flag.detail
+    assert flag.detail == "Running, with nothing happening in it for 3h."
 
 
 def test_a_running_environment_in_use_isnt_idle():
@@ -84,7 +84,7 @@ def test_failing_checks_want_you_unless_its_a_draft():
     failing = Checks("failing", passed=20, failed=2)
     [flag] = attention.review(pull(checks=failing))
     assert (flag.kind, flag.short) == ("ci", "CI failing")
-    assert flag.detail == "2 of 22 checks on #12 failed. p opens it."
+    assert flag.detail == "2 of 22 checks on #12 failed."
     assert shorts(pull("draft", checks=failing)) == []
     assert shorts(pull(checks=Checks("running", running=3))) == []
 
@@ -102,6 +102,22 @@ def test_a_pull_request_thats_ready_is_good_news():
     ready = pull("approved", checks=Checks("passing", passed=3), reviews=Reviews(approved=("s",)))
     [flag] = attention.review(ready)
     assert (flag.kind, flag.short, flag.good) == ("ready", "ready to merge", True)
+
+
+def test_in_the_merge_queue_its_place_is_all_there_is_to_say():
+    failing, approved = Checks("failing", failed=1), Reviews(approved=("s",))
+    queued = pull("approved", checks=failing, reviews=approved, queued=3, queue=22)
+    [flag] = attention.review(queued)
+    assert (flag.kind, flag.short, flag.good) == ("queued", "in merge queue", True)
+    assert flag.detail == "#12 is in the merge queue: 3 of 22."
+
+
+def test_an_approval_from_before_the_latest_work_wants_you():
+    [flag] = attention.review(pull("stale approval", reviews=Reviews(stale=("sam",))))
+    assert (flag.kind, flag.short, flag.good) == ("stale", "stale approval", False)
+    assert flag.detail.startswith("sam approved #12 before its latest work was pushed")
+    # Someone has approved it as it stands, so the older one doesn't matter.
+    assert shorts(pull("approved", reviews=Reviews(approved=("kim",), stale=("sam",)))) == []
 
 
 def test_a_pull_request_thats_done_with_wants_nothing_more():

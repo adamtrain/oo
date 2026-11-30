@@ -23,6 +23,7 @@ PR_LOOKS = {
     "draft": FAINT,
     "open": GREEN,
     "approved": f"bold {GREEN}",
+    "stale approval": AMBER,
     "changes requested": AMBER,
     "merged": PURPLE,
     "closed": ERROR,

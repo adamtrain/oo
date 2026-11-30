@@ -25,6 +25,9 @@ class NoGh(GitHubError):
     pass
 
 
+# What an approval is once work has been pushed since it was given: it no longer counts.
+STALE = "stale approval"
+
 # What GitHub calls the states of a check, sorted into how it turned out.
 PASSED = {"SUCCESS", "NEUTRAL", "COMPLETED"}
 FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
@@ -51,6 +54,48 @@ def _who(author: Any) -> str:
     """Someone's login, or their team's name. GitHub has no author for accounts since deleted."""
     author = author if isinstance(author, dict) else {}
     return author.get("login") or author.get("name") or "someone"
+
+
+def _dig(data: Any, *path: str) -> Any:
+    """What's at the end of `path` in what GitHub sent, or None if it isn't there."""
+    for key in path:
+        data = data.get(key) if isinstance(data, dict) else None
+    return data
+
+
+def _place(pr: dict[str, Any]) -> int | None:
+    """A pull request's place in the merge queue, counting from 1. None if it isn't in one."""
+    place = _dig(pr, "mergeQueueEntry", "position")
+    return place if isinstance(place, int) else None
+
+
+def _generated(commit: dict[str, Any]) -> bool:
+    """Whether GitHub made `commit` itself, merging the base in when asked to update the branch."""
+    merge = (_dig(commit, "parents", "totalCount") or 0) > 1
+    by = (_dig(commit, "committer", "name"), _dig(commit, "committer", "email"))
+    return merge and by == ("GitHub", "noreply@github.com")
+
+
+def _stale(pr: dict[str, Any], review: dict[str, Any]) -> bool:
+    """Whether work has been pushed since `review`, so that its approval no longer counts.
+
+    Commits GitHub made itself to bring the branch up to date don't count as work. The
+    review names the commit it was of. Where that's no longer among the pull request's
+    commits, as after a rebase, it goes by what was committed after the review was given.
+    """
+    commits = [node.get("commit") or {} for node in _nodes(pr, "recent")]
+    oids = [commit.get("oid") for commit in commits]
+    of = _dig(review, "commit", "oid")
+    if of in oids:
+        since = commits[oids.index(of) + 1 :]
+    else:
+        given = _when(review.get("submittedAt"))
+        since = [
+            commit
+            for commit in commits
+            if given and (when := _when(commit.get("committedDate"))) and when > given
+        ]
+    return any(not _generated(commit) for commit in since)
 
 
 def _rollup(pr: dict[str, Any]) -> dict[str, Any]:
@@ -111,7 +156,8 @@ class Checks:
 class Reviews:
     """Where a pull request's reviews have got to."""
 
-    approved: tuple[str, ...] = ()  # who has, by login
+    approved: tuple[str, ...] = ()  # who has, by login, of the work as it stands
+    stale: tuple[str, ...] = ()  # who approved it before work was pushed since
     changes: tuple[str, ...] = ()  # who has asked for changes
     commented: tuple[str, ...] = ()  # who has only commented
     waiting: int = 0  # how many people and teams have been asked and haven't answered
@@ -124,9 +170,13 @@ class Reviews:
             return None
         by_state: dict[str, list[str]] = {}
         for review in _nodes(pr, "latestReviews"):
-            by_state.setdefault(review.get("state") or "", []).append(_who(review.get("author")))
+            state = review.get("state") or ""
+            if state == "APPROVED" and _stale(pr, review):
+                state = "STALE"
+            by_state.setdefault(state, []).append(_who(review.get("author")))
         return cls(
             approved=tuple(by_state.get("APPROVED", [])),
+            stale=tuple(by_state.get("STALE", [])),
             changes=tuple(by_state.get("CHANGES_REQUESTED", [])),
             commented=tuple(by_state.get("COMMENTED", [])),
             waiting=(pr.get("reviewRequests") or {}).get("totalCount") or 0,
@@ -137,7 +187,7 @@ class Reviews:
 @dataclass(frozen=True, slots=True)
 class PullRequest:
     number: int
-    state: str  # draft, open, approved, changes requested, merged or closed
+    state: str  # draft, open, approved, stale approval, changes requested, merged or closed
     url: str
     # The rest only comes when it's asked for, as the full-screen list does.
     title: str = ""
@@ -146,16 +196,19 @@ class PullRequest:
     conflicts: bool = False  # whether it can't be merged into its base as things stand
     comments: int = 0
     updated: datetime | None = None
+    queued: int | None = None  # its place in the merge queue, counting from 1, if it's in one
+    queue: int = 0  # how many are in that queue with it
 
     @property
     def open(self) -> bool:
-        return self.state in ("draft", "open", "approved", "changes requested")
+        return self.state in ("draft", "open", "approved", STALE, "changes requested")
 
     @property
     def ready(self) -> bool:
         """Whether it's approved, passing and clear to merge."""
         return (
             self.state == "approved"
+            and self.queued is None
             and self.checks is not None
             and self.checks.state == "passing"
             and not self.conflicts
@@ -165,23 +218,29 @@ class PullRequest:
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> PullRequest:
         state = (data.get("state") or "").lower()
+        reviews = Reviews.from_json(data)
         if state == "open":
             if data.get("isDraft"):
                 state = "draft"
-            elif data.get("reviewDecision") == "APPROVED":
-                state = "approved"
             elif data.get("reviewDecision") == "CHANGES_REQUESTED":
                 state = "changes requested"
+            elif reviews and reviews.stale and not reviews.approved:
+                # Whatever GitHub makes of it, nobody has approved the work as it stands.
+                state = STALE
+            elif data.get("reviewDecision") == "APPROVED":
+                state = "approved"
         return cls(
             number=data.get("number", 0),
             state=state,
             url=data.get("url", ""),
             title=data.get("title") or "",
             checks=Checks.from_json(data),
-            reviews=Reviews.from_json(data),
+            reviews=reviews,
             conflicts=data.get("mergeable") == "CONFLICTING",
             comments=(data.get("comments") or {}).get("totalCount") or 0,
             updated=_when(data.get("updatedAt")),
+            queued=_place(data),
+            queue=_dig(data, "mergeQueueEntry", "mergeQueue", "entries", "totalCount") or 0,
         )
 
 
@@ -198,9 +257,13 @@ def _repo(url: str) -> tuple[str, str] | None:
 
 # What more to ask about each pull request for the full-screen list: how its checks and
 # reviews stand, in counts, so that asking about every one of them stays a small question.
+# The last few commits come too, to tell an approval of the work as it stands from an older one.
 MORE = (
     " title mergeable updatedAt comments { totalCount } reviewRequests { totalCount }"
-    " latestReviews(first: 30) { nodes { state author { login } } }"
+    " mergeQueueEntry { position mergeQueue { entries { totalCount } } }"
+    " latestReviews(first: 30) { nodes { state submittedAt author { login } commit { oid } } }"
+    " recent: commits(last: 30) { nodes { commit {"
+    " oid committedDate parents { totalCount } committer { name email } } } }"
     " reviewThreads(first: 100) { nodes { isResolved } }"
     " commits(last: 1) { nodes { commit { statusCheckRollup { state contexts {"
     " checkRunCountsByState { state count } statusContextCountsByState { state count }"
@@ -286,7 +349,7 @@ class Check:
 @dataclass(frozen=True, slots=True)
 class Reviewer:
     name: str
-    state: str  # approved, changes requested, commented, dismissed or asked
+    state: str  # approved, stale approval, changes requested, commented, dismissed or asked
     when: datetime | None = None
 
 
@@ -321,7 +384,8 @@ class Detail:
     behind: bool = False  # whether its base has moved on since it branched
     blocked: bool = False  # whether GitHub won't let it merge yet
     auto_merge: bool = False
-    queued: int | None = None  # its place in the merge queue, if it's in one
+    queued: int | None = None  # its place in the merge queue, counting from 1, if it's in one
+    queue: int = 0  # how many are in that queue with it
     updated: datetime | None = None
     checks: tuple[Check, ...] = ()
     reviewers: tuple[Reviewer, ...] = ()
@@ -347,7 +411,11 @@ query($owner: String!, $name: String!, $number: Int!) {
   repository(owner: $owner, name: $name) { pullRequest(number: $number) {
     number title url state isDraft reviewDecision baseRefName additions deletions changedFiles
     mergeable mergeStateStatus updatedAt
-    autoMergeRequest { enabledAt } mergeQueueEntry { position }
+    autoMergeRequest { enabledAt }
+    mergeQueueEntry { position mergeQueue { entries { totalCount } } }
+    recent: commits(last: 100) { nodes { commit {
+      oid committedDate parents { totalCount } committer { name email }
+    } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
       __typename
       ... on CheckRun { name status conclusion detailsUrl }
@@ -356,7 +424,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     reviewRequests(first: 30) { nodes { requestedReviewer {
       ... on User { login } ... on Team { name } ... on Bot { login } ... on Mannequin { login }
     } } }
-    latestReviews(first: 30) { nodes { state submittedAt author { login } } }
+    latestReviews(first: 30) { nodes { state submittedAt author { login } commit { oid } } }
     reviews(last: 30) { nodes { state submittedAt body author { __typename login } } }
     comments(last: 40) { nodes { createdAt body author { __typename login } } }
     reviewThreads(last: 50) { nodes { isResolved path line
@@ -402,7 +470,9 @@ def parse_detail(pr: dict[str, Any]) -> Detail:
     reviewers = [
         Reviewer(
             _who(r.get("author")),
-            said.get(r.get("state") or "", "commented"),
+            STALE
+            if r.get("state") == "APPROVED" and _stale(pr, r)
+            else said.get(r.get("state") or "", "commented"),
             _when(r.get("submittedAt")),
         )
         for r in _nodes(pr, "latestReviews")
@@ -458,7 +528,6 @@ def parse_detail(pr: dict[str, Any]) -> Detail:
     remarks.sort(key=lambda remark: remark.when.timestamp() if remark.when else 0)
 
     summary = PullRequest.from_json(pr)
-    queue = pr.get("mergeQueueEntry") or {}
     return Detail(
         number=summary.number,
         title=summary.title,
@@ -472,7 +541,8 @@ def parse_detail(pr: dict[str, Any]) -> Detail:
         behind=pr.get("mergeStateStatus") == "BEHIND",
         blocked=pr.get("mergeStateStatus") == "BLOCKED",
         auto_merge=bool(pr.get("autoMergeRequest")),
-        queued=queue.get("position") if isinstance(queue.get("position"), int) else None,
+        queued=summary.queued,
+        queue=summary.queue,
         updated=summary.updated,
         checks=tuple(checks),
         reviewers=tuple(reviewers),

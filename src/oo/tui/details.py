@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import threading
+import time
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from functools import partial
@@ -30,7 +31,8 @@ from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
 from ..prompts import Run
-from . import clipboard, ops, pr
+from . import clipboard, footer, ops, pr
+from .asking import Permission, Question
 from .help import HelpScreen
 from .kept import KeptTab
 from .modals import ConfirmScreen
@@ -46,6 +48,9 @@ LISTED = 12
 # The most of what a task's agents said to hand on to the session that takes it from there.
 # It goes to Claude Code as its first prompt, on a command line, which only holds so much.
 HANDED_ON = 60_000
+# Seconds between looking again, of its own accord, at the environment that's showing: its
+# changes, its pull request and its sessions. Sooner while it's in the merge queue.
+EVERY, QUEUED_EVERY = 60.0, 30.0
 # What marks a tab whose session or agent is at work, has something to put to you, or failed.
 WORKING, WANTS_YOU, FAILED = "» ", "▲ ", "✕ "
 
@@ -61,8 +66,9 @@ class _Group:
 
 
 class DetailsScreen(Screen[None]):
-    # None of these show in a footer: ? lists them. The environment's own keys are the same
-    # ones the list has, and do the same things, to this environment.
+    # The line along the bottom names the ones that apply to the tab that's showing, and ?
+    # lists them all. The environment's own keys are the same ones the list has, and do the
+    # same things, to this environment.
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "back", show=False),
         Binding("question_mark", "help", show=False),
@@ -108,6 +114,7 @@ class DetailsScreen(Screen[None]):
         self._tabbed: set[str] = set()  # the sessions that have a tab, or one on its way
         self.pull: github.Detail | None = None  # its pull request in full, once GitHub has said
         self._asking_github = False
+        self._looked = 0.0  # when it all was last looked at, on the monotonic clock
 
     def compose(self) -> ComposeResult:
         with TabbedContent(id="tabs"):
@@ -117,6 +124,7 @@ class DetailsScreen(Screen[None]):
                 yield Static("", id="changes")
                 yield Static("Summary of changes", classes="section")
                 yield Static("", id="summary")
+                yield Static("Environment", classes="section")
                 yield Static("", id="facts")
             with TabPane("Pull request", id=PULL), VerticalScroll(id="pull-scroll"):
                 yield Static("", id="pull-page")
@@ -124,9 +132,7 @@ class DetailsScreen(Screen[None]):
 
     def on_mount(self) -> None:
         self._home = threading.get_ident()
-        self.look()
-        self.look_at_pull()
-        self.find_kept()
+        self._look_at_it_all()
         self.set_interval(1, self._pulse)
         self.watch(self, "focused", self._moved, init=True)
         queued, self._queued = self._queued, []
@@ -135,11 +141,27 @@ class DetailsScreen(Screen[None]):
 
     def on_screen_resume(self) -> None:
         if self.is_mounted:
-            self.look()
-            self.look_at_pull()
-            self.find_kept()
+            self._look_at_it_all()
             if pane := self._active_pane():
                 pane.attend()
+
+    def on_resize(self) -> None:
+        self._keys()
+
+    def _look_at_it_all(self, again: bool = False) -> None:
+        """Ask again about its changes, its pull request and its sessions."""
+        self._looked = time.monotonic()
+        self.look(again)
+        self.look_at_pull()
+        self.find_kept()
+
+    @property
+    def _in_queue(self) -> bool:
+        """Whether its pull request is in the merge queue, going by whoever said so last."""
+        listed = self.status.pr if self.status else None
+        return (listed is not None and listed.open and listed.queued is not None) or (
+            self.pull is not None and self.pull.queued is not None
+        )
 
     # Who has the keyboard.
 
@@ -150,24 +172,78 @@ class DetailsScreen(Screen[None]):
 
     def _moved(self, *_: object) -> None:
         """The cursor has moved: say at the bottom whose keys these are now."""
+        if self.is_mounted:
+            self._head()
+
+    def _keys(self) -> None:
+        """Name, along the bottom, the keys that do something in the tab that's showing.
+
+        What applies comes first: what's said on the screen above never names a key.
+        """
         if not self.is_mounted:
             return
+        focused, lead = self.focused, ""
+        tabs = self.query_one(TabbedContent)
+        shown: list[footer.Key]
+        around: list[footer.Key] = [("[ ]", "tabs"), ("n", "new session"), ("esc", "list")]
+        env, status = self.env, self.status
+        pull = status.pr if status else None
+        its: list[footer.Key] = [
+            ("s", "start" if env.phase == "stopped" else "stop"),
+            ("t", "terminal"),
+            ("l", "library"),
+            ("c", "Claude app"),
+            ("o", "editor"),
+            ("d", "delete"),
+        ]
         if self.in_session:
-            hint = Text.assemble(
-                ("Typing to Claude Code", f"bold {render.ACCENT}"),
-                ("  ·  ", render.FAINT),
-                ("ctrl+\\", "bold"),
-                (" back to oo's keys", render.FAINT),
-            )
+            lead = "Typing to Claude Code"
+            shown = [("ctrl+\\", "back to oo's keys")]
+        elif isinstance(focused, Permission):
+            always = f"always allow {focused.standing[1]}" if focused.standing else ""
+            shown = [("y", "allow"), ("a", always) if always else None, ("n", "deny")]
+            shown += [("[ ]", "tabs"), ("esc", "list"), ("?", "all keys")]
+        elif focused is not None and any(isinstance(a, Question) for a in focused.ancestors):
+            shown = [("enter", "choose"), ("↑↓", "move"), ("esc", "back"), ("?", "all keys")]
+        elif tab := self._active_kept():
+            links = bool(tab.terminal and tab.terminal.links())
+            shown = [("enter", "type to Claude"), ("x", "end session")]
+            shown += [("u", "copy last link") if links else None, *around, ("?", "all keys")]
+        elif pane := self._active_pane():
+            shown = [
+                ("enter", "answer") if pane.waiting else None,
+                ("x", "stop agent" if pane.busy else "close"),
+                ("u", "copy answer") if pane.result else None,
+                *around,
+                ("?", "all keys"),
+            ]
+        elif tabs.active in self._reports:
+            shown = [("u", "copy report"), ("x", "close"), *around, ("?", "all keys")]
+        elif tabs.active == PULL:
+            found = self.pull
+            shown = [
+                ("p", "open on GitHub"),
+                ("a", "have Claude address threads") if found and pr.address(found) else None,
+                ("f", "have Claude fix checks") if found and pr.fix(found) else None,
+                ("u", "copy link"),
+                ("r", "refresh"),
+                *around,
+                *its,
+                ("?", "all keys"),
+            ]
         else:
-            hint = Text.assemble(
-                ("?", "bold"),
-                (" keys  ·  ", render.FAINT),
-                ("esc", "bold"),
-                (" back", render.FAINT),
-            )
-        self.query_one("#hints", Static).update(hint)
-        self._head()
+            shown = [
+                *around,
+                ("r", "refresh"),
+                ("u", "copy summary") if self.summary else None,
+                *its[:3],
+                ("p", "pull request") if pull else None,
+                ("j", "ticket") if env.ticket_url else None,
+                *its[3:],
+                ("g", "group"),
+                ("?", "all keys"),
+            ]
+        self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2, lead))
 
     # What the environment is, and what it has changed.
 
@@ -207,32 +283,48 @@ class DetailsScreen(Screen[None]):
         name = env.branch or env.name or env.id
         tabs.get_tab(OVERVIEW).label = f"{WANTS_YOU if acting else ''}{name} · {env.phase}"
         pull = status.pr if status else None
-        if pull is not None:
+        if pull is not None and pull.open and pull.queued is not None:
+            # In the merge queue, where it is in that is what there is to know.
+            tabs.get_tab(PULL).label = f"#{pull.number} {pr.queued(pull.queued, pull.queue)}"
+        elif pull is not None:
             marks = {"failing": " ✕", "running": " »", "passing": " ✓"}
             mark = marks.get(pull.checks.state, "") if pull.checks and pull.open else ""
             tabs.get_tab(PULL).label = f"#{pull.number} {pull.state}{mark}"
+        self._keys()
 
     def _facts(self) -> None:
+        """Say what wants a look, and what the environment is: a line each, lined up."""
         env, status = self.env, self.status
         self._head()
         flags = [
-            Text.assemble(("▲ ", render.AMBER), flag.detail)
+            Text.assemble(("✓ ", render.GREEN) if flag.good else ("▲ ", render.AMBER), flag.detail)
             for flag in attention.flags(env, status)
         ]
         box = self.query_one("#flags", Static)
         box.display = bool(flags)
         box.update(Text("\n").join(flags))
-        pr = status.pr if status else None
-        parts = [
-            f"{env.repo} in {env.checkout}" if env.checkout else env.repo,
-            f"named {env.name}" if env.name else "",
-            f"ticket {env.ticket}" if env.ticket else "",
-            f"created {render.created(env.created)}",
-            f"ID {env.id}",
-            pr.url if pr else "",
+        pull = status.pr if status else None
+        active = render.ago(env.last_active) if env.last_active else ""
+        facts = [
+            ("Repository", env.repo, ""),
+            ("Branch", env.branch, ""),
+            ("Folder", env.checkout, ""),
+            ("Name", env.name, ""),
+            ("Ticket", env.ticket, env.ticket_url),
+            ("Pull request", pull.url if pull else "", pull.url if pull else ""),
+            ("Created", render.created(env.created) if env.created else "", ""),
+            ("Last active", active, ""),
+            ("ID", env.id, ""),
         ]
+        facts = [fact for fact in facts if fact[1]]
+        across = max(len(name) for name, _, _ in facts) + 2
         self.query_one("#facts", Static).update(
-            Text("  ·  ".join(part for part in parts if part), style=render.FAINT)
+            Text("\n").join(
+                Text.assemble(
+                    (f"{name:<{across}}", render.FAINT), (value, f"link {link}" if link else "")
+                )
+                for name, value, link in facts
+            )
         )
 
     def look(self, again: bool = False) -> None:
@@ -250,7 +342,7 @@ class DetailsScreen(Screen[None]):
 
     def _stopped(self) -> None:
         env = self.env
-        said = f"It's {env.phase}, so oo can't read its changes. s starts it."
+        said = f"It's {env.phase}, so oo can't read its changes."
         if env.changes:
             said += f"\nOna last saw uncommitted: {', '.join(env.changes[:LISTED])}"
         self.query_one("#changes", Static).update(Text(said, style=render.FAINT))
@@ -336,6 +428,7 @@ class DetailsScreen(Screen[None]):
             box.update(Text("Nothing has changed, so there's nothing to say.", style=render.FAINT))
         else:
             box.update(Markdown(self.summary))
+        self._keys()
 
     # Its pull request, in full.
 
@@ -366,16 +459,8 @@ class DetailsScreen(Screen[None]):
 
     def _show_pull(self, found: github.Detail) -> None:
         self.pull = found
-        page = pr.page(found, datetime.now(UTC))
-        # What can be handed to Claude from here, when there's anything to hand on.
-        offers = [
-            ("a", " has Claude address the unresolved threads") if pr.address(found) else None,
-            ("f", " has Claude fix the failed checks") if pr.fix(found) else None,
-        ]
-        for key, what in (offer for offer in offers if offer):
-            page.append("\n\n" if key == "a" or not offers[0] else "\n")
-            page.append(key, style="bold").append(what, style=render.FAINT)
-        self.query_one("#pull-page", Static).update(page)
+        self.query_one("#pull-page", Static).update(pr.page(found, datetime.now(UTC)))
+        self._keys()
 
     # Sessions: Claude Code itself, a tab each, kept running in the environment.
 
@@ -443,6 +528,10 @@ class DetailsScreen(Screen[None]):
         """Mark the tabs of sessions that are at work, or want you, a second at a time."""
         if getattr(self.app, "leaving", False):
             return
+        # While it's what you're looking at, it keeps itself up to date.
+        every = QUEUED_EVERY if self._in_queue else EVERY
+        if self.is_current and time.monotonic() - self._looked >= every:
+            self._look_at_it_all()
         tabs = self.query_one(TabbedContent)
         changed = False
         for tab in self.kept:
@@ -453,6 +542,7 @@ class DetailsScreen(Screen[None]):
                 changed = True
         if changed:
             self._tell_list()
+            self._keys()
 
     @on(KeptTab.Ended)
     async def _ended(self, event: KeptTab.Ended) -> None:
@@ -561,6 +651,7 @@ class DetailsScreen(Screen[None]):
         tab_pane = next(p for p in self.query(TabPane) if pane in p.query(ClaudePane))
         self.query_one(TabbedContent).get_tab(tab_pane).label = f"{mark}{pane.heading}"
         self._tell_list()
+        self._keys()
 
     def _tell_list(self) -> None:
         """Have the list show what's going on here now."""
@@ -592,6 +683,7 @@ class DetailsScreen(Screen[None]):
         A session is connected to, if it wasn't yet, but the cursor stays on the tabs: once
         it's in there, every key is Claude Code's.
         """
+        self._keys()
         if not self.is_current:
             return
         if pane := self._active_pane():
@@ -733,9 +825,7 @@ class DetailsScreen(Screen[None]):
 
     def action_refresh(self) -> None:
         """Ask git and Claude again about the changes, and look again for sessions."""
-        self.look(again=True)
-        self.look_at_pull()
-        self.find_kept()
+        self._look_at_it_all(again=True)
 
     def action_copy(self) -> None:
         """Copy what the tab is for: the summary, a session's last link, or what was said."""

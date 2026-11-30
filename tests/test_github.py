@@ -158,6 +158,53 @@ def test_a_pull_request_asked_about_in_full_comes_with_its_checks_and_reviews():
     assert pr.open and not pr.ready
 
 
+def commit(oid: str, when: str, generated: bool = False) -> dict:
+    by = {"name": "GitHub", "email": "noreply@github.com"} if generated else {"name": "Sam"}
+    parents = {"totalCount": 2 if generated else 1}
+    return {"commit": {"oid": oid, "committedDate": when, "parents": parents, "committer": by}}
+
+
+def approved_at(oid: str | None, *commits: dict, when: str = "2026-09-30T10:00:00Z") -> PullRequest:
+    review = {"state": "APPROVED", "author": {"login": "sam"}, "submittedAt": when}
+    review["commit"] = {"oid": oid} if oid else None
+    return PullRequest.from_json(
+        {
+            "number": 1,
+            "state": "OPEN",
+            "reviewDecision": "APPROVED",
+            "latestReviews": {"nodes": [review]},
+            "recent": {"nodes": list(commits)},
+        }
+    )
+
+
+def test_an_approval_goes_stale_once_work_is_pushed_after_it():
+    first, work = commit("aaa", "2026-09-30T09:00:00Z"), commit("bbb", "2026-09-30T11:00:00Z")
+    merge = commit("ccc", "2026-09-30T11:30:00Z", generated=True)
+    current = approved_at("aaa", first)
+    assert current.state == "approved" and current.reviews.approved == ("sam",)
+    # GitHub bringing the branch up to date isn't work, and leaves the approval standing.
+    assert approved_at("aaa", first, merge).state == "approved"
+    stale = approved_at("aaa", first, merge, work)
+    assert stale.state == "stale approval" and stale.open and not stale.ready
+    assert stale.reviews.approved == () and stale.reviews.stale == ("sam",)
+
+
+def test_an_approval_of_a_commit_thats_gone_goes_by_when_it_was_given():
+    rebased = commit("ddd", "2026-09-30T11:00:00Z")
+    assert approved_at("aaa", rebased).state == "stale approval"
+    assert approved_at(None, rebased).state == "stale approval"
+    assert approved_at("aaa", rebased, when="2026-09-30T11:05:00Z").state == "approved"
+
+
+def test_a_pull_request_in_the_merge_queue_knows_its_place():
+    entry = {"position": 3, "mergeQueue": {"entries": {"totalCount": 22}}}
+    queued = PullRequest.from_json({"number": 1, "state": "OPEN", "mergeQueueEntry": entry})
+    assert (queued.queued, queued.queue) == (3, 22)
+    waiting = PullRequest.from_json({"number": 1, "state": "OPEN", "mergeQueueEntry": None})
+    assert (waiting.queued, waiting.queue) == (None, 0)
+
+
 def test_a_pull_request_asked_about_briefly_has_neither():
     pr = PullRequest.from_json({"number": 1, "state": "OPEN", "url": "u"})
     assert pr.checks is None and pr.reviews is None and not pr.ready

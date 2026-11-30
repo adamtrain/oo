@@ -699,9 +699,9 @@ def test_a_pull_requests_loose_ends_can_be_handed_to_claude(world):
         await pilot.pause()
         assert not screen.kept
         await pilot.press("right_square_bracket")
-        page = text_of(screen, "#pull-page")
-        assert "a has Claude address the unresolved threads" in page
-        assert "f has Claude fix the failed checks" in page
+        # The keys for it are along the bottom, and nowhere in the page itself.
+        assert "a have Claude address threads  ·  f have Claude fix checks" in keys(screen)
+        assert "Claude" not in text_of(screen, "#pull-page")
         await pilot.press("a")
         threads = await kept_tab(pilot, screen, "oo-1")
         assert threads.heading == "Threads on #7"
@@ -736,13 +736,13 @@ def test_j_opens_the_ticket_a_branch_is_named_for(world, monkeypatch):
     async def scenario(pilot: Pilot) -> None:
         assert "Ticket FDE-390" in shown(fleet(pilot).query_one("#detail", Static))
         await pilot.press("j")  # oo doesn't know where tickets live yet
-        assert world.opened == []
+        assert world.opened == [] and "j ticket" not in keys(fleet(pilot))
         monkeypatch.setenv("OO_TICKET_URL", "https://tickets.example/browse/{}")
         await pilot.press("j")
         assert world.opened == ["https://tickets.example/browse/FDE-390"]
         # And from its details, where it's named too.
         screen = await open_details(pilot)
-        assert "ticket FDE-390" in text_of(screen, "#facts")
+        assert "Ticket        FDE-390" in text_of(screen, "#facts")
         await pilot.press("j")
         assert len(world.opened) == 2
 
@@ -777,7 +777,7 @@ def test_what_youve_looked_at_is_remembered_by_the_next_oo(world, tmp_path):
     assert json.loads(seen.read_text())["1111-busy"] == (NOW + timedelta(hours=1)).isoformat()
 
 
-def test_whats_under_the_list_goes_beside_it_on_a_wide_screen(world):
+def test_whats_under_the_list_stays_under_it_however_wide_the_screen(world):
     reviewed(world)
     world.github["1111-busy"] = BranchStatus(
         pr=PullRequest(
@@ -792,18 +792,13 @@ def test_whats_under_the_list_goes_beside_it_on_a_wide_screen(world):
     )
 
     async def scenario(pilot: Pilot) -> None:
-        main, detail = fleet(pilot).query_one("#main"), fleet(pilot).query_one("#detail", Static)
+        detail = fleet(pilot).query_one("#detail", Static)
         table = fleet(pilot).query_one(EnvTable)
-        assert main.has_class("wide")
-        assert detail.region.x > table.region.x and detail.region.y == table.region.y
-        assert detail.size.height == table.size.height
+        assert detail.region.y > table.region.y and detail.region.x == table.region.x
         said = shown(detail)
         assert "#7 Add the export" in said and "✕ 1 of 27  waiting on 4" in said
-        await pilot.resize_terminal(120, 40)
-        await pilot.pause()
-        assert not main.has_class("wide") and detail.region.y > table.region.y
 
-    drive(scenario, size=(180, 40))
+    drive(scenario, size=(200, 40))
 
 
 def test_an_environment_without_a_pull_request_has_no_tab_for_one(world):
@@ -867,7 +862,10 @@ def test_no_environments_points_at_making_one(world):
     world.envs.clear()
 
     async def scenario(pilot: Pilot) -> None:
-        assert "Press n to create one" in shown(pilot.app.screen.query_one("#detail", Static))
+        assert shown(fleet(pilot).query_one("#detail", Static)) == (
+            "You don't have any environments yet."
+        )
+        assert keys(fleet(pilot)).startswith("n new  ·  r refresh")
         await pilot.press("s", "d", "c", "t", "enter")  # nothing to act on, and nothing breaks
         await settle(pilot)
         assert world.calls == []
@@ -1526,6 +1524,11 @@ async def open_details(pilot: Pilot, *moves: str) -> DetailsScreen:
     return screen
 
 
+def keys(screen) -> str:
+    """The keys named along the bottom of a screen."""
+    return shown(screen.query_one("#hints", Static))
+
+
 def text_of(screen, selector: str) -> str:
     """What a Static shows, whatever it was given to show."""
     console = Console(width=200, color_system=None)
@@ -1567,9 +1570,14 @@ def test_enter_shows_an_environment_up_close(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         assert top(screen) == "sam/busy · running  #7 open"
-        facts = text_of(screen, "#facts")
-        assert "widgets in /workspaces/widgets" in facts
-        assert "1111-busy" in facts and PR_URL in facts
+        # What it is, a line each, with what each line is lined up down the left.
+        facts = text_of(screen, "#facts").splitlines()
+        assert facts[:3] == [
+            "Repository    widgets",
+            "Branch        sam/busy",
+            "Folder        /workspaces/widgets",
+        ]
+        assert f"Pull request  {PR_URL}" in facts and "ID            1111-busy" in facts
         found = text_of(screen, "#changes")
         assert "2 commits" in found and "1a2b3c4 add the export" in found
         assert "1 uncommitted" in found and "M a.py" in found and "a.py | 4 ++--" in found
@@ -1692,7 +1700,8 @@ def test_a_stopped_environment_says_what_ona_last_saw_rather_than_asking(world):
         screen = await open_details(pilot, "down", "down")
         assert world.asked_git == [] and world.summaries == []
         said = text_of(screen, "#changes")
-        assert "It's stopped, so oo can't read its changes. s starts it." in said
+        assert "It's stopped, so oo can't read its changes." in said
+        assert "s start" in keys(screen)
         assert "a.py" in text_of(screen, "#changes")
         assert "Stopped with 1 uncommitted file" in text_of(screen, "#flags")
 
@@ -2210,7 +2219,9 @@ def test_claude_asks_before_using_a_tool_and_y_lets_it(world):
         assert isinstance(screen, DetailsScreen)
         said = put_to_you(pane)
         assert "Claude wants to use Bash" in said and "git push origin HEAD" in said
-        assert "y allow" in said and "n deny" in said and "always" not in said
+        # How to answer is along the bottom, as every key is, and not in the question.
+        assert "allow" not in said
+        assert keys(screen).startswith("y allow  ·  n deny  ·  ")
         assert tab_names(screen) == ["Overview", "▲ bugs"]
         assert screen.waiting == 1
         # The cursor is on the question, so the answer is one key.
@@ -2263,7 +2274,7 @@ def test_a_allows_the_likes_of_it_for_the_rest_of_the_session(world):
 
     async def scenario(pilot: Pilot) -> None:
         pane = await session_asking(pilot, world, *turn)
-        assert "a always allow Bash(git push:*)" in put_to_you(pane)
+        assert "y allow  ·  a always allow Bash(git push:*)  ·  n deny" in keys(pilot.app.screen)
         await pilot.press("a")
         # The second push goes through unasked. The rm is another matter.
         await until(pilot, lambda: len(world.sessions[0].answered) == 2, "the second push")

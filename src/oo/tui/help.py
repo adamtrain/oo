@@ -12,6 +12,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Label, Static
 
 from .. import render
+from . import footer
 
 # What the list's keys do to the environment the cursor is on. The same keys do the same
 # things in an environment's details, to that environment.
@@ -96,7 +97,7 @@ class HelpScreen(ModalScreen[None]):
                 yield Static(Text(heading, style=f"bold {render.ACCENT}"), classes="section")
                 lines = [Text.assemble((f"{key:<8}", "bold"), what) for key, what in keys]
                 yield Static(Text("\n").join(lines))
-            yield Static(Text("Any key closes this.", style=render.FAINT), classes="hint")
+            yield Static(footer.line([("any key", "close")]), classes="keys")
 
     def on_key(self) -> None:
         self.dismiss(None)

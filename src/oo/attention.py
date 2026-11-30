@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .envs import Env
-from .github import BranchStatus, PullRequest
+from .github import STALE, BranchStatus, PullRequest
 
 # How long a running environment can go with nothing happening in it before it's flagged.
 IDLE_AFTER = timedelta(hours=1)
@@ -14,9 +14,9 @@ IDLE_AFTER = timedelta(hours=1)
 
 @dataclass(frozen=True, slots=True)
 class Flag:
-    kind: str  # idle, merged, unpushed, ci, changes, threads, conflicts or ready
+    kind: str  # idle, merged, unpushed, ci, changes, stale, threads, conflicts, queued or ready
     short: str  # for the list, e.g. `idle 3h`
-    detail: str  # a sentence saying what's up, and what to do about it
+    detail: str  # a sentence saying what's up
     good: bool = False  # whether it's good news, like a pull request that's ready to merge
 
 
@@ -48,7 +48,7 @@ def flags(env: Env, status: BranchStatus | None, now: datetime | None = None) ->
             Flag(
                 "idle",
                 f"idle {span(quiet)}",
-                f"Running, with nothing happening in it for {span(quiet)}. Press s to stop it.",
+                f"Running, with nothing happening in it for {span(quiet)}.",
             )
         )
     pr = status.pr if status else None
@@ -66,7 +66,7 @@ def flags(env: Env, status: BranchStatus | None, now: datetime | None = None) ->
             Flag(
                 "merged",
                 "merged",
-                f"Pull request #{pr.number} is merged, so it's safe to delete. Press d.",
+                f"Pull request #{pr.number} is merged, so it's safe to delete.",
             )
         )
     elif env.phase == "stopped" and work:
@@ -77,23 +77,35 @@ def flags(env: Env, status: BranchStatus | None, now: datetime | None = None) ->
 def review(pr: PullRequest) -> list[Flag]:
     """What an open pull request wants of you, going by its checks and reviews.
 
-    A draft's failing checks aren't flagged: it's a draft because it isn't finished.
+    A draft's failing checks aren't flagged: it's a draft because it isn't finished. Nor are
+    those of one in the merge queue, which has its checks in hand.
     """
     found = []
     if not pr.open:
         return found
     checks, reviews = pr.checks, pr.reviews
-    if checks and checks.state == "failing" and pr.state != "draft":
+    waiting = pr.queued is not None
+    if checks and checks.state == "failing" and pr.state != "draft" and not waiting:
         found.append(
             Flag(
                 "ci",
                 "CI failing",
-                f"{checks.failed} of {checks.total} checks on #{pr.number} failed. p opens it.",
+                f"{checks.failed} of {checks.total} checks on #{pr.number} failed.",
             )
         )
     if reviews and reviews.changes:
         who = " and ".join(reviews.changes)
         found.append(Flag("changes", "changes asked", f"{who} asked for changes on #{pr.number}."))
+    if reviews and reviews.stale and not reviews.approved:
+        who = " and ".join(reviews.stale)
+        found.append(
+            Flag(
+                "stale",
+                STALE,
+                f"{who} approved #{pr.number} before its latest work was pushed, so the "
+                "approval no longer counts.",
+            )
+        )
     if reviews and reviews.threads:
         count = reviews.threads
         threads = "1 review thread is" if count == 1 else f"{count} review threads are"
@@ -106,6 +118,16 @@ def review(pr: PullRequest) -> list[Flag]:
         )
     if pr.conflicts:
         found.append(Flag("conflicts", "conflicts", f"#{pr.number} conflicts with its base."))
+    if waiting:
+        of = f" of {pr.queue}" if pr.queue >= (pr.queued or 0) else ""
+        found.append(
+            Flag(
+                "queued",
+                "in merge queue",
+                f"#{pr.number} is in the merge queue: {pr.queued}{of}.",
+                good=True,
+            )
+        )
     if pr.ready:
         found.append(
             Flag(

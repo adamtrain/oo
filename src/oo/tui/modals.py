@@ -16,6 +16,7 @@ from textual.widgets.option_list import Option
 
 from .. import render
 from ..store import Settings
+from . import footer
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -51,10 +52,9 @@ class ConfirmScreen(ModalScreen[bool]):
                 yield Label(self.caution, classes="caution", markup=False)
             if self.note:
                 yield Label(self.note, classes="note", markup=False)
-            keys = Text.assemble(
-                (self.key, "bold"), f" {self.yes.lower()}", "  ·  ", ("n", "bold"), " cancel"
+            yield Static(
+                footer.line([(self.key, self.yes.lower()), ("n", "cancel")]), classes="keys"
             )
-            yield Static(keys, classes="keys")
 
     def action_answer(self, capital: bool) -> None:
         if self.caution and not capital:
@@ -151,9 +151,7 @@ class GroupScreen(ModalScreen[str | None]):
             ]
             none = Text("No group" + ("  ✓" if not self.current else ""), style=render.FAINT)
             yield OptionList(*options, Option(none, id=NONE), id="groups")
-            yield Input(
-                placeholder="Or type a new group's name, then Enter", id="new", compact=True
-            )
+            yield Input(placeholder="Or a new group's name", id="new", compact=True)
 
     def on_mount(self) -> None:
         # With no groups yet, the only thing to do is name one.
@@ -208,7 +206,7 @@ class LogScreen(ModalScreen[None]):
             yield Label("What oo has done", classes="title")
             said = "\n".join(self.history) or "Nothing yet."
             yield Static(Text(said), id="history")
-            yield Static("Any key closes this.", classes="hint")
+            yield Static(footer.line([("any key", "close")]), classes="keys")
 
     def on_mount(self) -> None:
         self.query_one(VerticalScroll).scroll_end(animate=False)

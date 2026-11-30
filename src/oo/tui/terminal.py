@@ -22,6 +22,7 @@ import pyte
 from pyte.screens import StaticDefaultDict
 from rich.segment import Segment
 from rich.style import Style
+from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
@@ -31,6 +32,8 @@ from textual.screen import ModalScreen
 from textual.strip import Strip
 from textual.widget import Widget
 from textual.widgets import Static
+
+from . import footer
 
 # Takes the terminal on its stdin as its own, then becomes the command. A fresh Python does
 # this, because it can't be done safely between fork and exec in a process with threads.
@@ -526,10 +529,9 @@ class TerminalScreen(ModalScreen[None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box terminal"):
-            yield Static(
-                f"{self.heading}  ·  ctrl+\\ hides it and leaves it running", id="bar", markup=False
-            )
+            yield Static(Text(self.heading, style="bold"), id="bar")
             yield self.terminal
+            yield Static(footer.line([("ctrl+\\", "hide it, and leave it running")]), id="under")
 
     @on(Terminal.Finished)
     def _finished(self, event: Terminal.Finished) -> None:
@@ -537,8 +539,9 @@ class TerminalScreen(ModalScreen[None]):
         # That stays up until you've read it.
         if event.code and time.monotonic() - self._began < QUICK:
             self.query_one("#bar", Static).update(
-                f"{self.heading}  ·  it ended with exit code {event.code}. Press a key to close."
+                Text(f"{self.heading}  ·  it ended with exit code {event.code}", style="bold")
             )
+            self.query_one("#under", Static).update(footer.line([("any key", "close")]))
         else:
             self._end()
 

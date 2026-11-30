@@ -7,7 +7,7 @@ from datetime import datetime
 from rich.text import Text
 
 from .. import render
-from ..github import Check, Detail, PullRequest, Remark
+from ..github import STALE, Check, Detail, PullRequest, Remark
 
 # How many lines of what someone wrote to show, and how long each can be.
 LINES, WIDTH = 6, 160
@@ -28,9 +28,20 @@ def number(pr: PullRequest, unread: bool = False) -> Text:
     return cell
 
 
+def queued(place: int, of: int = 0) -> str:
+    """Where it is in the merge queue, like `queued 3 of 22`."""
+    return f"queued {place} of {of}" if of >= place else f"queued {place}"
+
+
 def checks(pr: PullRequest) -> Text:
-    """How its checks stand, like `✕ 1 of 27`, `» 4 of 27` or `✓ 27`."""
+    """How its checks stand, like `✕ 1 of 27`, `» 4 of 27` or `✓ 27`.
+
+    One in the merge queue says where it is in that instead, like `queued 3 of 22`: its
+    checks are the queue's business by then.
+    """
     found = pr.checks
+    if pr.open and pr.queued is not None:
+        return Text(queued(pr.queued, pr.queue), style=render.GREEN)
     if not pr.open or found is None or not found.total:
         return Text("")
     if found.state == "failing":
@@ -41,7 +52,11 @@ def checks(pr: PullRequest) -> Text:
 
 
 def reviews(pr: PullRequest) -> Text:
-    """Where its reviews have got to, like `approved 2`, `changes: sam` or `waiting on 4`."""
+    """Where its reviews have got to, like `approved 2`, `changes: sam` or `waiting on 4`.
+
+    An approval from before work was last pushed is a `stale approval`, and never counted
+    among the approvals.
+    """
     found = pr.reviews
     if not pr.open or found is None:
         return Text("")
@@ -49,6 +64,12 @@ def reviews(pr: PullRequest) -> Text:
         cell = Text(f"changes: {', '.join(found.changes)}", style=render.AMBER)
     elif found.approved:
         cell = Text(f"approved {len(found.approved)}", style=render.GREEN)
+        if found.stale:
+            cell.append(" · ", style=render.FAINT)
+            cell.append(f"{len(found.stale)} stale", style=render.AMBER)
+    elif found.stale:
+        count = len(found.stale)
+        cell = Text(STALE if count == 1 else f"{count} stale approvals", style=render.AMBER)
     elif found.waiting:
         cell = Text(f"waiting on {found.waiting}", style=render.FAINT)
     elif found.commented:
@@ -66,10 +87,13 @@ def merging(detail: Detail) -> Text:
     if detail.state in ("merged", "closed"):
         return Text(f"It's {detail.state}.", style=render.FAINT)
     if detail.queued is not None:
-        return Text(f"In the merge queue, at {detail.queued}.", style=render.GREEN)
+        place = queued(detail.queued, detail.queue).removeprefix("queued ")
+        return Text(f"In the merge queue: {place}.", style=f"bold {render.GREEN}")
     tally = detail.tally
     asked = [reviewer.name for reviewer in detail.reviewers if reviewer.state == "asked"]
     changes = [r.name for r in detail.reviewers if r.state == "changes requested"]
+    stale = [r.name for r in detail.reviewers if r.state == STALE]
+    approved = any(r.state == "approved" for r in detail.reviewers)
     threads = sum(1 for remark in detail.remarks if remark.kind == "thread" and not remark.resolved)
     waits = [
         "it's a draft" if detail.state == "draft" else "",
@@ -79,6 +103,9 @@ def merging(detail: Detail) -> Text:
         if tally.running
         else "",
         f"{' and '.join(changes)} asked for changes" if changes else "",
+        f"{' and '.join(stale)} approved it before the latest work was pushed"
+        if stale and not approved
+        else "",
         f"a review is needed from {', '.join(asked)}"
         if asked and detail.state != "approved"
         else "",
@@ -120,7 +147,7 @@ def _said(remark: Remark, now: datetime) -> list[Text]:
         head.append(part, style=look)
     if remark.bot:
         # What programs write runs long, and is theirs to read on GitHub.
-        return [head.append("  (written by a bot: p opens it on GitHub)", style=render.FAINT)]
+        return [head.append("  (written by a bot)", style=render.FAINT)]
     written = [line.rstrip() for line in remark.body.strip().splitlines() if line.strip()]
     lines = [
         Text(f"    {line[:WIDTH]}{'…' if len(line) > WIDTH else ''}") for line in written[:LINES]
@@ -144,20 +171,22 @@ def page(detail: Detail, now: datetime) -> Text:
         merging(detail),
     ]
 
-    tally = detail.tally
-    counted = [
-        f"{tally.failed} failed" if tally.failed else "",
-        f"{tally.running} running" if tally.running else "",
-        f"{tally.passed} passed" if tally.passed else "",
-        f"{tally.skipped} skipped" if tally.skipped else "",
-    ]
-    lines += [Text(""), Text.assemble(("Checks", f"bold {render.ACCENT}"), "  ")]
-    lines[-1].append(" · ".join(c for c in counted if c) or "none", style=render.FAINT)
-    # The ones that passed or were skipped are only counted: there can be dozens.
-    lines += [_check(check) for check in detail.checks if check.state in ("failed", "running")]
+    # Once it's in the merge queue its checks are the queue's to worry about, not yours.
+    if detail.queued is None:
+        tally = detail.tally
+        counted = [
+            f"{tally.failed} failed" if tally.failed else "",
+            f"{tally.running} running" if tally.running else "",
+            f"{tally.passed} passed" if tally.passed else "",
+            f"{tally.skipped} skipped" if tally.skipped else "",
+        ]
+        lines += [Text(""), Text.assemble(("Checks", f"bold {render.ACCENT}"), "  ")]
+        lines[-1].append(" · ".join(c for c in counted if c) or "none", style=render.FAINT)
+        # The ones that passed or were skipped are only counted: there can be dozens.
+        lines += [_check(check) for check in detail.checks if check.state in ("failed", "running")]
 
     lines += [Text(""), Text("Reviewers", style=f"bold {render.ACCENT}")]
-    looks = {"approved": render.GREEN, "changes requested": render.AMBER}
+    looks = {"approved": render.GREEN, STALE: render.AMBER, "changes requested": render.AMBER}
     for reviewer in detail.reviewers:
         when = f"  {render.ago(reviewer.when, now)}" if reviewer.when else ""
         lines.append(
@@ -208,9 +237,12 @@ def address(detail: Detail) -> str:
 
 
 def fix(detail: Detail) -> str:
-    """A prompt asking Claude to get the failing checks passing. Nothing if none have failed."""
+    """A prompt asking Claude to get the failing checks passing.
+
+    Nothing if none have failed, or if it's in the merge queue, where they aren't yours to fix.
+    """
     failed = [check for check in detail.checks if check.state == "failed"]
-    if not failed:
+    if not failed or detail.queued is not None:
         return ""
     listed = "\n".join(
         f"- {check.name}" + (f": {check.url}" if check.url else "") for check in failed

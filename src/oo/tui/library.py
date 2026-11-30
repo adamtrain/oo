@@ -17,6 +17,7 @@ from textual.widgets.option_list import Option
 
 from .. import render
 from ..prompts import BLANK, PROMPTS_VAR, Prompt, Run
+from . import footer
 
 # Where something from the library can be sent: your clipboard, a new session in the Claude
 # desktop app, Claude Code itself in the environment, or, for a task, agents run by oo.
@@ -87,10 +88,10 @@ class LibraryScreen(ModalScreen[Chosen | None]):
                 yield OptionList(id="names")
                 with VerticalScroll(id="preview"):
                     yield Static("", id="body")
+            yield Static(Text(f"Kept in {_tilde(self.folder)}"), classes="note")
             yield Static(
-                f"↑↓ to choose · Enter to use it · Esc to close · kept in {_tilde(self.folder)}",
-                classes="hint",
-                markup=False,
+                footer.line([("↑↓", "choose"), ("enter", "use it"), ("esc", "close")]),
+                classes="keys",
             )
 
     def on_mount(self) -> None:
@@ -187,8 +188,9 @@ class FillScreen(ModalScreen[Chosen | None]):
                     yield Button("Run in environment", variant="primary", id=RUN)
                     yield Button("Type into Claude app", id=DESKTOP)
                 yield Button("Copy", id=COPY, variant="default" if self.where else "primary")
-            sent = f"For {self.where} · " if self.where else ""
-            yield Static(f"{sent}Tab between fields · Esc to go back", classes="hint", markup=False)
+            if self.where:
+                yield Static(Text(f"For {self.where}"), classes="note")
+            yield Static(footer.line([("tab", "next field"), ("esc", "back")]), classes="keys")
 
     def on_mount(self) -> None:
         self._show()

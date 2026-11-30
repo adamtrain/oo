@@ -43,7 +43,6 @@ class ClaudePane(Vertical):
     }
     ClaudePane Permission, ClaudePane Question { height: auto; }
     ClaudePane Permission:focus { background: $boost; }
-    ClaudePane .keys { color: $text-muted; margin-top: 1; }
     ClaudePane .choices { height: auto; max-height: 12; margin-top: 1; border: none; }
     """
 

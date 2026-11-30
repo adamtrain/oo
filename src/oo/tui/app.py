@@ -16,7 +16,6 @@ from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Container
 from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
@@ -30,7 +29,7 @@ from ..envs import Env, branch_prefix, by_branch
 from ..github import BranchStatus, GitHubError, NoGh
 from ..ona import OnaError
 from ..store import Groups, Settings
-from . import clipboard, ops, pr
+from . import clipboard, footer, ops, pr
 from .details import DetailsScreen
 from .help import HelpScreen
 from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
@@ -41,6 +40,8 @@ from .terminal import TerminalScreen
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
 REFRESH = 10.0
 GITHUB_EVERY = 60.0
+# And how often it's asked while a pull request is in the merge queue, where things move.
+QUEUED_EVERY = 30.0
 # Seconds between the keeper's own looks at whether bk needs signing in anywhere, and how old
 # the list on screen can get before it asks Ona what's running for itself.
 KEEP_EVERY = REFRESH
@@ -49,9 +50,6 @@ STALE_AFTER = 2 * REFRESH
 FLAG = "▲"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
-# How wide the screen has to be for what's under the list to go beside it instead, and how
-# wide that is then.
-WIDE, BESIDE = 165, 46
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Attention", "Review", "Active", "CI", "Changes")
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
@@ -98,7 +96,8 @@ class _Say:
 
 
 class FleetScreen(Screen[None]):
-    # None of these show in a footer: ? lists them.
+    # The line along the bottom names the ones that apply where the cursor is, and ? lists
+    # them all.
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("t", "connect", show=False),
         Binding("l", "library", show=False),
@@ -151,22 +150,10 @@ class FleetScreen(Screen[None]):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="strip")
-        # Side by side when there's the width for it, and one above the other when not.
-        with Container(id="main"):
-            yield EnvTable(id="envs", cursor_type="row")
-            yield Static("", id="detail")
+        yield EnvTable(id="envs", cursor_type="row")
+        yield Static("", id="detail")
         yield Static("", id="latest")
-        yield Static(
-            Text.assemble(
-                ("?", "bold"),
-                (" keys  ·  ", render.FAINT),
-                ("enter", "bold"),
-                (" details  ·  ", render.FAINT),
-                ("L", "bold"),
-                (" log", render.FAINT),
-            ),
-            id="hints",
-        )
+        yield Static("", id="hints")
 
     def on_mount(self) -> None:
         self._home = threading.get_ident()
@@ -276,7 +263,9 @@ class FleetScreen(Screen[None]):
         """Ask GitHub about the branches, if it's been a while or they've changed."""
         about = {(e.id, e.branch, e.commit) for e in envs}
         waited = time.monotonic() - self._github_asked
-        if self._no_gh or (about == self._github_about and waited < GITHUB_EVERY):
+        queued = any(s.pr and s.pr.open and s.pr.queued for s in (self.github or {}).values())
+        every = QUEUED_EVERY if queued else GITHUB_EVERY
+        if self._no_gh or (about == self._github_about and waited < every):
             return
         self._github_asked, self._github_about = time.monotonic(), about
         try:
@@ -350,10 +339,18 @@ class FleetScreen(Screen[None]):
                 continue
             said = []
             was = old.checks.state if old.checks else ""
-            if new.checks and new.checks.state != was and new.checks.state != "running":
+            waiting = new.queued is not None
+            moved = new.checks and new.checks.state != was and new.checks.state != "running"
+            if new.checks and moved and not waiting:
                 said.append(f"its checks are {new.checks.state}")
             if new.state != old.state and new.state in ("approved", "changes requested", "merged"):
                 said.append("it's " + new.state.replace("requested", "asked for"))
+            if new.state != old.state and new.state == github.STALE:
+                said.append("its approval has gone stale")
+            if waiting and old.queued is None:
+                said.append("it's in the merge queue")
+            elif new.open and old.queued is not None and not waiting:
+                said.append("it's out of the merge queue")
             if new.reviews and old.reviews and new.reviews.threads > old.reviews.threads:
                 more = new.reviews.threads - old.reviews.threads
                 said.append(f"{more} new review thread{'' if more == 1 else 's'}")
@@ -361,7 +358,7 @@ class FleetScreen(Screen[None]):
                 more = new.comments - old.comments
                 said.append(f"{more} new comment{'' if more == 1 else 's'}")
             if said:
-                bad = "failing" in said[0] or "changes" in " ".join(said)
+                bad = any(word in " ".join(said) for word in ("failing", "changes", "stale", "out"))
                 line = f"#{new.number} on {names[env_id]}: {', '.join(said)}"
                 self.log_line(render.warning_line(line) if bad else render.success_line(line))
                 self.toast(line, "warning" if bad else "information", title="Pull request")
@@ -503,7 +500,7 @@ class FleetScreen(Screen[None]):
                 max(len(heading) * (heading != "flag"), *(row[i].cell_len for row in rows), 1) + 2
                 for i, heading in enumerate(headings)
             ]
-            if sum(needs) <= self._room():
+            if sum(needs) <= self.size.width:
                 break
             if extra in headings:
                 gone = headings.index(extra)
@@ -536,10 +533,6 @@ class FleetScreen(Screen[None]):
                 table.move_cursor(row=min(was_at, len(keys) - 1))
         self._title(sum(1 for env in envs if self._wants_you(env, flagged[env.id])))
         self.describe()
-
-    def _room(self) -> int:
-        """How many columns the list has to itself."""
-        return self.size.width - (BESIDE if self.size.width >= WIDE else 0)
 
     def _with_reviews(
         self, envs: list[Env], headings: list[str], cells: list[list[Text]]
@@ -593,9 +586,9 @@ class FleetScreen(Screen[None]):
         return None
 
     def on_resize(self) -> None:
-        self.query_one("#main").set_class(self.size.width >= WIDE, "wide")
         if self._answered:
             self.draw()
+        self._keys()
 
     def _title(self, flagged: int = 0) -> None:
         running = sum(1 for e in self.envs if e.running)
@@ -616,16 +609,17 @@ class FleetScreen(Screen[None]):
     @on(DataTable.RowHighlighted)
     def describe(self) -> None:
         """Say more about the environment the cursor is on, under the list."""
+        self._keys()
         detail = self.query_one("#detail", Static)
         env = self.selected
         if group := self.selected_group:
-            detail.update(
-                Text(f"{group} is a group of yours. g renames it, and d deletes it.", render.FAINT)
-            )
+            count = sum(1 for e in self.envs if self.groups.of.get(e.id) == group)
+            holds = f"{count} environment{'' if count == 1 else 's'}" if count else "nothing yet"
+            detail.update(Text(f"{group} is a group of yours, with {holds} in it.", render.FAINT))
             return
         if env is None:
             empty = self._answered and not self.envs
-            detail.update("You don't have any environments yet. Press n to create one." * empty)
+            detail.update("You don't have any environments yet." * empty)
             return
         lines = [
             Text.assemble(
@@ -654,6 +648,32 @@ class FleetScreen(Screen[None]):
         if env.ticket:
             lines.append(Text(f"Ticket {env.ticket}", style=render.FAINT))
         detail.update(Text("\n").join(lines))
+
+    def _keys(self) -> None:
+        """Name, along the bottom, the keys that do something where the cursor is."""
+        env = self.selected
+        rest = [("n", "new"), ("r", "refresh"), ("L", "log"), (",", "settings"), ("?", "all keys")]
+        if self.selected_group:
+            shown = [("g", "rename group"), ("d", "delete group"), *rest]
+        elif env is None:
+            shown = rest
+        else:
+            status = self._status(env)
+            stopped = env.phase == "stopped"
+            shown = [
+                ("enter", "details"),
+                ("t", "terminal"),
+                ("s", "start" if stopped else "stop"),
+                ("p", "pull request") if status and status.pr else None,
+                ("l", "library"),
+                ("c", "Claude app"),
+                ("o", "editor"),
+                ("d", "delete"),
+                ("g", "group"),
+                ("j", "ticket") if env.ticket_url else None,
+                *rest,
+            ]
+        self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
 
     def show_working(self, message: str, seconds: float | None = None) -> None:
         """Say what's under way, in place of the last thing done, for as long as it is."""
@@ -994,15 +1014,8 @@ class OoApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     #strip { height: 1; background: $panel; }
-    #main { height: 1fr; }
     #envs { height: 1fr; }
     #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel; }
-    #main.wide { layout: horizontal; }
-    #main.wide #envs { width: 1fr; }
-    #main.wide #detail {
-        width: 46; height: 100%; max-height: 100%;
-        border-top: none; border-left: solid $panel;
-    }
     #latest { height: 1; padding: 0 1; }
     #hints { height: 1; padding: 0 1; }
 
@@ -1026,7 +1039,7 @@ class OoApp(App[None]):
     .box.help { width: 84; }
     .box.help .section { margin-top: 1; }
     .box.terminal { width: 96%; height: 96%; padding: 0 1; }
-    .box.terminal #bar { height: 1; color: $text-muted; }
+    .box.terminal #bar, .box.terminal #under { height: 1; color: $text-muted; }
     .title { text-style: bold; margin-bottom: 1; }
     .caution { color: $warning; margin-bottom: 1; }
     .note { color: $text-muted; }
@@ -1050,7 +1063,7 @@ class OoApp(App[None]):
     DetailsScreen .section { text-style: bold; color: $primary; margin-top: 1; }
     DetailsScreen #facts, DetailsScreen #changes, DetailsScreen #summary { height: auto; }
     DetailsScreen #flags { height: auto; margin-top: 1; }
-    DetailsScreen #facts { margin-top: 1; }
+    DetailsScreen #hints { height: 1; padding: 0 1; }
     """
 
     def __init__(self) -> None:

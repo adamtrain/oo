@@ -62,7 +62,10 @@ def describe(tool: str, asked: dict[str, Any]) -> Text:
 
 
 class Permission(Vertical, can_focus=True):
-    """Claude Code wanting your say-so to use a tool: what it would do, and keys to answer with."""
+    """Claude Code wanting your say-so to use a tool: what it would do, for a key to answer.
+
+    The keys are y, a and n. The screen it's on names them along its bottom line.
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", f"say('{ALLOW}')", "Allow"),
@@ -85,13 +88,6 @@ class Permission(Vertical, can_focus=True):
 
     def compose(self) -> ComposeResult:
         yield Static(describe(self.asked.name, self.asked.data["input"]), classes="what")
-        keys = Text.assemble(("y", "bold"), " allow")
-        if self.standing:
-            keys.append_text(
-                Text.assemble("  ·  ", ("a", "bold"), f" always allow {self.standing[1]}")
-            )
-        keys.append_text(Text.assemble("  ·  ", ("n", "bold"), " deny"))
-        yield Static(keys, classes="keys")
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         return bool(self.standing) if parameters == (ALWAYS,) else True
@@ -136,7 +132,7 @@ class Question(Vertical):
     def compose(self) -> ComposeResult:
         yield Static("", classes="what")
         yield OptionList(classes="choices")
-        yield Input(placeholder="Type your answer, then Enter", classes="own")
+        yield Input(placeholder="Your answer", classes="own")
 
     def on_mount(self) -> None:
         self.query_one(Input).display = False

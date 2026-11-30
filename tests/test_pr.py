@@ -28,6 +28,10 @@ def test_checks_in_a_few_characters():
     assert pr.checks(pull(checks=Checks())).plain == ""
     assert pr.checks(pull()).plain == ""
     assert pr.checks(pull("merged", checks=Checks("failing", failed=1))).plain == ""
+    # In the merge queue, its place there stands in for its checks.
+    queued = pull("approved", checks=Checks("running", running=4), queued=3, queue=22)
+    assert pr.checks(queued).plain == "queued 3 of 22"
+    assert pr.checks(pull(queued=1)).plain == "queued 1"
 
 
 def test_reviews_in_a_few_words():
@@ -40,6 +44,10 @@ def test_reviews_in_a_few_words():
     assert cell(commented=("sam",)) == "1 commented"
     assert cell(approved=("sam",), threads=2) == "approved 1 · 2 open"
     assert cell(threads=1) == "1 open"
+    # An approval from before the latest work is never counted as one.
+    assert cell(stale=("sam",)) == "stale approval"
+    assert cell(stale=("sam", "kim"), waiting=1) == "2 stale approvals"
+    assert cell(approved=("kim",), stale=("sam",)) == "approved 1 · 1 stale"
     assert cell() == ""
     assert pr.reviews(pull()).plain == ""
 
@@ -67,11 +75,28 @@ def test_merging_says_whats_in_the_way():
     )
 
 
+def test_a_stale_approval_is_in_the_way_and_reads_as_one():
+    stale = detail(reviewers=(Reviewer("sam", "stale approval", NOW),))
+    assert pr.merging(stale).plain == (
+        "Not ready to merge: sam approved it before the latest work was pushed."
+    )
+    assert "  sam  stale approval  just now" in pr.page(stale, NOW).plain
+
+
+def test_the_page_leaves_checks_to_the_merge_queue():
+    queued = detail(state="approved", queued=2, queue=9, checks=(Check("bk", "failed"),))
+    page = pr.page(queued, NOW).plain
+    assert "In the merge queue: 2 of 9." in page
+    assert "Checks" not in page and "bk" not in page
+    assert pr.fix(queued) == ""
+
+
 def test_merging_says_when_nothing_is():
     assert pr.merging(detail(state="approved", auto_merge=True)).plain == (
         "Ready to merge. Auto-merge is on."
     )
-    assert pr.merging(detail(queued=3)).plain == "In the merge queue, at 3."
+    assert pr.merging(detail(queued=3)).plain == "In the merge queue: 3."
+    assert pr.merging(detail(queued=3, queue=22)).plain == "In the merge queue: 3 of 22."
     assert pr.merging(detail(state="merged")).plain == "It's merged."
 
 
@@ -139,7 +164,7 @@ def test_the_page_puts_what_wants_you_first_and_folds_away_the_rest():
     assert "  kim · 3h ago · b.py:2 · resolved\n    Old point.\n" in said
     assert "  alex · 2h ago · commented\n    A few notes.\n" in said
     # What a bot wrote is only mentioned.
-    assert said.endswith("  greptile · just now  (written by a bot: p opens it on GitHub)")
+    assert said.endswith("  greptile · just now  (written by a bot)")
     assert "Report" not in page
 
 
