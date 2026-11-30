@@ -1,4 +1,4 @@
-"""A conversation with Claude Code in an environment, run by oo and shown in a pane of its own."""
+"""One of a task's agents: Claude Code run by oo in an environment, and shown as it goes."""
 
 from __future__ import annotations
 
@@ -11,7 +11,7 @@ from textual import on
 from textual.app import ComposeResult
 from textual.containers import Vertical
 from textual.message import Message
-from textual.widgets import Input, RichLog, Static
+from textual.widgets import RichLog, Static
 
 from .. import headless, render
 from ..envs import Env
@@ -25,11 +25,12 @@ DENIED_HINT = (
 
 
 class ClaudePane(Vertical):
-    """One session: what Claude says and does as it goes, and a line to answer on.
+    """One agent: what Claude says and does as it works on the prompt it was given.
 
-    Give it a `prompt` to start on straight away, or none to wait for you to type one. When
-    Claude Code wants your say-so to use a tool, or Claude has a question, that comes up
-    above the line you type on, and the turn waits there for you.
+    It's there to read. The only things to answer are what it puts to you: when Claude Code
+    wants your say-so to use a tool, or Claude has a question, that comes up underneath,
+    and the agent waits there for you. To carry on a conversation, use a session of Claude
+    Code itself.
     """
 
     DEFAULT_CSS = """
@@ -89,10 +90,6 @@ class ClaudePane(Vertical):
         yield RichLog(classes="talk", wrap=True, markup=False)
         yield Vertical(classes="asking")
         yield Static("", classes="state")
-        yield Input(
-            placeholder=f"Ask Claude Code something, in {render.names([self.env])}",
-            classes="reply",
-        )
 
     def on_mount(self) -> None:
         if self.first:
@@ -100,9 +97,6 @@ class ClaudePane(Vertical):
 
     def on_unmount(self) -> None:
         self.stop()
-
-    def focus_reply(self) -> None:
-        self.query_one(".reply", Input).focus()
 
     def attend(self) -> bool:
         """Put the cursor on what Claude has put to you, if anything. Returns whether it has."""
@@ -115,7 +109,6 @@ class ClaudePane(Vertical):
     def turn(self, prompt: str) -> None:
         """Send `prompt` as the next thing you say, and show what comes of it."""
         self.busy, self.failed = True, False
-        self.query_one(".reply", Input).disabled = True
         self.query_one(RichLog).write(
             Text.assemble(("> ", f"bold {render.ACCENT}"), (prompt, "bold"))
         )
@@ -292,17 +285,8 @@ class ClaudePane(Vertical):
         if self.is_attached:
             self._put_up()
             self._state("")
-            self.query_one(".reply", Input).disabled = False
         self.post_message(self.Changed(self))
         self.post_message(self.Turned(self, not self.failed, self.result))
-
-    @on(Input.Submitted, ".reply")
-    def _reply(self, event: Input.Submitted) -> None:
-        event.stop()
-        said = event.value.strip()
-        if said and not self.busy:
-            event.input.value = ""
-            self.turn(said)
 
     def stop(self) -> None:
         """Cut short a turn that's still running."""

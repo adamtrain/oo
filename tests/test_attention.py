@@ -46,14 +46,14 @@ def test_a_merged_pull_request_makes_it_safe_to_delete():
 
 def test_a_merged_pull_request_with_work_left_behind_says_so():
     [flag] = attention.flags(env(changed=["a.py"]), MERGED, now=NOW)
-    assert flag.short == "merged, unsaved work"
+    assert flag.short == "merged, not pushed"
     assert "1 uncommitted file" in flag.detail and "safe" not in flag.detail
 
 
 def test_stopped_with_work_github_doesnt_have():
     status = BranchStatus(pushed=False)
     [flag] = attention.flags(env(changed=["a.py", "b.py"]), status, now=NOW)
-    assert flag.kind == "unsaved"
+    assert (flag.kind, flag.short) == ("unpushed", "not pushed")
     assert "2 uncommitted files and an unpushed commit" in flag.detail
 
 

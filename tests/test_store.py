@@ -21,10 +21,11 @@ def envs(*branches: str) -> list[Env]:
 
 
 def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
-    assert Settings.load().keep_bk is False
-    Settings(keep_bk=True).save()
-    assert json.loads((folder / "settings.json").read_text()) == {"keep_bk": True}
-    assert Settings.load().keep_bk is True
+    assert Settings.load() == Settings(keep_bk=False, follow=True)
+    Settings(keep_bk=True, follow=False).save()
+    kept = json.loads((folder / "settings.json").read_text())
+    assert kept == {"keep_bk": True, "follow": False}
+    assert Settings.load() == Settings(keep_bk=True, follow=False)
 
 
 def test_a_mangled_file_counts_as_empty(folder):

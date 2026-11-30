@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, ClassVar
 
 from rich.text import Text
 from textual import on
+from textual.actions import SkipAction
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical
@@ -20,7 +22,10 @@ from .. import headless, render
 SHOWN = 8
 
 ALLOW, ALWAYS, DENY = "allow", "always", "deny"
-OWN, DONE = "own", "done"
+OWN, DONE, SKIP = "own", "done", "skip"
+# Seconds a question is up before a key answers it. One can arrive on the heels of another,
+# and the key meant for the first mustn't answer the second unread.
+BEAT = 0.4
 
 
 def _some(text: str, style: str = "") -> list[Text]:
@@ -62,7 +67,7 @@ class Permission(Vertical, can_focus=True):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("y", f"say('{ALLOW}')", "Allow"),
         Binding("a", f"say('{ALWAYS}')", "Always allow"),
-        Binding("d", f"say('{DENY}')", "Deny"),
+        Binding("n", f"say('{DENY}')", "Deny"),
     ]
 
     class Said(Message):
@@ -76,6 +81,7 @@ class Permission(Vertical, can_focus=True):
         self.asked = asked
         # The rule that would stop it asking about the likes of this again, if there is one.
         self.standing: tuple[str, str] | None = asked.data.get("always")
+        self.since = time.monotonic()
 
     def compose(self) -> ComposeResult:
         yield Static(describe(self.asked.name, self.asked.data["input"]), classes="what")
@@ -84,14 +90,15 @@ class Permission(Vertical, can_focus=True):
             keys.append_text(
                 Text.assemble("  ·  ", ("a", "bold"), f" always allow {self.standing[1]}")
             )
-        keys.append_text(Text.assemble("  ·  ", ("d", "bold"), " deny"))
+        keys.append_text(Text.assemble("  ·  ", ("n", "bold"), " deny"))
         yield Static(keys, classes="keys")
 
     def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
         return bool(self.standing) if parameters == (ALWAYS,) else True
 
     def action_say(self, how: str) -> None:
-        self.post_message(self.Said(self.asked, how))
+        if time.monotonic() - self.since >= BEAT:
+            self.post_message(self.Said(self.asked, how))
 
     def attend(self) -> None:
         self.focus()
@@ -101,10 +108,11 @@ class Question(Vertical):
     """Claude asking you something: each question in turn, with its choices to pick from.
 
     Enter picks the choice the cursor is on. Where several can be picked, Enter ticks them and
-    Done moves on. Something else lets you type an answer of your own.
+    Done moves on. Something else lets you type an answer of your own, and Don't answer says
+    so to Claude. Escape never answers anything: it only backs out of typing.
     """
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "skip", "Don't answer")]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "back", show=False)]
 
     class Answered(Message):
         """You've answered, with what you chose by each question's text, or declined to."""
@@ -177,13 +185,16 @@ class Question(Vertical):
         choices.add_option(Option(Text("Something else…", style=render.FAINT), id=OWN))
         if self._several:
             choices.add_option(Option(Text("Done", style="bold"), id=DONE))
+        choices.add_option(Option(Text("Don't answer", style=render.FAINT), id=SKIP))
         choices.highlighted = min(cursor, choices.option_count - 1)
 
     @on(OptionList.OptionSelected)
     def _picked(self, event: OptionList.OptionSelected) -> None:
         event.stop()
         picked = event.option.id or ""
-        if picked == OWN:
+        if picked == SKIP:
+            self.post_message(self.Answered(self.asked, None))
+        elif picked == OWN:
             own = self.query_one(Input)
             own.display = True
             own.focus()
@@ -212,7 +223,10 @@ class Question(Vertical):
             return
         if self._several:
             self.ticked.append(said)
-            self._put(self.query_one(OptionList).option_count)
+            # On to Done, which is the likely next thing, and never onto Don't answer.
+            choices = self.query_one(OptionList)
+            self._put(choices.option_count)
+            choices.highlighted = choices.get_option_index(DONE)
         else:
             self._answer(said)
 
@@ -226,8 +240,13 @@ class Question(Vertical):
         else:
             self.post_message(self.Answered(self.asked, self.answers))
 
-    def action_skip(self) -> None:
-        self.post_message(self.Answered(self.asked, None))
+    def action_back(self) -> None:
+        """Back out of typing an answer of your own, to the choices."""
+        own = self.query_one(Input)
+        if not own.display:
+            raise SkipAction()  # nothing to back out of here: Escape is someone else's
+        own.value, own.display = "", False
+        self.attend()
 
     def attend(self) -> None:
         self.query_one(OptionList).focus()

@@ -49,6 +49,7 @@ class KeptTab(Vertical):
         self._reaching = False
         self._began = 0.0
         self._wanted = False  # whether the cursor was asked into it before it was there
+        self.rang = False  # whether Claude Code has rung for you since you last went in
 
     def compose(self) -> ComposeResult:
         yield Static("", classes="state")

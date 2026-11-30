@@ -51,13 +51,17 @@ class Settings:
     # Whether oo ui keeps bk signed in on every running environment. It copies a credential
     # into them, so it's yours to turn on.
     keep_bk: bool = False
+    # Whether starting something from the library takes you to it, rather than leaving you
+    # where you were while it gets going.
+    follow: bool = True
 
     @classmethod
     def load(cls) -> Settings:
-        return cls(keep_bk=_read(SETTINGS).get("keep_bk") is True)
+        kept = _read(SETTINGS)
+        return cls(keep_bk=kept.get("keep_bk") is True, follow=kept.get("follow") is not False)
 
     def save(self) -> None:
-        _write(SETTINGS, {"keep_bk": self.keep_bk})
+        _write(SETTINGS, {"keep_bk": self.keep_bk, "follow": self.follow})
 
 
 @dataclass(slots=True)

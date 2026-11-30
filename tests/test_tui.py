@@ -35,7 +35,7 @@ from oo.github import BranchStatus, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
 from oo.tui import app as tui
-from oo.tui import clipboard, ops
+from oo.tui import asking, clipboard, ops
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
@@ -158,6 +158,7 @@ class World:
         self.summaries: list[str] = []  # each prompt Claude was given to summarize from
         self.sessions: list[FakeSession] = []  # every Claude Code session started, in order
         self.hold = False  # whether new sessions wait to be told before they answer
+        self.script: list[list[headless.Event]] = []  # what the next agent started says
         # The Claude Code sessions running in each environment, and the ones oo has ended.
         self.kept: dict[str, list[tmux.Kept]] = {}
         self.ended: list[tuple[str, str]] = []
@@ -178,6 +179,7 @@ class World:
 
     def session(self, env_id, checkout=""):
         made = FakeSession(env_id, checkout, hold=self.hold)
+        made.turns, self.script = self.script, []
         self.sessions.append(made)
         return made
 
@@ -214,6 +216,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(changes, "fetch", world.fetch)
     monkeypatch.setattr(summary, "generate", world.generate)
     monkeypatch.setattr(headless, "Session", world.session)
+    monkeypatch.setattr(asking, "BEAT", 0)  # nobody here types before they've read
     monkeypatch.setattr(tmux, "listing", world.listing)
     monkeypatch.setattr(tmux, "end", world.end)
     # Claude Code itself is a real command on a real pseudo-terminal too.
@@ -318,7 +321,7 @@ def test_lists_environments_with_what_wants_a_look(world):
         assert rows(pilot) == [
             ["", "sam/busy", "● running", "4m ago", "#7 open", "", ""],
             ["▲", "sam/idle", "● running", "3h ago", "", "", "idle 3h"],
-            ["▲", "sam/work", "○ stopped", "2d ago", "", "1 uncommitted", "unsaved work"],
+            ["▲", "sam/work", "○ stopped", "2d ago", "", "1 uncommitted", "not pushed"],
             ["▲", "sam/wrapped", "○ stopped", "9d ago", "#3 merged", "", "merged"],
         ]
         assert pilot.app.sub_title == "4 environments · 2 running · 3 to look at"
@@ -534,7 +537,7 @@ def test_says_more_about_the_environment_under_the_cursor(world):
         detail = pilot.app.screen.query_one("#detail", Static)
         assert shown(detail).startswith("sam/busy  widgets · running")
         await pilot.press("down", "down")
-        assert "Stopped with 1 uncommitted file, which GitHub doesn't have." in shown(detail)
+        assert "Stopped with 1 uncommitted file, not yet pushed." in shown(detail)
         assert "Uncommitted: a.py" in shown(detail)
 
     drive(scenario)
@@ -623,14 +626,18 @@ def test_d_asks_before_deleting_and_mentions_work_left_behind(world):
         confirm = pilot.app.screen
         assert isinstance(confirm, ConfirmScreen)
         assert confirm.question == "Delete sam/work?"
-        assert confirm.caution == "It has 1 uncommitted file, which GitHub doesn't have."
-        await pilot.press("enter")  # Cancel has the focus
+        assert confirm.caution == "1 uncommitted file would go with it."
+        # With something to lose, it takes a capital Y: Enter and a plain y do nothing.
+        await pilot.press("enter", "y")
         await settle(pilot)
-        assert world.calls == []
+        assert world.calls == [] and pilot.app.screen is confirm
+        await pilot.press("n")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
 
         await pilot.press("d")
         await pilot.pause()
-        await pilot.press("y")
+        await pilot.press("Y")
         await settle(pilot)
         assert world.calls == [("environment", "delete", "3333-work", "--dont-wait")]
         assert "✓ Deleting sam/work oo rm work" in logged(pilot)
@@ -920,7 +927,10 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
         await signed_in(pilot, world, 2)
         assert world.signed_in == [("1111-busy", "tok-1"), ("2222-idle", "tok-1")]
         assert "Keeping bk signed in on what's running" in logged(pilot)
-        assert json.loads((tmp_path / "prompts" / "settings.json").read_text()) == {"keep_bk": True}
+        assert json.loads((tmp_path / "prompts" / "settings.json").read_text()) == {
+            "keep_bk": True,
+            "follow": True,
+        }
         # And off again: nothing more is copied anywhere.
         await pilot.press("comma")
         await pilot.pause()
@@ -1292,8 +1302,8 @@ def test_the_summary_is_kept_and_rewritten_whenever_the_changes_move_on(world):
         assert len(world.summaries) == 2 and "+more" in world.summaries[1]
         assert "(take 2)" in text_of(screen, "#summary")
 
-        # g asks again whether or not anything's different.
-        await pilot.press("g")
+        # r asks again whether or not anything's different.
+        await pilot.press("r")
         await until(pilot, lambda: len(world.summaries) == 3, "the new summary")
         await until(pilot, lambda: not screen._looking, "it to finish")
         await pilot.pause()
@@ -1339,16 +1349,17 @@ def test_says_when_the_environment_has_what_the_remote_doesnt(world):
     async def scenario(pilot: Pilot) -> None:
         world.changes = Changes(commits=("1a2b3c4 one",), files=(" M a.py",), diff="+x", unpushed=2)
         screen = await open_details(pilot)
-        assert "▲ not all on the remote" in text_of(screen, "#head")
-        assert "The remote doesn't have all of this: 2 commits to push and 1 uncommitted file." in (
+        # Worth knowing, but nothing to act on while it's running, so there's no flag.
+        assert "not all pushed" in text_of(screen, "#head") and "▲" not in text_of(screen, "#head")
+        assert "Not pushed: 2 commits to push and 1 uncommitted file." in (
             text_of(screen, "#changes")
         )
         assert "Commits not pushed yet: 2" in world.summaries[0]
         # Once it's all pushed, the flag goes.
         world.changes = Changes(commits=("1a2b3c4 one",), diff="+x")
-        await pilot.press("g")
-        await until(pilot, lambda: "not all" not in text_of(screen, "#head"), "the flag to go")
-        assert "The remote doesn't have" not in text_of(screen, "#changes")
+        await pilot.press("r")
+        await until(pilot, lambda: "not all" not in text_of(screen, "#head"), "that to go")
+        assert "Not pushed" not in text_of(screen, "#changes")
 
     drive(scenario)
 
@@ -1359,13 +1370,13 @@ def test_c_copies_what_claude_wrote_about_the_changes(world, monkeypatch):
 
     async def scenario(pilot: Pilot) -> None:
         await open_details(pilot)
-        await pilot.press("c")
+        await pilot.press("u")
         assert copied == ["It adds a **billing export**. (take 1)"]
         # A stopped one has had nothing written about it, so there's nothing to copy.
         await pilot.press("escape")
         await pilot.pause()
         await open_details(pilot, "down", "down")
-        await pilot.press("c")
+        await pilot.press("u")
         assert len(copied) == 1
 
     drive(scenario)
@@ -1384,11 +1395,11 @@ def test_copying_goes_through_pbcopy_where_there_is_one(monkeypatch):
 def test_a_stopped_environment_goes_by_what_ona_and_github_last_said(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot, "down", "down")
-        assert "▲ not all on the remote" in text_of(screen, "#head")
+        assert "▲ not pushed" in text_of(screen, "#head")
         await pilot.press("escape")
         await pilot.pause()
         tidy = await open_details(pilot, "down")
-        assert "not all on the remote" not in text_of(tidy, "#head")
+        assert "not pushed" not in text_of(tidy, "#head")
 
     drive(scenario)
 
@@ -1397,9 +1408,10 @@ def test_a_stopped_environment_says_what_ona_last_saw_rather_than_asking(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot, "down", "down")
         assert world.asked_git == [] and world.summaries == []
-        assert "It's stopped, so there's no asking git" in text_of(screen, "#changes")
+        said = text_of(screen, "#changes")
+        assert "It's stopped, so oo can't read its changes. s starts it." in said
         assert "a.py" in text_of(screen, "#changes")
-        assert "Stopped with 1 uncommitted file" in text_of(screen, "#facts")
+        assert "Stopped with 1 uncommitted file" in text_of(screen, "#flags")
 
     drive(scenario)
 
@@ -1409,7 +1421,7 @@ def test_nothing_changed_means_nothing_to_summarize(world):
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        assert "Nothing: it's where main was" in text_of(screen, "#changes")
+        assert "None: it's where main was" in text_of(screen, "#changes")
         assert world.summaries == []
 
     drive(scenario)
@@ -1427,35 +1439,33 @@ def test_trouble_asking_git_or_claude_is_said_in_place(world, monkeypatch):
         screen = await open_details(pilot)
         assert "couldn't write a summary. Not logged in" in text_of(screen, "#summary")
         monkeypatch.setattr(changes, "fetch", fetch)
-        await pilot.press("g")
+        await pilot.press("r")
         await until(pilot, lambda: "not a git" in text_of(screen, "#changes"), "the error")
 
     drive(scenario)
 
 
-def test_a_claude_session_shows_what_happens_and_takes_replies(world):
+def test_an_agents_tab_shows_what_happens_and_is_there_to_read(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await screen.add_session()
-        await pilot.pause()
-        [pane] = screen.panes
-        assert tab_names(screen) == ["Overview", "Claude 1"]
-        assert pilot.app.focused is pane.query_one(Input)
-        [session] = world.sessions
-        assert (session.env_id, session.checkout) == ("1111-busy", "/workspaces/widgets")
-        session.turns = [
+        world.script = [
             [
                 headless.Event("started", text="claude-fable-5-2", session="s-1"),
                 headless.Event("tool", text="git status", name="Bash"),
                 headless.Event("said", text="The build is **fixed**."),
                 headless.Event("denied", text="git push", name="Bash"),
                 headless.Event("done", text="Fixed.", cost=0.0423, seconds=12.4),
-            ],
-            [headless.Event("failed", text="Not logged in")],
+            ]
         ]
-        await pilot.press(*"Fix the build", "enter")
+        pane = await screen.add_agent("bugs", "Fix the build")
         await answered(pilot, pane)
-        talk = said(pane, ".talk")
+        [session] = world.sessions
+        assert (session.env_id, session.checkout) == ("1111-busy", "/workspaces/widgets")
+        assert session.sent == ["Fix the build"]
+        talk = said_in(pane)
         assert "> Fix the build" in talk
         assert "⏺ Bash  git status" in talk
         assert "The build is fixed." in talk
@@ -1463,13 +1473,47 @@ def test_a_claude_session_shows_what_happens_and_takes_replies(world):
         assert "$OO_CLAUDE_ARGS" in talk
         assert "✓ Done in 12s · $0.04" in talk
         assert pane.result == "Fixed." and not pane.failed
-        assert pilot.app.focused is pane.query_one(Input)
+        assert tab_names(screen) == ["Overview", "bugs"]
+        # There's nothing to type on: an agent is for reading. u copies what it said.
+        assert not pane.query(Input)
+        await pilot.press("u")
+        assert copied == ["Fixed."]
 
-        await pilot.press(*"and?", "enter")
-        await until(pilot, lambda: pane.turns == 2, "the reply")
-        assert session.sent == ["Fix the build", "and?"]
-        assert "✗ Not logged in" in said(pane, ".talk")
-        assert tab_names(screen) == ["Overview", "✗ Claude 1"]
+    drive(scenario)
+
+
+def test_an_agent_that_fails_is_marked_and_x_closes_one_thats_done_without_asking(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        world.script = [[headless.Event("failed", text="Not logged in")]]
+        pane = await screen.add_agent("bugs", "Fix the build")
+        await answered(pilot, pane)
+        assert "✗ Not logged in" in said_in(pane)
+        assert tab_names(screen) == ["Overview", "✕ bugs"]
+        await pilot.press("x")
+        await until(pilot, lambda: not screen.panes, "its tab to go")
+        assert isinstance(pilot.app.screen, DetailsScreen)
+
+    drive(scenario)
+
+
+def test_x_asks_before_stopping_an_agent_in_the_middle_of_its_work(world):
+    world.hold = True
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        pane = await screen.add_agent("bugs", "Fix it")
+        await until(pilot, lambda: pane.busy, "it to start")
+        await pilot.press("x")
+        await pilot.pause()
+        confirm = pilot.app.screen
+        assert isinstance(confirm, ConfirmScreen) and confirm.question == "Stop bugs?"
+        await pilot.press("y")  # not enough: it wants the capital
+        await pilot.pause()
+        assert screen.panes and not world.sessions[0].stopped
+        await pilot.press("Y")
+        await until(pilot, lambda: not screen.panes, "its tab to go")
+        assert world.sessions[0].stopped
 
     drive(scenario)
 
@@ -1526,7 +1570,10 @@ def test_x_ends_a_session_for_good_once_youve_said_so(world):
         assert len(screen.kept) == 1 and world.ended == []
         await pilot.press("x")
         await pilot.pause()
-        await pilot.press("y")
+        await pilot.press("y")  # ending a session takes the capital
+        await pilot.pause()
+        assert world.ended == []
+        await pilot.press("Y")
         await until(pilot, lambda: world.ended == [("1111-busy", "oo-1")], "it to end there")
         await until(pilot, lambda: not screen.kept, "its tab to go")
         assert tab_names(screen) == ["Overview"]
@@ -1551,7 +1598,7 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
 
     async def scenario(pilot: Pilot) -> None:
         # The list knows about them before you've opened anything.
-        await until(pilot, lambda: rows(pilot)[0][-1] == "2 Claude", "the list to say so")
+        await until(pilot, lambda: rows(pilot)[0][-1] == "2 sessions", "the list to say so")
         screen = await open_details(pilot)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
         assert tab_names(screen) == ["Overview", "Self-review", "oo-5"]
@@ -1582,12 +1629,12 @@ def test_a_session_drawing_shows_as_working_on_its_tab_and_in_the_list(world, mo
         assert tab.terminal is not None
         tab.terminal.heard = time.monotonic() + 60  # as if it won't stop drawing
         screen._pulse()
-        assert tab_names(screen) == ["Overview", "◐ Claude 1"]
-        assert rows(pilot)[0][-1] == "1 Claude working"
+        assert tab_names(screen) == ["Overview", "» Claude 1"]
+        assert rows(pilot)[0][-1] == "1 working"
         tab.terminal.heard = 0
         screen._pulse()
         assert tab_names(screen) == ["Overview", "Claude 1"]
-        assert rows(pilot)[0][-1] == "1 Claude"
+        assert rows(pilot)[0][-1] == "1 session"
 
     drive(scenario)
 
@@ -1649,71 +1696,62 @@ def test_the_wheel_is_passed_to_a_full_screen_program_that_asks_for_the_mouse(wo
     drive(scenario)
 
 
-def test_sessions_carry_on_while_youre_elsewhere_and_the_list_says_so(world):
+def test_agents_carry_on_while_youre_elsewhere_and_the_list_says_so(world):
     world.hold = True
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await screen.add_session()
-        await pilot.pause()
-        await pilot.press(*"Fix it", "enter")
-        [pane] = screen.panes
+        pane = await screen.add_agent("bugs", "Fix it")
         await until(pilot, lambda: pane.busy and world.sessions[0].sent, "it to start")
-        assert tab_names(screen) == ["Overview", "◐ Claude 1"]
-        await pilot.press("escape", "escape")
+        assert tab_names(screen) == ["Overview", "» bugs"]
+        await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        assert rows(pilot)[0][-1] == "1 Claude working"
+        assert rows(pilot)[0][-1] == "1 working"
 
         world.sessions[0].go.set()
         await answered(pilot, pane)
-        assert rows(pilot)[0][-1] == "Claude answered"
-        # It's the same screen to come back to, with the conversation as it was left.
+        assert rows(pilot)[0][-1] == "agents done"
+        # It's the same screen to come back to, with everything as it was left.
         assert await open_details(pilot) is screen
-        assert "Looked into: Fix it" in said(pane, ".talk")
-        assert tab_names(screen) == ["Overview", "Claude 1"]
+        assert "Looked into: Fix it" in said_in(pane)
+        assert tab_names(screen) == ["Overview", "bugs"]
 
     drive(scenario)
 
 
-def test_quitting_asks_first_while_claude_is_working(world):
+def test_quitting_asks_first_while_an_agent_is_working(world):
     world.hold = True
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await screen.add_session()
-        await pilot.pause()
-        await pilot.press(*"Fix it", "enter")
+        await screen.add_agent("bugs", "Fix it")
         await until(pilot, lambda: screen.working == 1, "it to start")
-        await pilot.press("escape", "escape")
-        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        await pilot.press("q")
+        await pilot.press("q")  # q quits from here too
         await pilot.pause()
         confirm = pilot.app.screen
         assert isinstance(confirm, ConfirmScreen)
-        assert confirm.question == "1 agent is still working."
+        assert confirm.question == "Quit while 1 agent is still working?"
         await pilot.press("n")
         await pilot.pause()
-        assert isinstance(pilot.app.screen, FleetScreen)
+        assert isinstance(pilot.app.screen, DetailsScreen)
         world.sessions[0].go.set()
         await answered(pilot, *screen.panes)
 
     drive(scenario)
 
 
-def test_quitting_with_claude_mid_turn_leaves_quietly(world):
+def test_quitting_with_an_agent_mid_turn_leaves_quietly(world):
     world.hold = True
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await screen.add_session()
-        await pilot.pause()
-        await pilot.press(*"Fix it", "enter")
+        await screen.add_agent("bugs", "Fix it")
         await until(pilot, lambda: screen.working == 1, "it to start")
-        await pilot.press("escape", "escape")
+        await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
         await pilot.press("q")
         await pilot.pause()
-        await pilot.press("y")
+        await pilot.press("Y")
         await pilot.pause()
         assert oo(pilot).leaving
 
@@ -1724,9 +1762,9 @@ def test_quitting_with_claude_mid_turn_leaves_quietly(world):
 def test_the_close_up_of_a_deleted_environment_is_put_away(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await screen.add_session()
+        await screen.add_agent("bugs", "Fix it")
         await pilot.pause()
-        await pilot.press("escape", "escape")
+        await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
         del world.envs[0]
         fleet(pilot).reload()
@@ -1797,7 +1835,7 @@ def test_a_task_runs_its_agents_at_once_and_reports_what_they_said(library, worl
         assert "3 agents" in str(names.get_option("self-review").prompt)
         await pilot.press("escape")
         screen = await run_task(pilot, world)
-        assert tab_names(screen) == ["Overview", "◐ bugs", "◐ tests 1", "◐ tests 2"]
+        assert tab_names(screen) == ["Overview", "» bugs", "» tests 1", "» tests 2"]
         assert [s.sent for s in world.sessions] == [
             ["Review sam/busy.\n\nLook for bugs."],
             ["Review sam/busy.\n\nLook for missing tests."],
@@ -1811,7 +1849,7 @@ def test_a_task_runs_its_agents_at_once_and_reports_what_they_said(library, worl
         # You were watching the first agent, so the report is where you end up.
         await until(pilot, lambda: tabs.active == "report-1", "the report")
         assert tab_names(screen) == [
-            "Overview", "bugs", "✗ tests 1", "tests 2", "Self-review report",
+            "Overview", "bugs", "✕ tests 1", "tests 2", "Self-review report",
         ]  # fmt: skip
         report = text_of(screen, ".report Static")
         assert "bugs" in report and "Answer to: Review sam/busy." in report
@@ -1821,26 +1859,21 @@ def test_a_task_runs_its_agents_at_once_and_reports_what_they_said(library, worl
     drive(scenario)
 
 
-def test_a_task_can_hand_its_agents_answers_to_one_more_session(library, world, tmp_path):
+def test_a_task_hands_its_agents_answers_to_a_session_of_claude_code(library, world, tmp_path):
     (tmp_path / "prompts" / "self-review.md").write_text(
         TASK + "\n## then\nMerge these reviews of {{branch}} into one list.\n"
     )
 
     async def scenario(pilot: Pilot) -> None:
         screen = await run_task(pilot, world)
-        await until(pilot, lambda: len(screen.panes) == 4, "the last session")
-        await answered(pilot, *screen.panes)
+        tab = await kept_tab(pilot, screen, "oo-1")
         assert tab_names(screen) == ["Overview", "bugs", "tests 1", "tests 2", "Self-review"]
-        [asked] = world.sessions[3].sent
-        assert asked.startswith("Merge these reviews of sam/busy into one list.")
-        assert "## bugs\n\nAnswer to: Review sam/busy." in asked
-        assert "## tests 2\n\nAnswer to: Review sam/busy." in asked
-        # It's a session like any other, to carry on in.
-        last = pane_of(screen, "Self-review")
-        assert screen.query_one(TabbedContent).active_pane is last.parent
-        await pilot.press(*"thanks", "enter")
-        await until(pilot, lambda: last.turns == 2, "the reply")
-        assert world.sessions[3].sent[1] == "thanks"
+        # What follows goes to Claude Code itself, which is where you carry on, and it lasts.
+        assert tab.prompt.startswith("Merge these reviews of sam/busy into one list.")
+        assert "## bugs\n\nAnswer to: Review sam/busy." in tab.prompt
+        assert "## tests 2\n\nAnswer to: Review sam/busy." in tab.prompt
+        assert len(world.sessions) == 3  # the agents, and no more of oo's own
+        assert screen.query_one(TabbedContent).active == "kept-oo-1"
 
     drive(scenario)
 
@@ -1869,19 +1902,16 @@ FRUIT = {
 
 
 async def session_asking(pilot: Pilot, world: World, *turn: headless.Event) -> ClaudePane:
-    """Open a session whose first turn says `turn`, and wait for it to put something to you."""
+    """Start an agent that says `turn`, and wait for it to put something to you."""
     screen = await open_details(pilot)
-    await screen.add_session()
-    await pilot.pause()
-    world.sessions[0].turns = [list(turn)]
-    await pilot.press(*"Push it", "enter")
-    [pane] = screen.panes
+    world.script = [list(turn)]
+    pane = await screen.add_agent("bugs", "Push it")
     await until(pilot, lambda: pane.waiting, "Claude to ask")
     await pilot.pause()
     return pane
 
 
-def asking(pane: ClaudePane) -> str:
+def put_to_you(pane: ClaudePane) -> str:
     """What the pane is putting to you, as it reads."""
     console = Console(width=200, color_system=None)
     with console.capture() as capture:
@@ -1895,29 +1925,45 @@ def test_claude_asks_before_using_a_tool_and_y_lets_it(world):
         pane = await session_asking(pilot, world, ask("r-1", "git push origin HEAD"), WAIT, DONE)
         screen = pilot.app.screen
         assert isinstance(screen, DetailsScreen)
-        said = asking(pane)
+        said = put_to_you(pane)
         assert "Claude wants to use Bash" in said and "git push origin HEAD" in said
-        assert "y allow" in said and "d deny" in said and "always" not in said
-        assert tab_names(screen) == ["Overview", "? Claude 1"]
+        assert "y allow" in said and "n deny" in said and "always" not in said
+        assert tab_names(screen) == ["Overview", "▲ bugs"]
         assert screen.waiting == 1
         # The cursor is on the question, so the answer is one key.
         await pilot.press("y")
         await answered(pilot, pane)
         assert world.sessions[0].answered == [("allow", "r-1")]
         assert "allowed Bash: git push origin HEAD" in said_in(pane)
-        assert not pane.waiting and asking(pane) == ""
-        assert tab_names(screen) == ["Overview", "Claude 1"]
+        assert not pane.waiting and put_to_you(pane) == ""
+        assert tab_names(screen) == ["Overview", "bugs"]
 
     drive(scenario)
 
 
-def test_d_turns_a_tool_down(world):
+def test_n_turns_a_tool_down_rather_than_opening_a_new_session(world):
     async def scenario(pilot: Pilot) -> None:
         pane = await session_asking(pilot, world, ask("r-1", "rm -rf build"), WAIT, DONE)
-        await pilot.press("d")
+        await pilot.press("n")
         await answered(pilot, pane)
         assert world.sessions[0].answered == [("deny", "r-1", "The user said no.")]
         assert "denied Bash: rm -rf build" in said_in(pane)
+        assert not pilot.app.screen.kept  # ty: ignore[unresolved-attribute]
+
+    drive(scenario)
+
+
+def test_a_key_pressed_before_a_request_could_be_read_doesnt_answer_it(world, monkeypatch):
+    monkeypatch.setattr(asking, "BEAT", 60)
+
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, ask("r-1", "rm -rf build"), WAIT, DONE)
+        await pilot.press("y")
+        await pilot.pause()
+        assert pane.waiting and world.sessions[0].answered == []
+        monkeypatch.setattr(asking, "BEAT", 0)
+        await pilot.press("y")
+        await answered(pilot, pane)
 
     drive(scenario)
 
@@ -1934,14 +1980,14 @@ def test_a_allows_the_likes_of_it_for_the_rest_of_the_session(world):
 
     async def scenario(pilot: Pilot) -> None:
         pane = await session_asking(pilot, world, *turn)
-        assert "a always allow Bash(git push:*)" in asking(pane)
+        assert "a always allow Bash(git push:*)" in put_to_you(pane)
         await pilot.press("a")
         # The second push goes through unasked. The rm is another matter.
         await until(pilot, lambda: len(world.sessions[0].answered) == 2, "the second push")
-        await until(pilot, lambda: "rm -rf build" in asking(pane), "the next question")
+        await until(pilot, lambda: "rm -rf build" in put_to_you(pane), "the next question")
         assert world.sessions[0].answered == [("allow", "r-1"), ("allow", "r-2")]
         assert "allowed, as always: Bash(git push:*)" in said_in(pane)
-        await pilot.press("d")
+        await pilot.press("n")
         await answered(pilot, pane)
         assert world.sessions[0].answered[2] == ("deny", "r-3", "The user said no.")
 
@@ -1954,10 +2000,10 @@ def test_requests_that_come_together_are_asked_one_at_a_time(world):
     async def scenario(pilot: Pilot) -> None:
         pane = await session_asking(pilot, world, *turn)
         await until(pilot, lambda: len(pane.waiting) == 2, "both")
-        assert "make lint" in asking(pane) and "make test" not in asking(pane)
+        assert "make lint" in put_to_you(pane) and "make test" not in put_to_you(pane)
         await pilot.press("y")
-        await until(pilot, lambda: "make test" in asking(pane), "the second")
-        await pilot.press("d")
+        await until(pilot, lambda: "make test" in put_to_you(pane), "the second")
+        await pilot.press("n")
         await answered(pilot, pane)
         assert world.sessions[0].answered == [
             ("allow", "r-1"),
@@ -1978,7 +2024,7 @@ def test_claudes_questions_are_answered_from_their_choices(world):
         pane = await session_asking(pilot, world, question, WAIT, DONE)
         screen = pilot.app.screen
         assert isinstance(screen, DetailsScreen)
-        said = asking(pane)
+        said = put_to_you(pane)
         assert "Colour" in said and "1 of 2" in said and "Which colour?" in said
         choices = pane.query_one(".choices", OptionList)
         assert pilot.app.focused is choices
@@ -1986,7 +2032,7 @@ def test_claudes_questions_are_answered_from_their_choices(world):
         # One choice: Enter on it answers, and the next question comes up.
         await pilot.press("down", "enter")
         await pilot.pause()
-        assert "Which fruits?" in asking(pane) and "2 of 2" in asking(pane)
+        assert "Which fruits?" in put_to_you(pane) and "2 of 2" in put_to_you(pane)
         # Several: Enter ticks, something of your own can be added, and Done moves on.
         await pilot.press("enter", "down", "down", "enter")
         await pilot.pause()
@@ -1996,7 +2042,7 @@ def test_claudes_questions_are_answered_from_their_choices(world):
         await pilot.pause()
         await pilot.press(*"Fig", "enter")
         await pilot.pause()
-        await pilot.press("end", "enter")  # Done
+        await pilot.press("enter")  # Done, where the cursor is left
         await answered(pilot, pane)
         assert world.sessions[0].answered == [
             ("reply", "q-1", {"Which colour?": "Blue", "Which fruits?": "Apple, Plum, Fig"})
@@ -2007,42 +2053,49 @@ def test_claudes_questions_are_answered_from_their_choices(world):
     drive(scenario)
 
 
-def test_a_question_can_be_left_unanswered(world):
+def test_a_question_is_only_left_unanswered_by_saying_so(world):
     question = headless.Event(
         "question", request="q-1", data={"input": {"questions": [COLOUR]}, "tool_use_id": "t"}
     )
 
     async def scenario(pilot: Pilot) -> None:
         pane = await session_asking(pilot, world, question, WAIT, DONE)
+        # Escape backs out of typing an answer, and no more than that.
+        await pilot.press("down", "down", "enter")  # Something else…
+        await pilot.pause()
+        await pilot.press(*"hm", "escape")
+        await pilot.pause()
+        assert pane.waiting and world.sessions[0].answered == []
+        assert pilot.app.focused is pane.query_one(".choices", OptionList)
+        # From the choices it's the way back to the list, with the question still waiting.
         await pilot.press("escape")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
+        assert pane.waiting and rows(pilot)[0][-1] == "Claude needs you"
+        await open_details(pilot)
+        await pilot.press("end", "enter")  # Don't answer
         await answered(pilot, pane)
-        # Escape was the question's, so you're still looking at the session.
-        assert isinstance(pilot.app.screen, DetailsScreen)
         assert world.sessions[0].answered == [("deny", "q-1", "The user chose not to answer.")]
         assert "left Claude's question unanswered" in said_in(pane)
 
     drive(scenario)
 
 
-def test_a_session_waiting_on_you_shows_in_the_list_and_takes_the_cursor_when_you_return(world):
+def test_an_agent_waiting_on_you_shows_in_the_list_and_takes_the_cursor_when_you_return(world):
+    world.hold = True
+
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await screen.add_session()
-        await pilot.pause()
-        world.hold = True
-        world.sessions[0].go.clear()
-        world.sessions[0].turns = [[ask("r-1", "git push"), WAIT, DONE]]
-        await pilot.press(*"Push it", "enter")
-        [pane] = screen.panes
+        world.script = [[ask("r-1", "git push"), WAIT, DONE]]
+        pane = await screen.add_agent("bugs", "Push it")
         await until(pilot, lambda: pane.busy, "it to start")
-        await pilot.press("escape", "escape")
+        await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
         world.sessions[0].go.set()
         await until(pilot, lambda: pane.waiting, "Claude to ask")
         await pilot.pause()
         assert rows(pilot)[0][0] == "▲" and rows(pilot)[0][-1] == "Claude needs you"
         assert "to look at" in pilot.app.sub_title
-        # Back in the close-up, y is all it takes.
+        # Back in its details, y is all it takes.
         assert await open_details(pilot) is screen
         await pilot.press("y")
         await answered(pilot, pane)

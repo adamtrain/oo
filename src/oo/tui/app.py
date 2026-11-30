@@ -19,7 +19,7 @@ from textual.binding import Binding, BindingType
 from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
-from textual.widgets import DataTable, Footer, Header, RichLog, Static
+from textual.widgets import DataTable, Header, RichLog, Static
 
 from .. import attention, github, ona, prompts, render, tmux
 from ..buildkite import Keeper, Kept
@@ -30,6 +30,7 @@ from ..ona import OnaError
 from ..store import Groups, Settings
 from . import clipboard, ops
 from .details import DetailsScreen
+from .help import HelpScreen
 from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import ConfirmScreen, GroupScreen, NameScreen, SettingsScreen
 from .new import NewScreen
@@ -58,7 +59,7 @@ def ssh_command(env: Env) -> list[str]:
 class EnvTable(DataTable):
     """The list itself. Enter is its own key, so this is where the footer learns what it does."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "select_cursor", "Details")]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "select_cursor", show=False)]
 
 
 class Tended(Message):
@@ -90,19 +91,21 @@ class _Say:
 
 
 class FleetScreen(Screen[None]):
+    # None of these show in a footer: ? lists them.
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("t", "connect", "SSH"),
-        Binding("l", "library", "Library"),
-        Binding("c", "claude", "Claude app"),
-        Binding("o", "open", "Editor"),
-        Binding("p", "pull_request", "PR"),
-        Binding("s", "start_stop", "Start/stop"),
-        Binding("d", "delete", "Delete"),
-        Binding("n", "new", "New"),
-        Binding("g", "group", "Group"),
-        Binding("comma", "settings", "Settings", key_display=","),
-        Binding("r", "reload", "Refresh", show=False),
-        Binding("q", "leave", "Quit"),
+        Binding("t", "connect", show=False),
+        Binding("l", "library", show=False),
+        Binding("c", "claude", show=False),
+        Binding("o", "open", show=False),
+        Binding("p", "pull_request", show=False),
+        Binding("s", "start_stop", show=False),
+        Binding("d", "delete", show=False),
+        Binding("n", "new", show=False),
+        Binding("g", "group", show=False),
+        Binding("comma", "settings", show=False),
+        Binding("question_mark", "help", show=False),
+        Binding("r", "reload", show=False),
+        Binding("q", "leave", show=False),
     ]
 
     def __init__(self) -> None:
@@ -138,7 +141,15 @@ class FleetScreen(Screen[None]):
         yield Static("", id="detail")
         yield Static("", id="working")
         yield RichLog(id="log", wrap=True, markup=False, max_lines=500)
-        yield Footer(compact=True)
+        yield Static(
+            Text.assemble(
+                ("?", "bold"),
+                (" keys  ·  ", render.FAINT),
+                ("enter", "bold"),
+                (" details", render.FAINT),
+            ),
+            id="hints",
+        )
 
     def on_mount(self) -> None:
         self._home = threading.get_ident()
@@ -483,13 +494,12 @@ class FleetScreen(Screen[None]):
         if details and details.waiting:
             return Text("Claude needs you", style=render.AMBER)
         if working := (details.working + details.lively if details else 0):
-            return Text(f"{working} Claude working", style=render.ACCENT)
-        # Going by the close-up if there is one, and otherwise by what was found on looking.
-        kept = len(details.kept) if details else len(self.oo.found.get(env.id, []))
-        if kept and env.running:
-            return Text(f"{kept} Claude", style=render.ACCENT)
+            return Text(f"{working} working", style=render.ACCENT)
+        sessions = self.sessions_in(env)
+        if sessions and env.running:
+            return Text(f"{sessions} session{'' if sessions == 1 else 's'}", style=render.FAINT)
         if details and any(pane.turns for pane in details.panes):
-            return Text("Claude answered", style=render.GREEN)
+            return Text("agents done", style=render.GREEN)
         return None
 
     def on_resize(self) -> None:
@@ -596,49 +606,97 @@ class FleetScreen(Screen[None]):
             self.app.install_screen(screen, f"terminal-{env.id}")
         self.app.push_screen(screen)
 
+    # What the keys do to an environment: the one under the cursor here, or the one whose
+    # details are showing, which has the same keys.
+
     def action_claude(self) -> None:
         if env := self._chosen():
-            self.job(partial(ops.open_in_claude, env, list(self.envs), self.say))
+            self.claude_app(env)
+
+    def claude_app(self, env: Env) -> None:
+        self.job(partial(ops.open_in_claude, env, list(self.envs), self.say))
 
     def action_open(self) -> None:
         if env := self._chosen():
-            editor = os.environ.get("OO_EDITOR") or None
-            self.job(partial(ops.open_editor, env, editor, self.say))
+            self.editor(env)
+
+    def editor(self, env: Env) -> None:
+        editor = os.environ.get("OO_EDITOR") or None
+        self.job(partial(ops.open_editor, env, editor, self.say))
 
     def action_pull_request(self) -> None:
         if env := self._chosen():
-            status = self._status(env)
-            if status and status.pr and status.pr.url:
-                self.app.open_url(status.pr.url)
-                self.log_line(render.success_line(f"Opened pull request #{status.pr.number}"))
-            else:
-                self.toast(f"{render.names([env])} has no pull request.", "warning")
+            self.pull_request(env)
+
+    def pull_request(self, env: Env) -> None:
+        status = self._status(env)
+        if status and status.pr and status.pr.url:
+            self.app.open_url(status.pr.url)
+            self.log_line(render.success_line(f"Opened pull request #{status.pr.number}"))
+        else:
+            self.toast(f"{render.names([env])} has no pull request.", "warning")
+
+    def sessions_in(self, env: Env) -> int:
+        """How many Claude Code sessions are going in `env`, as far as oo knows."""
+        details = self.oo.details.get(env.id)
+        return len(details.kept) if details else len(self.oo.found.get(env.id, []))
+
+    def _at_stake(self, env: Env) -> str:
+        """What's going on in `env` that stopping it would end, in words, or nothing."""
+        details = self.oo.details.get(env.id)
+        sessions, agents = self.sessions_in(env), details.working if details else 0
+        parts = [
+            f"{sessions} Claude Code session{'' if sessions == 1 else 's'}" if sessions else "",
+            f"{agents} agent{'' if agents == 1 else 's'} at work" if agents else "",
+        ]
+        return " and ".join(part for part in parts if part)
 
     def action_start_stop(self) -> None:
         if env := self._chosen():
-            if env.phase in ACTIVE:
-                self.job(partial(ops.stop, env, self.say))
-            elif env.phase == "stopped":
-                self.job(partial(ops.start, env, self.say))
-            else:
-                self.toast(f"{render.names([env])} is {env.phase}. Give it a moment.", "warning")
+            self.start_stop(env)
+
+    def start_stop(self, env: Env) -> None:
+        label = render.names([env])
+        if env.phase == "stopped":
+            self.job(partial(ops.start, env, self.say))
+        elif env.phase not in ACTIVE:
+            self.toast(f"{label} is {env.phase}. Give it a moment.", "warning")
+        elif going := self._at_stake(env):
+            # Stopping it ends what's running in it, which is worth a question.
+
+            def answered(yes: bool | None) -> None:
+                if yes:
+                    self.job(partial(ops.stop, env, self.say))
+
+            self.app.push_screen(
+                ConfirmScreen(f"Stop {label}?", f"That ends its {going}.", yes="Stop it"), answered
+            )
+        else:
+            self.job(partial(ops.stop, env, self.say))
 
     def action_delete(self) -> None:
         if group := self.selected_group:
             self._delete_group(group)
         elif env := self._chosen():
-            work = attention.unsaved(env, self._status(env))
-            caution = f"It has {work}, which GitHub doesn't have." if work else ""
+            self.delete(env)
 
-            def answered(yes: bool | None) -> None:
-                if yes:
-                    # It keeps its place in its group until Ona has finished deleting it.
-                    self._deleting.add(env.id)
-                    self.job(partial(ops.delete, env, self.say))
+    def delete(self, env: Env, then: Callable[[], Any] | None = None) -> None:
+        """Delete `env` once you've said yes, knowing what goes with it. `then` follows a yes."""
+        lost = [attention.unpushed(env, self._status(env)), self._at_stake(env)]
+        lost = [part for part in lost if part]
+        caution = f"{' and '.join(lost).capitalize()} would go with it." if lost else ""
 
-            self.app.push_screen(
-                ConfirmScreen(f"Delete {render.names([env])}?", caution, yes="Delete"), answered
-            )
+        def answered(yes: bool | None) -> None:
+            if yes:
+                # It keeps its place in its group until Ona has finished deleting it.
+                self._deleting.add(env.id)
+                self.job(partial(ops.delete, env, self.say))
+                if then:
+                    then()
+
+        self.app.push_screen(
+            ConfirmScreen(f"Delete {render.names([env])}?", caution, yes="Delete"), answered
+        )
 
     # Groups: your own, kept on this machine. Ona knows nothing about them.
 
@@ -652,8 +710,8 @@ class FleetScreen(Screen[None]):
         self.app.push_screen(
             ConfirmScreen(
                 f"Delete the group {group}?",
-                "Its environments stay as they are, in no group.",
                 yes="Delete",
+                note="Its environments stay as they are, in no group.",
             ),
             answered,
         )
@@ -677,23 +735,32 @@ class FleetScreen(Screen[None]):
 
             self.app.push_screen(NameScreen("Rename the group", group), renamed)
         elif env := self._chosen():
+            self.group(env)
 
-            def chosen(name: str | None) -> None:
-                if name is not None:
-                    self.groups.assign(env.id, name)
-                    self.groups.save()
-                    self.draw()
+    def group(self, env: Env) -> None:
+        """Choose which group `env` goes in."""
 
-            current = self.groups.of.get(env.id)
-            names = sorted(self.groups.names, key=str.lower)
-            self.app.push_screen(GroupScreen(render.names([env]), names, current), chosen)
+        def chosen(name: str | None) -> None:
+            if name is not None:
+                self.groups.assign(env.id, name)
+                self.groups.save()
+                self.draw()
+
+        current = self.groups.of.get(env.id)
+        names = sorted(self.groups.names, key=str.lower)
+        self.app.push_screen(GroupScreen(render.names([env]), names, current), chosen)
+
+    def action_help(self) -> None:
+        self.app.push_screen(HelpScreen("list"))
 
     def action_settings(self) -> None:
         def chosen(settings: Settings | None) -> None:
             if settings is None or settings == self.settings:
                 return
-            self.settings = settings
+            was, self.settings = self.settings, settings
             settings.save()
+            if settings.keep_bk == was.keep_bk:
+                return
             if settings.keep_bk:
                 # Starting afresh, so that every running environment gets the token now.
                 self.keeper = Keeper()
@@ -750,10 +817,21 @@ class FleetScreen(Screen[None]):
                     self.toast("It's on your clipboard to paste instead.")
 
             self.job(partial(ops.open_in_claude, env, list(self.envs), self.say, prompt), opened)
-        elif where == RUN:
-            self.open_details(env).start(chosen.run)
-        elif where == AGENTS:
-            self.open_details(env).start(chosen.run, agents=True)
+        elif where in (RUN, AGENTS):
+            self._start(env, chosen, agents=where == AGENTS)
+
+    def _start(self, env: Env, chosen: Chosen, agents: bool) -> None:
+        """Start what was chosen in `env`, and go to it, or stay put if that's the setting."""
+        was_at = self.app.screen
+        details = self.open_details(env)
+        follow = self.settings.follow or was_at is details
+        details.start(chosen.run, agents=agents, show=follow)
+        if not follow:
+            # Its details had to open for it to have somewhere to run. They close again.
+            details.call_after_refresh(details.dismiss, None)
+            self.log_line(
+                render.success_line(f"Started {chosen.run.title} in {render.names([env])}")
+            )
 
     def action_leave(self) -> None:
         """Quit, once you've agreed to cut short any task's agents that are still working.
@@ -771,7 +849,9 @@ class FleetScreen(Screen[None]):
 
         what = "1 agent is" if working == 1 else f"{working} agents are"
         self.app.push_screen(
-            ConfirmScreen(f"{what} still working.", "Quitting cuts them short.", yes="Quit"),
+            ConfirmScreen(
+                f"Quit while {what} still working?", "Quitting cuts them short.", yes="Quit"
+            ),
             answered,
         )
 
@@ -784,6 +864,11 @@ class OoApp(App[None]):
     #detail { height: auto; max-height: 7; padding: 0 1; border-top: solid $panel; }
     #working { height: 1; padding: 0 1; }
     #log { height: 7; padding: 0 1; border-top: solid $panel; }
+    #hints { height: 1; padding: 0 1; }
+    .keys { color: $text-muted; margin-top: 1; }
+    .note { color: $text-muted; }
+    .box.help { width: 84; }
+    .box.help .section { margin-top: 1; }
 
     ModalScreen { align: center middle; }
     .box {
@@ -815,6 +900,8 @@ class OoApp(App[None]):
     DetailsScreen #page, DetailsScreen .report { padding: 0 1; }
     DetailsScreen .section { text-style: bold; color: $primary; margin-top: 1; }
     DetailsScreen #facts, DetailsScreen #changes, DetailsScreen #summary { height: auto; }
+    DetailsScreen #flags { height: auto; margin-top: 1; }
+    DetailsScreen #facts { margin-top: 1; }
     """
 
     def __init__(self) -> None:

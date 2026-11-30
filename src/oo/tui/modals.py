@@ -19,36 +19,51 @@ from ..store import Settings
 
 
 class ConfirmScreen(ModalScreen[bool]):
-    """A yes-or-no question. Cancel has the focus, so Enter alone never says yes."""
+    """A yes-or-no question, answered with a key.
+
+    Where saying yes loses something, which `caution` spells out, it takes a capital Y: a
+    key you have to mean, so that a y typed out of habit does nothing. A `note` is something
+    worth knowing that isn't a loss.
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("y", "answer(True)", "Yes"),
-        Binding("n,escape", "answer(False)", "No"),
+        Binding("y", "answer(False)", "Yes"),
+        Binding("Y", "answer(True)", "Yes"),
+        Binding("n,escape", "cancel", "No"),
     ]
 
-    def __init__(self, question: str, caution: str = "", yes: str = "Yes"):
+    def __init__(self, question: str, caution: str = "", yes: str = "Yes", note: str = ""):
         super().__init__()
         self.question = question
         self.caution = caution
         self.yes = yes
+        self.note = note
+
+    @property
+    def key(self) -> str:
+        """The key that says yes."""
+        return "Y" if self.caution else "y"
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box"):
             yield Label(self.question, classes="title", markup=False)
             if self.caution:
                 yield Label(self.caution, classes="caution", markup=False)
-            with Horizontal(classes="buttons"):
-                yield Button(f"{self.yes} (y)", variant="error", id="yes")
-                yield Button("Cancel (n)", id="no")
+            if self.note:
+                yield Label(self.note, classes="note", markup=False)
+            keys = Text.assemble(
+                (self.key, "bold"), f" {self.yes.lower()}", "  ·  ", ("n", "bold"), " cancel"
+            )
+            yield Static(keys, classes="keys")
 
-    def on_mount(self) -> None:
-        self.query_one("#no", Button).focus()
+    def action_answer(self, capital: bool) -> None:
+        if self.caution and not capital:
+            self.app.bell()  # it wants the capital
+        else:
+            self.dismiss(True)
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        self.dismiss(event.button.id == "yes")
-
-    def action_answer(self, yes: bool) -> None:
-        self.dismiss(yes)
+    def action_cancel(self) -> None:
+        self.dismiss(False)
 
 
 class SettingsScreen(ModalScreen[Settings | None]):
@@ -76,13 +91,30 @@ class SettingsScreen(ModalScreen[Settings | None]):
             if not shutil.which("bk"):
                 about += " bk isn't installed on this machine, so this does nothing until it is."
             yield Static(about, classes="hint", markup=False)
+            yield Checkbox(
+                "Go to what I start from the library",
+                value=self.settings.follow,
+                id="follow",
+                compact=True,
+            )
+            yield Static(
+                "On, starting a prompt or task takes you to it. Off, you stay where you "
+                "were, and the list shows it running.",
+                classes="hint",
+                markup=False,
+            )
             with Horizontal(classes="buttons"):
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
 
     @on(Button.Pressed, "#save")
     def _save(self) -> None:
-        self.dismiss(Settings(keep_bk=self.query_one("#keep-bk", Checkbox).value))
+        self.dismiss(
+            Settings(
+                keep_bk=self.query_one("#keep-bk", Checkbox).value,
+                follow=self.query_one("#follow", Checkbox).value,
+            )
+        )
 
     @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
