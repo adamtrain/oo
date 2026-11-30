@@ -25,6 +25,7 @@ from oo.tui.library import FillScreen, LibraryScreen
 from oo.tui.modals import ConfirmScreen
 from oo.tui.new import NewScreen
 from oo.tui.session import ClaudeScreen
+from oo.tui.terminal import TerminalScreen, typed
 
 NOW = datetime.now(UTC)
 
@@ -38,6 +39,10 @@ TOKYO = EnvClass(id="c-tk", name="m7i.xlarge", runner="Tokyo")
 WIDGETS = Project(id="p-1", name="Widgets", class_ids=("c-tk", "c-fr"))
 GADGETS = Project(id="p-2", name="Gadgets", class_ids=("c-tk",))
 PR_URL = "https://github.com/acme/widgets/pull/7"
+
+
+# Stands in for an SSH session: says where it is, repeats a line back, and ends when told to.
+SHELL = 'echo "in $0"; while read line; do [ "$line" = exit ] && exit 0; echo "got:$line"; done'
 
 
 class World:
@@ -94,9 +99,16 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(claude, "set_up_host", lambda env_id, live: claude.own_host(env_id))
     monkeypatch.setattr(claude, "open_link", world.opened.append)
     monkeypatch.setattr(OoApp, "open_url", lambda self, url, new_tab=True: world.opened.append(url))
+    # SSH is a real command on a real pseudo-terminal, so it gets a harmless one to run.
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", SHELL, env.id])
     monkeypatch.setenv("OO_BRANCH_PREFIX", "sam")
     monkeypatch.setenv("OO_PROMPTS", str(tmp_path / "prompts"))
     return world
+
+
+def oo(pilot: Pilot) -> OoApp:
+    assert isinstance(pilot.app, OoApp)
+    return pilot.app
 
 
 def fleet(pilot: Pilot) -> FleetScreen:
@@ -286,24 +298,118 @@ def test_d_asks_before_deleting_and_mentions_work_left_behind(world):
     drive(scenario)
 
 
-def test_enter_hands_the_terminal_to_ssh(world, monkeypatch):
-    connected = []
-    monkeypatch.setattr(FleetScreen, "connect", lambda self, env: connected.append(env.id))
+async def open_ssh(pilot: Pilot, key: str = "t") -> TerminalScreen:
+    await pilot.press(key)
+    await until(pilot, lambda: isinstance(pilot.app.screen, TerminalScreen), "the terminal")
+    screen = pilot.app.screen
+    assert isinstance(screen, TerminalScreen)
+    return screen
 
+
+def test_t_opens_ssh_in_a_terminal_over_the_list(world):
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("down", "enter")
-        assert connected == ["2222-idle"]
+        await pilot.press("down")
+        screen = await open_ssh(pilot)
+        await until(pilot, lambda: "in 2222-idle" in screen.terminal.text, "the session")
+        assert fleet(pilot) in pilot.app.screen_stack  # the list is still there underneath
+        # Keys go to the session, not to the list's own bindings.
+        await pilot.press(*"sdq", "enter")
+        await until(pilot, lambda: "got:sdq" in screen.terminal.text, "the echo")
+        assert world.calls == []
+        # When the session ends, so does the terminal.
+        await pilot.press(*"exit", "enter")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "it to close")
+        assert oo(pilot).terminals == {}
 
     drive(scenario)
 
 
-def test_ssh_says_so_where_the_terminal_cant_be_handed_over(world):
+def test_a_hidden_ssh_session_keeps_running_to_come_back_to(world):
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("enter")  # without a real terminal, there's nothing to hand over
-        await settle(pilot)
+        screen = await open_ssh(pilot)
+        await pilot.press(*"one", "enter")
+        await until(pilot, lambda: "got:one" in screen.terminal.text, "the echo")
+        await pilot.press("ctrl+backslash")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "it to hide")
+        assert await open_ssh(pilot) is screen
+        assert "got:one" in screen.terminal.text
+        # Another environment gets a session of its own.
+        await pilot.press("ctrl+backslash")
+        await pilot.pause()
+        await pilot.press("down")
+        other = await open_ssh(pilot)
+        assert other is not screen
+        await until(pilot, lambda: "in 2222-idle" in other.terminal.text, "the other session")
+
+    drive(scenario)
+
+
+def test_an_ssh_session_that_ends_while_hidden_is_put_away(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_ssh(pilot)
+        await until(pilot, lambda: "in 1111-busy" in screen.terminal.text, "the session")
+        await pilot.press("ctrl+backslash")
+        await pilot.pause()
+        screen.terminal.send("exit\n")
+        await until(pilot, lambda: oo(pilot).terminals == {}, "it to be put away")
         assert isinstance(pilot.app.screen, FleetScreen)
 
     drive(scenario)
+
+
+def test_ssh_that_fails_straight_away_stays_up_to_be_read(world, monkeypatch):
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", "echo no such env; exit 3"])
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_ssh(pilot)
+        await until(pilot, lambda: screen.terminal.code == 3, "it to fail")
+        await pilot.pause()
+        assert pilot.app.screen is screen
+        assert "no such env" in screen.terminal.text
+        assert "exit code 3" in shown(screen.query_one("#bar", Static))
+        await pilot.press("x")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "it to close")
+
+    drive(scenario)
+
+
+def test_the_terminal_keeps_colour_and_knows_its_size(world, monkeypatch):
+    script = "printf '\\033[31mred\\033[0m '; stty size; read x"
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_ssh(pilot)
+        terminal = screen.terminal
+        await until(pilot, lambda: "red " in terminal.text, "the output")
+        assert terminal.text == f"red {terminal.size.height} {terminal.size.width}"
+        assert terminal.size.width > 80
+        [red] = [segment for segment in terminal.render_line(0) if segment.text == "red"]
+        assert red.style is not None and red.style.color is not None
+        assert red.style.color.name == "red"
+
+    drive(scenario)
+
+
+def test_the_terminal_has_tab_stops_all_the_way_across(world, monkeypatch):
+    script = "printf 'a\\t\\t\\t\\t\\t\\t\\t\\t\\t\\t\\tb'; read x"
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_ssh(pilot)
+        await until(pilot, lambda: "b" in screen.terminal.text, "the output")
+        assert screen.terminal.text.index("b") == 88
+
+    drive(scenario)
+
+
+def test_typed_keys_become_what_a_terminal_sends():
+    assert typed("up", None) == "\x1b[A"
+    assert typed("enter", "\r") == "\r"
+    assert typed("a", "a") == "a"
+    assert typed("ctrl+c", "\x03") == "\x03"
+    assert typed("ctrl+c", None) == "\x03"
+    assert typed("alt+b", None) == "\x1bb"
+    assert typed("f20", None) == ""
 
 
 def test_c_opens_the_environment_in_the_claude_app(world):
@@ -361,7 +467,8 @@ def test_keeps_bk_signed_in_on_what_runs_and_says_so(world):
         await signed_in(pilot, world, 2)
         assert world.signed_in == [("1111-busy", "tok-1"), ("2222-idle", "tok-1")]
         await until(pilot, lambda: "Signed bk in on" in logged(pilot), "the log")
-        assert "✓ Signed bk in on sam/busy and sam/idle expires in" in logged(pilot)
+        refresh = f"will auto-refresh at {NOW + timedelta(minutes=50):%H:%M} UTC"
+        assert f"✓ Signed bk in on sam/busy and sam/idle {refresh}" in logged(pilot)
         # An environment that starts running gets the token on the next look.
         world.envs[2] = Env.from_json(raw_env("3333-work", "sam/work", "running", active=ago()))
         fleet(pilot).reload()
@@ -386,13 +493,13 @@ def test_says_when_the_token_was_renewed(world, monkeypatch):
     drive(scenario)
 
 
-def test_the_token_is_renewed_while_ssh_has_the_terminal(world, monkeypatch):
-    """In an SSH session the screen does nothing at all, and the keeper mustn't wait on it."""
+def test_the_keeper_never_waits_on_the_screen(world, monkeypatch):
+    """Whatever has the screen tied up, the token is still renewed when it runs out."""
     monkeypatch.setattr(tui, "KEEP_EVERY", 0.02)
     during: list[int] = []
 
-    def connect(self, env):
-        # Stands in for the session: the app's own thread is stuck here until it's over.
+    def stuck(self):
+        # The app's own thread stays in here until the keeper has done its work, or 5 seconds.
         fresh = Login("tok-2", "acme", NOW + timedelta(hours=2))
         monkeypatch.setattr(buildkite, "login", lambda: fresh)
         self.keeper._login = Login("tok-1", "acme", NOW - timedelta(seconds=1))
@@ -401,11 +508,11 @@ def test_the_token_is_renewed_while_ssh_has_the_terminal(world, monkeypatch):
             time.sleep(0.01)
         during.append(len(world.signed_in))
 
-    monkeypatch.setattr(FleetScreen, "connect", connect)
+    monkeypatch.setattr(FleetScreen, "action_pull_request", stuck)
 
     async def scenario(pilot: Pilot) -> None:
         await signed_in(pilot, world, 2)
-        await pilot.press("enter")
+        await pilot.press("p")
         assert during == [4]
         assert world.signed_in[2:] == [("1111-busy", "tok-2"), ("2222-idle", "tok-2")]
         # What it did while the screen was away shows up once the screen is back.

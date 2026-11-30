@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 
 from rich.text import Text
 from textual import on
-from textual.app import App, ComposeResult, SuspendNotSupported
+from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.message import Message
 from textual.notifications import SeverityLevel
@@ -31,6 +31,7 @@ from .library import COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import ConfirmScreen
 from .new import NewScreen
 from .session import ClaudeScreen
+from .terminal import TerminalScreen
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
 REFRESH = 10.0
@@ -41,6 +42,11 @@ KEEP_EVERY = REFRESH
 STALE_AFTER = 2 * REFRESH
 
 FLAG = "▲"
+
+
+def ssh_command(env: Env) -> list[str]:
+    """The command that connects to `env`. ona starts it first if it's stopped, and says so."""
+    return ["ona", "environment", "ssh", env.id]
 
 
 class EnvTable(DataTable):
@@ -82,6 +88,7 @@ class FleetScreen(Screen[None]):
         Binding("c", "claude", "Claude"),
         Binding("o", "open", "Editor"),
         Binding("p", "pull_request", "PR"),
+        Binding("t", "connect", "SSH"),
         Binding("s", "start_stop", "Start/stop"),
         Binding("d", "delete", "Delete"),
         Binding("n", "new", "New"),
@@ -294,7 +301,10 @@ class FleetScreen(Screen[None]):
             there = [by_id[i] for i in kept.signed_in if i in by_id]
             where = render.names(there) if there else f"{len(kept.signed_in)} environments"
             done = "Renewed your Buildkite token in" if kept.renewed else "Signed bk in on"
-            self.log_line(render.success_line(f"{done} {where}", kept.login.expiry()))
+            # The keeper renews it the moment it runs out, so that's the time worth knowing.
+            runs_out = kept.login.expires
+            note = f"will auto-refresh at {runs_out.astimezone(UTC):%H:%M} UTC" if runs_out else ""
+            self.log_line(render.success_line(f"{done} {where}", note))
             self.toast(f"{done} {where}", title="Buildkite")
         for env_id, why in kept.failed:
             # Once per environment is enough: one without bk will fail the same way every hour.
@@ -428,13 +438,14 @@ class FleetScreen(Screen[None]):
             self.connect(env)
 
     def connect(self, env: Env) -> None:
-        """Step aside for an SSH session in `env`, and come back when it ends."""
-        try:
-            with self.app.suspend():
-                ops.shell(env)
-        except SuspendNotSupported:
-            self.toast("This terminal can't be handed over to SSH.", "error")
-        self.reload()
+        """Open an SSH session in `env` over the list, or come back to the one left running."""
+        terminals = self.app.terminals  # ty: ignore[unresolved-attribute]
+        screen = terminals.get(env.id)
+        if screen is None:
+            screen = TerminalScreen(ssh_command(env), f"SSH in {render.names([env])}")
+            terminals[env.id] = screen
+            self.app.install_screen(screen, f"terminal-{env.id}")
+        self.app.push_screen(screen)
 
     def action_claude(self) -> None:
         if env := self._chosen():
@@ -560,10 +571,31 @@ class OoApp(App[None]):
     #preview { width: 3fr; height: 1fr; padding: 0 1; border-left: solid $panel; }
     FillScreen #preview { border-left: none; border-top: solid $panel; margin-top: 1; }
 
+    .box.terminal { width: 96%; height: 96%; padding: 0 1; }
+    .box.terminal #bar { height: 1; color: $text-muted; }
+
     ClaudeScreen #head { height: 1; padding: 0 1; background: $panel; }
     ClaudeScreen #talk { height: 1fr; padding: 0 1; }
     ClaudeScreen #state { height: 1; padding: 0 1; }
     """
 
+    def __init__(self) -> None:
+        super().__init__()
+        # The SSH session open on each environment, by its ID, hidden or not.
+        self.terminals: dict[str, TerminalScreen] = {}
+
     def get_default_screen(self) -> Screen:
         return FleetScreen()
+
+    @on(TerminalScreen.Ended)
+    async def _close_terminal(self, event: TerminalScreen.Ended) -> None:
+        """Put away a terminal whose command has ended, wherever it is."""
+        if self.screen is event.screen:
+            await self.pop_screen()
+        if event.screen not in self.screen_stack:
+            self.terminals = {k: s for k, s in self.terminals.items() if s is not event.screen}
+            self.uninstall_screen(event.screen)
+
+    def on_unmount(self) -> None:
+        for screen in self.terminals.values():
+            screen.terminal.stop()

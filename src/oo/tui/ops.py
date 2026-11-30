@@ -6,9 +6,7 @@ it reports through a `Say`, which the app turns into lines in its log.
 
 from __future__ import annotations
 
-import contextlib
 import os
-import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -328,33 +326,3 @@ def _copy_gh_hosts(env: Env, say: Say) -> None:
     finally:
         say.doing("")
     say.ok("Copied your GitHub CLI logins", f"to ~/{GH_HOSTS}")
-
-
-def shell(env: Env) -> None:
-    """Connect to `env` as `oo c` does, and come back when the session ends.
-
-    For while the TUI has stepped aside and the terminal is an ordinary one again. Something
-    that goes wrong straight away would be gone before you could read it, so that waits for you.
-    """
-    import typer
-
-    from .. import cli
-
-    began, stuck = time.monotonic(), False
-    try:
-        note = cli._start_if_stopped(env)
-        render.heading(cli.err, "Connecting to", env, branch_prefix(), note)
-        began = time.monotonic()
-        code = ona.attached("environment", "ssh", env.id)
-        # A session that ends badly within moments never got going.
-        stuck = bool(code) and time.monotonic() - began < 3
-    except typer.Exit:
-        stuck = True  # and the reason is already on the screen
-    except OnaError as e:
-        render.error(cli.err, str(e), detail=e.detail, hint=e.hint)
-        stuck = True
-    except KeyboardInterrupt:
-        return
-    if stuck:
-        with contextlib.suppress(EOFError, KeyboardInterrupt):
-            input("\nPress Enter to go back to oo. ")

@@ -140,17 +140,6 @@ def run(*args: str) -> int:
         raise
 
 
-def attached(*args: str) -> int:
-    """Run an ona command with the terminal to itself, and return its exit code once it's done.
-
-    For when oo has more to do afterwards, so can't become the command as `replace_with` does.
-    """
-    binary = _binary()
-    sys.stdout.flush()
-    sys.stderr.flush()
-    return subprocess.call([binary, *args])
-
-
 def replace_with(*args: str) -> NoReturn:
     """Become an ona command, so SSH gets the terminal all to itself."""
     binary = _binary()
