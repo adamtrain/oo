@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .envs import Env
-from .github import STALE, BranchStatus, PullRequest
+from .github import BranchStatus, PullRequest
 
 # How long a running environment can go with nothing happening in it before it's flagged.
 IDLE_AFTER = timedelta(hours=1)
@@ -14,7 +14,7 @@ IDLE_AFTER = timedelta(hours=1)
 
 @dataclass(frozen=True, slots=True)
 class Flag:
-    kind: str  # idle, merged, unpushed, ci, changes, stale, threads, conflicts, queued or ready
+    kind: str  # idle, merged, unpushed, ci, changes, threads, conflicts, queued or ready
     short: str  # for the list, e.g. `idle 3h`
     detail: str  # a sentence saying what's up
     good: bool = False  # whether it's good news, like a pull request that's ready to merge
@@ -87,6 +87,7 @@ def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
 
     Unresolved review threads don't stop GitHub merging it, so they aren't flagged, and
     don't keep it from being ready, unless `threads_block` says to treat them as if they did.
+    An approval gone stale isn't flagged either: the Review column says so, and that's enough.
 
     A draft's failing checks aren't flagged: it's a draft because it isn't finished. Nor are
     those of one in the merge queue, which has its checks in hand.
@@ -107,16 +108,6 @@ def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
     if reviews and reviews.changes:
         who = " and ".join(reviews.changes)
         found.append(Flag("changes", "changes asked", f"{who} asked for changes on #{pr.number}."))
-    if reviews and reviews.stale and not reviews.approved:
-        who = " and ".join(reviews.stale)
-        found.append(
-            Flag(
-                "stale",
-                STALE,
-                f"{who} approved #{pr.number} before its latest work was pushed, so the "
-                "approval no longer counts.",
-            )
-        )
     held = threads_block and reviews is not None and reviews.threads > 0
     if reviews and held:
         count = reviews.threads

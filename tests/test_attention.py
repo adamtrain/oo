@@ -122,12 +122,9 @@ def test_in_the_merge_queue_its_place_is_all_there_is_to_say():
     assert flag.detail == "#12 is in the merge queue: 3 of 22."
 
 
-def test_an_approval_from_before_the_latest_work_wants_you():
-    [flag] = attention.review(pull("stale approval", reviews=Reviews(stale=("sam",))))
-    assert (flag.kind, flag.short, flag.good) == ("stale", "stale approval", False)
-    assert flag.detail.startswith("sam approved #12 before its latest work was pushed")
-    # Someone has approved it as it stands, so the older one doesn't matter.
-    assert shorts(pull("approved", reviews=Reviews(approved=("kim",), stale=("sam",)))) == []
+def test_an_approval_gone_stale_isnt_flagged_or_called_ready():
+    passing = Checks("passing", passed=3)
+    assert shorts(pull("stale approval", checks=passing, reviews=Reviews(stale=("sam",)))) == []
 
 
 def test_a_pull_request_thats_done_with_wants_nothing_more():

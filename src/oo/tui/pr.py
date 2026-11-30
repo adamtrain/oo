@@ -53,11 +53,13 @@ def checks(pr: PullRequest) -> Text:
 
 
 def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
-    """Where its reviews have got to, like `approved 2`, `changes: sam` or `waiting on 4`.
+    """Where its reviews have got to: `changes: sam`, `approved`, `stale approval`, `in review`
+    or `2 commented`.
 
-    An approval from before work was last pushed is a `stale approval`, and never counted
-    among the approvals. Unresolved threads are counted quietly, unless `threads_block`
-    says they hold it up.
+    It's how things stand, not a tally: one approval of the work as it is makes it
+    `approved`, and nobody is counted who's still to answer. An approval from before work
+    was last pushed is a `stale approval`, never an approval. Unresolved threads are
+    counted quietly, unless `threads_block` says they hold it up.
     """
     found = pr.reviews
     if not pr.open or found is None:
@@ -65,15 +67,11 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     if found.changes:
         cell = Text(f"changes: {', '.join(found.changes)}", style=render.AMBER)
     elif found.approved:
-        cell = Text(f"approved {len(found.approved)}", style=render.GREEN)
-        if found.stale:
-            cell.append(" · ", style=render.FAINT)
-            cell.append(f"{len(found.stale)} stale", style=render.AMBER)
+        cell = Text("approved", style=render.GREEN)
     elif found.stale:
-        count = len(found.stale)
-        cell = Text(STALE if count == 1 else f"{count} stale approvals", style=render.AMBER)
+        cell = Text(STALE, style=render.AMBER)
     elif found.waiting:
-        cell = Text(f"waiting on {found.waiting}", style=render.FAINT)
+        cell = Text("in review", style=render.FAINT)
     elif found.commented:
         cell = Text(f"{len(found.commented)} commented", style=render.FAINT)
     else:

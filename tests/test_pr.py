@@ -39,15 +39,15 @@ def test_reviews_in_a_few_words():
         return pr.reviews(pull(reviews=Reviews(**kwargs))).plain
 
     assert cell(changes=("alex",), approved=("sam",)) == "changes: alex"
-    assert cell(approved=("sam", "kim")) == "approved 2"
-    assert cell(waiting=4, commented=("sam",)) == "waiting on 4"
+    assert cell(approved=("sam", "kim"), waiting=2) == "approved"
+    assert cell(waiting=4, commented=("sam",)) == "in review"
     assert cell(commented=("sam",)) == "1 commented"
-    assert cell(approved=("sam",), threads=2) == "approved 1 · 2 open"
+    assert cell(approved=("sam",), threads=2) == "approved · 2 open"
     assert cell(threads=1) == "1 open"
     # An approval from before the latest work is never counted as one.
     assert cell(stale=("sam",)) == "stale approval"
-    assert cell(stale=("sam", "kim"), waiting=1) == "2 stale approvals"
-    assert cell(approved=("kim",), stale=("sam",)) == "approved 1 · 1 stale"
+    assert cell(stale=("sam", "kim"), waiting=1) == "stale approval"
+    assert cell(approved=("kim",), stale=("sam",)) == "approved"  # one that stands is enough
     assert cell() == ""
     assert pr.reviews(pull()).plain == ""
 

@@ -572,10 +572,10 @@ def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
             "", "Branch", "Status", "Active", "PR", "CI", "Review", "Changes", "Attention",
         ]  # fmt: skip
         busy, idle, work, wrapped = rows(pilot)
-        assert busy[4:7] == ["#7", "✕ 1 of 27", "waiting on 4 · 2 open"]
+        assert busy[4:7] == ["#7", "✕ 1 of 27", "in review · 2 open"]
         assert busy[0] == "▲" and busy[-1] == "CI failing"
         # Good news isn't something to act on, so it gets no flag of its own.
-        assert idle[4:7] == ["#8", "✓ 27", "approved 1"]
+        assert idle[4:7] == ["#8", "✓ 27", "approved"]
         assert idle[-1] == "idle 3h, ready to merge"
         assert work[4:7] == ["", "", ""] and wrapped[4:7] == ["#3 merged", "", ""]
 
@@ -888,7 +888,7 @@ def test_whats_under_the_list_stays_under_it_however_wide_the_screen(world):
         table = fleet(pilot).query_one(EnvTable)
         assert detail.region.y > table.region.y and detail.region.x == table.region.x
         said = shown(detail)
-        assert "#7 Add the export" in said and "✕ 1 of 27  waiting on 4" in said
+        assert "#7 Add the export" in said and "✕ 1 of 27  in review" in said
 
     drive(scenario, size=(200, 40))
 

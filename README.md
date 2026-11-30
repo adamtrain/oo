@@ -241,18 +241,18 @@ open in a browser to know:
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. A `•` in front means something has happened on it since you last opened the environment's details, which oo remembers from one run to the next. |
 | **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3 of 22` instead: where it is in the queue, and nothing about its checks. |
-| **Review** | `changes: alex`, `approved 2`, `stale approval`, `waiting on 4` or `1 commented`, then `2 open` if review threads are unresolved |
+| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
 
 A check counts as its latest run. One that's run again leaves its earlier runs on the commit,
 often cancelled, and those say nothing about how things stand now.
 
-An approval is **stale** once work has been pushed after it, and isn't counted as an
-approval: `approved 1 · 1 stale` has one that still stands. Commits GitHub makes itself to
-bring the branch up to date with its base don't make an approval stale.
+An approval is **stale** once work has been pushed after it, and doesn't count as an
+approval. Commits GitHub makes itself to bring the branch up to date with its base don't
+make an approval stale.
 
 These add to what gets a `▲`: **CI failing** (not on a draft, or in the merge queue),
-**changes asked**, a **stale approval** with no other approval standing, and **conflicts**
-with its base. In green, and not flagged, are **in merge queue** and **ready to merge**: an
+**changes asked**, and **conflicts** with its base. A stale approval doesn't: the Review
+column says so, and that's all. In green, and not flagged, are **in merge queue** and **ready to merge**: an
 approved pull request that's passing and clear.
 
 Unresolved review threads are counted but don't hold a pull request up, since GitHub merges
