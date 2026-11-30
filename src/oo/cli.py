@@ -35,6 +35,7 @@ NO_ENVS_HINT = "Create one with [bold]ona environment create <repo-url>[/]."
 GH_HOSTS_VAR = "OO_GH_HOSTS"
 GH_HOSTS = ".config/gh/hosts.yml"  # where the GitHub CLI keeps its logins, under home
 BK_TOKEN_VAR = "OO_BK_TOKEN"
+PESTERCHUM_VAR = "OO_PESTERCHUM"
 
 
 def _fail(message: str, *, detail: str | None = None, hint: str | None = None) -> NoReturn:
@@ -803,6 +804,14 @@ def new(
             "until the token expires.",
         ),
     ] = False,
+    pesterchum: Annotated[
+        bool,
+        typer.Option(
+            "--pesterchum/--no-pesterchum",
+            envvar=PESTERCHUM_VAR,
+            help="Install pesterchum in it with [bold]uv tool install[/], once it's set up.",
+        ),
+    ] = False,
 ) -> None:
     """Create an environment, then connect to it or open it (see [bold]--then[/])."""
     name = (name or "").strip()
@@ -870,6 +879,8 @@ def new(
     note = ""
     # A new branch starts from wherever the environment is, so it waits on the pull.
     on_latest = _pull(created)
+    if pesterchum:
+        _install_pesterchum(created)
     if branch and on_latest:
         _check_out(created, branch)
     elif branch:
@@ -959,6 +970,27 @@ def _pull(env: Env) -> bool:
         return False
     render.success(err, f"Ran {PULL}", f"in {render.duration(done[0])}")
     return True
+
+
+# Where pesterchum comes from, for uv to install as a tool.
+PESTERCHUM = "git+https://github.com/adamtrain/pesterchum"
+# The shell that installs it, from home so that the repo's own uv settings don't apply.
+INSTALL_PESTERCHUM = f"cd && uv tool install {PESTERCHUM}"
+# Seconds to give it: more than ona's default of 120, in case uv has a Python to fetch first.
+INSTALL_TIMEOUT = 600
+
+
+def _install_pesterchum(env: Env) -> None:
+    """Have uv install pesterchum in `env`, and carry on. Only warns if it can't."""
+    done = _run_in(
+        env,
+        "Installing pesterchum…",
+        INSTALL_PESTERCHUM,
+        timeout=INSTALL_TIMEOUT,
+        failed="Couldn't install pesterchum in the environment.",
+    )
+    if done:
+        render.success(err, "Installed pesterchum", f"in {render.duration(done[0])}")
 
 
 # What the checkout prints when it had to start the branch, for want of one on GitHub.

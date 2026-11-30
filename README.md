@@ -179,6 +179,7 @@ time. To choose, use the options or set them in your shell profile:
 | **Name** | `-n, --name` | | Up to 80 characters. oo finds it by this name, as it does by branch |
 | **GitHub CLI logins** | `--gh-hosts` | `OO_GH_HOSTS` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option, `1` as a variable. Off unless you ask |
+| **pesterchum** | `--pesterchum` | `OO_PESTERCHUM` | Nothing as an option, `1` as a variable. Off unless you ask |
 
 | **Branch** | `-b, --branch` | | A branch on GitHub, or a new one to start, like `adam/fde-123` |
 
@@ -195,6 +196,13 @@ GitHub's. If not, oo starts a new branch of that name from the `main` it just pu
 you it did. The switch only happens once the pull has worked, so that a new branch starts from
 the latest `main`. If the pull failed, oo leaves the environment on the project's default branch
 and says so. After all that, oo connects to it.
+
+To have [pesterchum](https://github.com/adamtrain/pesterchum) in each new environment, set
+`OO_PESTERCHUM=1` in your shell profile. After the pull, whether or not it worked, `oo new` then
+runs `uv tool install git+https://github.com/adamtrain/pesterchum` in the environment, from your
+home folder there. `--pesterchum` does it for one environment, and `--no-pesterchum` skips it for
+one. If the install fails, say because `uv` isn't in the environment, oo shows what went wrong and
+connects anyway.
 
 To have `gh` signed in on each new environment as it is on your machine, set `OO_GH_HOSTS=1` in
 your shell profile. `oo new` then copies your `~/.config/gh/hosts.yml` to the same place in the
@@ -244,6 +252,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_CLASS` | Default environment class for `oo new` |
 | `OO_GH_HOSTS` | Set to `1` to have `oo new` copy your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
 | `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
+| `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 
 ## How it works
 

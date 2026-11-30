@@ -50,6 +50,7 @@ def _clean_environment(monkeypatch):
         "OO_CLASS",
         "OO_GH_HOSTS",
         "OO_BK_TOKEN",
+        "OO_PESTERCHUM",
     ):
         monkeypatch.delenv(var, raising=False)
 

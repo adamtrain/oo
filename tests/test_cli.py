@@ -32,6 +32,7 @@ def in_the_new_one(script: str, timeout: str) -> tuple[str, ...]:
 CREATE = ("environment", "create", "p-1", "--class-id", "c-fr")
 PULL = in_the_new_one("git pull origin main", "600")
 CHECK_OUT = in_the_new_one(cli.check_out_script("pr-123-branch"), "600")
+INSTALL = in_the_new_one("cd && uv tool install git+https://github.com/adamtrain/pesterchum", "600")
 CONNECT = ("environment", "ssh", "99999999-new")
 
 
@@ -863,6 +864,52 @@ def test_new_carries_on_when_the_pull_fails(calls, monkeypatch):
     assert "couldn't find remote ref main" in result.output
     assert "Ran git pull" not in result.output
     assert calls == [CREATE, PULL, CONNECT]
+
+
+def test_new_leaves_pesterchum_out_unless_asked(calls):
+    result = oo("new")
+    assert "pesterchum" not in result.output
+    assert calls == [CREATE, PULL, CONNECT]
+
+
+def test_new_installs_pesterchum_once_its_pulled(calls):
+    result = oo("new", "--pesterchum")
+    assert "✓ Installed pesterchum in 3s" in result.output
+    assert calls == [CREATE, PULL, INSTALL, CONNECT]
+
+
+def test_new_installs_pesterchum_every_time_once_the_variable_is_set(calls, monkeypatch):
+    monkeypatch.setenv("OO_PESTERCHUM", "1")
+    oo("new")
+    assert calls == [CREATE, PULL, INSTALL, CONNECT]
+
+
+def test_new_can_skip_installing_pesterchum_for_once(calls, monkeypatch):
+    monkeypatch.setenv("OO_PESTERCHUM", "1")
+    oo("new", "--no-pesterchum")
+    assert calls == [CREATE, PULL, CONNECT]
+
+
+def test_new_connects_anyway_when_pesterchum_wont_install(calls, monkeypatch):
+    failing(calls, monkeypatch, cli.INSTALL_PESTERCHUM, "sh: 1: uv: not found")
+    result = oo("new", "--pesterchum")
+    assert isinstance(result.exception, Called)
+    assert "Couldn't install pesterchum in the environment" in result.output
+    assert "uv: not found" in result.output
+    assert "Installed pesterchum" not in result.output
+    assert calls == [CREATE, PULL, INSTALL, CONNECT]
+
+
+def test_new_installs_pesterchum_even_when_the_pull_fails(calls, monkeypatch):
+    failing(calls, monkeypatch, cli.PULL, "fatal: couldn't find remote ref main")
+    result = oo("new", "--pesterchum")
+    assert "✓ Installed pesterchum" in result.output
+    assert calls == [CREATE, PULL, INSTALL, CONNECT]
+
+
+def test_new_installs_pesterchum_before_checking_out_a_branch(calls):
+    oo("new", "--pesterchum", "-b", "pr-123-branch")
+    assert calls == [CREATE, PULL, INSTALL, CHECK_OUT, CONNECT]
 
 
 @pytest.mark.parametrize("flag", ["-b", "--branch"])
