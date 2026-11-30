@@ -24,6 +24,7 @@ ENVIRONMENT = (
     ("s", "Stop it if it's running, or start it if it's stopped"),
     ("d", "Delete it, once you've said yes"),
     ("g", "Put it in a group of yours"),
+    ("j", "Open the ticket its branch is named for"),
 )
 ALWAYS = (
     (",", "Settings"),
@@ -63,6 +64,13 @@ SECTIONS = {
             ),
         ),
         ("This environment", ENVIRONMENT),
+        (
+            "On its pull request's tab",
+            (
+                ("a", "Have Claude Code address the unresolved review threads"),
+                ("f", "Have Claude Code fix the failed checks"),
+            ),
+        ),
         (
             "When an agent asks to use a tool",
             (("y", "Allow it"), ("a", "Allow it and the like from now on"), ("n", "Deny it")),

@@ -53,6 +53,8 @@ def _clean_environment(monkeypatch):
         "OO_PESTERCHUM",
         "OO_PROMPTS",
         "OO_CLAUDE_ARGS",
+        "OO_TICKET_URL",
+        "OO_SUMMARY_MODEL",
     ):
         monkeypatch.delenv(var, raising=False)
 

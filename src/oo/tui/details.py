@@ -81,6 +81,9 @@ class DetailsScreen(Screen[None]):
         Binding("s", "start_stop", show=False),
         Binding("d", "delete", show=False),
         Binding("g", "group", show=False),
+        Binding("j", "ticket", show=False),
+        Binding("a", "hand_on('address')", show=False),
+        Binding("f", "hand_on('fix')", show=False),
         Binding("comma", "settings", show=False),
         Binding("q", "leave", show=False),
         # Inside a session every key is Claude Code's, bar this one, which is the way out.
@@ -107,7 +110,6 @@ class DetailsScreen(Screen[None]):
         self._asking_github = False
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="head")
         with TabbedContent(id="tabs"):
             with TabPane("Overview", id=OVERVIEW), VerticalScroll(id="page"):
                 yield Static("", id="flags")
@@ -194,19 +196,21 @@ class DetailsScreen(Screen[None]):
         return attention.unpushed(self.env, self.status)
 
     def _head(self) -> None:
-        """The line across the top: which environment this is, and anything it wants of you."""
+        """Name the first two tabs for what they hold, which makes the tabs the top line.
+
+        The first is the environment itself, flagged if it wants something of you. The
+        second is its pull request, with how its checks stand.
+        """
         env, status = self.env, self.status
-        head = Text.assemble(
-            (env.branch or env.name or env.id, "bold"), "  ", render.phase(env), "  "
-        ).append_text(render.pull_request(status))
-        if flags := attention.flags(env, status):
-            head.append(f"   ▲ {', '.join(flag.short for flag in flags)}", style=render.AMBER)
-        elif self.local():
-            # Worth knowing, but nothing to do about while it's running: no flag.
-            head.append("   not all pushed", style=render.FAINT)
-        if self.in_session:
-            head.append("   typing to Claude Code", style=f"bold {render.ACCENT}")
-        self.query_one("#head", Static).update(head)
+        tabs = self.query_one(TabbedContent)
+        acting = any(not flag.good for flag in attention.flags(env, status))
+        name = env.branch or env.name or env.id
+        tabs.get_tab(OVERVIEW).label = f"{WANTS_YOU if acting else ''}{name} · {env.phase}"
+        pull = status.pr if status else None
+        if pull is not None:
+            marks = {"failing": " ✕", "running": " »", "passing": " ✓"}
+            mark = marks.get(pull.checks.state, "") if pull.checks and pull.open else ""
+            tabs.get_tab(PULL).label = f"#{pull.number} {pull.state}{mark}"
 
     def _facts(self) -> None:
         env, status = self.env, self.status
@@ -222,6 +226,7 @@ class DetailsScreen(Screen[None]):
         parts = [
             f"{env.repo} in {env.checkout}" if env.checkout else env.repo,
             f"named {env.name}" if env.name else "",
+            f"ticket {env.ticket}" if env.ticket else "",
             f"created {render.created(env.created)}",
             f"ID {env.id}",
             pr.url if pr else "",
@@ -361,7 +366,16 @@ class DetailsScreen(Screen[None]):
 
     def _show_pull(self, found: github.Detail) -> None:
         self.pull = found
-        self.query_one("#pull-page", Static).update(pr.page(found, datetime.now(UTC)))
+        page = pr.page(found, datetime.now(UTC))
+        # What can be handed to Claude from here, when there's anything to hand on.
+        offers = [
+            ("a", " has Claude address the unresolved threads") if pr.address(found) else None,
+            ("f", " has Claude fix the failed checks") if pr.fix(found) else None,
+        ]
+        for key, what in (offer for offer in offers if offer):
+            page.append("\n\n" if key == "a" or not offers[0] else "\n")
+            page.append(key, style="bold").append(what, style=render.FAINT)
+        self.query_one("#pull-page", Static).update(page)
 
     # Sessions: Claude Code itself, a tab each, kept running in the environment.
 
@@ -772,6 +786,22 @@ class DetailsScreen(Screen[None]):
 
     def action_group(self) -> None:
         self.fleet.group(self.env)
+
+    def action_ticket(self) -> None:
+        self.fleet.ticket(self.env)
+
+    def action_hand_on(self, what: str) -> None:
+        """Start Claude Code on the pull request's unresolved threads, or its failed checks."""
+        if self.query_one(TabbedContent).active != PULL or self.pull is None:
+            self.app.bell()
+            return
+        asked = pr.address(self.pull) if what == "address" else pr.fix(self.pull)
+        if not asked:
+            nothing = "no unresolved threads" if what == "address" else "no failed checks"
+            self.app.notify(f"#{self.pull.number} has {nothing}.", severity="warning")
+            return
+        title = f"{'Threads' if what == 'address' else 'Checks'} on #{self.pull.number}"
+        self.start(Run(title, ((title, asked),)))
 
     def action_settings(self) -> None:
         self.fleet.action_settings()

@@ -159,3 +159,28 @@ def test_by_branch_puts_twins_oldest_first_and_goes_by_name_without_a_branch():
         "d",
         "c",
     ]
+
+
+@pytest.mark.parametrize(
+    ("branch", "ticket"),
+    [
+        ("adam/fde-390-1", "FDE-390"),
+        ("FDE-12", "FDE-12"),
+        ("sam/login-fix", ""),
+        ("sam/v2-rewrite", ""),
+        ("sam/abc-12-then-de-34", "ABC-12"),
+        ("main", ""),
+    ],
+)
+def test_the_ticket_a_branch_is_named_for(branch, ticket):
+    assert Env.from_json(raw_env("1", branch)).ticket == ticket
+
+
+def test_where_a_ticket_is_on_the_web(monkeypatch):
+    env = Env.from_json(raw_env("1", "adam/fde-390-1"))
+    assert env.ticket_url == ""
+    monkeypatch.setenv("OO_TICKET_URL", "https://tickets.example/browse/{}")
+    assert env.ticket_url == "https://tickets.example/browse/FDE-390"
+    monkeypatch.setenv("OO_TICKET_URL", "https://tickets.example/browse")
+    assert env.ticket_url == "https://tickets.example/browse/FDE-390"
+    assert Env.from_json(raw_env("2", "main")).ticket_url == ""

@@ -679,6 +679,133 @@ def test_an_environments_details_have_its_pull_request_in_full(world, monkeypatc
     drive(scenario)
 
 
+def test_a_pull_requests_loose_ends_can_be_handed_to_claude(world):
+    world.pull = github.Detail(
+        7,
+        "Add the export",
+        PR_URL,
+        "open",
+        checks=(github.Check("buildkite/web", "failed", "https://buildkite.com/b/1"),),
+        remarks=(
+            github.Remark("thread", "alex", "Why not reuse?\nSee b.py.", where="src/a.py:12"),
+            github.Remark("thread", "kim", "Done.", where="b.py:2", resolved=True),
+        ),
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.press("a")  # only from its pull request's tab
+        await pilot.pause()
+        assert not screen.kept
+        await pilot.press("right_square_bracket")
+        page = text_of(screen, "#pull-page")
+        assert "a has Claude address the unresolved threads" in page
+        assert "f has Claude fix the failed checks" in page
+        await pilot.press("a")
+        threads = await kept_tab(pilot, screen, "oo-1")
+        assert threads.heading == "Threads on #7"
+        assert threads.prompt.startswith(
+            "Pull request #7 (" + PR_URL + ") has 1 unresolved review thread."
+        )
+        assert "- src/a.py:12 (alex):\n  Why not reuse?\n  See b.py." in threads.prompt
+        assert "Done." not in threads.prompt and "Don't push" in threads.prompt
+        await pilot.press("ctrl+backslash", "left_square_bracket", "f")
+        checks = await kept_tab(pilot, screen, "oo-2")
+        assert checks.heading == "Checks on #7"
+        assert "- buildkite/web: https://buildkite.com/b/1" in checks.prompt
+
+    drive(scenario)
+
+
+def test_theres_nothing_to_hand_on_from_a_tidy_pull_request(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.press("right_square_bracket", "a", "f")
+        await pilot.pause()
+        assert not screen.kept
+        assert "has Claude" not in text_of(screen, "#pull-page")
+
+    drive(scenario)
+
+
+def test_j_opens_the_ticket_a_branch_is_named_for(world, monkeypatch):
+    world.envs[0] = Env.from_json(raw_env("1111-busy", "sam/fde-390-1", "running", active=ago()))
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "Ticket FDE-390" in shown(fleet(pilot).query_one("#detail", Static))
+        await pilot.press("j")  # oo doesn't know where tickets live yet
+        assert world.opened == []
+        monkeypatch.setenv("OO_TICKET_URL", "https://tickets.example/browse/{}")
+        await pilot.press("j")
+        assert world.opened == ["https://tickets.example/browse/FDE-390"]
+        # And from its details, where it's named too.
+        screen = await open_details(pilot)
+        assert "ticket FDE-390" in text_of(screen, "#facts")
+        await pilot.press("j")
+        assert len(world.opened) == 2
+
+    drive(scenario)
+
+
+def test_what_youve_looked_at_is_remembered_by_the_next_oo(world, tmp_path):
+    reviewed(world)
+    seen = tmp_path / "prompts" / "seen.json"
+
+    async def first(pilot: Pilot) -> None:
+        assert rows(pilot)[0][4] == "#7"
+
+    drive(first, size=(140, 40))
+    assert json.loads(seen.read_text())["1111-busy"] == NOW.isoformat()
+    # Something happens on it while oo is closed.
+    was = world.github["1111-busy"].pr
+    assert was is not None
+    world.github["1111-busy"] = BranchStatus(
+        pr=PullRequest(7, "open", PR_URL, checks=was.checks, updated=NOW + timedelta(hours=1)),
+        pushed=True,
+    )
+
+    async def second(pilot: Pilot) -> None:
+        assert rows(pilot)[0][4] == "• #7"
+        await open_details(pilot)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert rows(pilot)[0][4] == "#7"
+
+    drive(second, size=(140, 40))
+    assert json.loads(seen.read_text())["1111-busy"] == (NOW + timedelta(hours=1)).isoformat()
+
+
+def test_whats_under_the_list_goes_beside_it_on_a_wide_screen(world):
+    reviewed(world)
+    world.github["1111-busy"] = BranchStatus(
+        pr=PullRequest(
+            7,
+            "open",
+            PR_URL,
+            title="Add the export",
+            checks=github.Checks("failing", passed=26, failed=1),
+            reviews=github.Reviews(waiting=4),
+        ),
+        pushed=True,
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        main, detail = fleet(pilot).query_one("#main"), fleet(pilot).query_one("#detail", Static)
+        table = fleet(pilot).query_one(EnvTable)
+        assert main.has_class("wide")
+        assert detail.region.x > table.region.x and detail.region.y == table.region.y
+        assert detail.size.height == table.size.height
+        said = shown(detail)
+        assert "#7 Add the export" in said and "✕ 1 of 27  waiting on 4" in said
+        await pilot.resize_terminal(120, 40)
+        await pilot.pause()
+        assert not main.has_class("wide") and detail.region.y > table.region.y
+
+    drive(scenario, size=(180, 40))
+
+
 def test_an_environment_without_a_pull_request_has_no_tab_for_one(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot, "down")
@@ -1413,9 +1540,18 @@ def said_in(pane: ClaudePane) -> str:
 
 
 def tab_names(screen: DetailsScreen) -> list[str]:
-    # Its pull request's tab is always there when it has one, and is left out of these.
-    tabs = screen.query_one(Tabs).query(Tab).results(Tab)
-    return [str(tab.label) for tab in tabs if not (tab.id or "").endswith("-pull")]
+    # The first tab is named for the environment, and is "Overview" here. Its pull request's
+    # tab is always there when it has one, and is left out.
+    tabs = list(screen.query_one(Tabs).query(Tab).results(Tab))
+    names = [str(tab.label) for tab in tabs if not (tab.id or "").endswith("-pull")]
+    return ["Overview", *names[1:]]
+
+
+def top(screen: DetailsScreen) -> str:
+    """What the first two tabs are called: the environment, and its pull request."""
+    tabs = screen.query_one(TabbedContent)
+    shown = [tabs.get_tab("overview"), tabs.get_tab("pull")]
+    return "  ".join(str(tab.label) for tab in shown if tab.display)
 
 
 def pane_of(screen: DetailsScreen, heading: str) -> ClaudePane:
@@ -1430,7 +1566,7 @@ async def answered(pilot: Pilot, *panes: ClaudePane) -> None:
 def test_enter_shows_an_environment_up_close(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        assert "sam/busy" in text_of(screen, "#head") and "#7 open" in text_of(screen, "#head")
+        assert top(screen) == "sam/busy · running  #7 open"
         facts = text_of(screen, "#facts")
         assert "widgets in /workspaces/widgets" in facts
         assert "1111-busy" in facts and PR_URL in facts
@@ -1509,7 +1645,7 @@ def test_says_when_the_environment_has_what_the_remote_doesnt(world):
         world.changes = Changes(commits=("1a2b3c4 one",), files=(" M a.py",), diff="+x", unpushed=2)
         screen = await open_details(pilot)
         # Worth knowing, but nothing to act on while it's running, so there's no flag.
-        assert "not all pushed" in text_of(screen, "#head") and "▲" not in text_of(screen, "#head")
+        assert "▲" not in top(screen)
         assert "Not pushed: 2 commits to push and 1 uncommitted file." in (
             text_of(screen, "#changes")
         )
@@ -1517,7 +1653,7 @@ def test_says_when_the_environment_has_what_the_remote_doesnt(world):
         # Once it's all pushed, the flag goes.
         world.changes = Changes(commits=("1a2b3c4 one",), diff="+x")
         await pilot.press("r")
-        await until(pilot, lambda: "not all" not in text_of(screen, "#head"), "that to go")
+        await until(pilot, lambda: "Not pushed" not in text_of(screen, "#changes"), "that to go")
         assert "Not pushed" not in text_of(screen, "#changes")
 
     drive(scenario)
@@ -1549,18 +1685,6 @@ def test_copying_goes_through_pbcopy_where_there_is_one(monkeypatch):
     )
     clipboard.copy(OoApp(), "It adds two.")
     assert ran == [(["pbcopy"], b"It adds two.")]
-
-
-def test_a_stopped_environment_goes_by_what_ona_and_github_last_said(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot, "down", "down")
-        assert "▲ not pushed" in text_of(screen, "#head")
-        await pilot.press("escape")
-        await pilot.pause()
-        tidy = await open_details(pilot, "down")
-        assert "not pushed" not in text_of(tidy, "#head")
-
-    drive(scenario)
 
 
 def test_a_stopped_environment_says_what_ona_last_saw_rather_than_asking(world):

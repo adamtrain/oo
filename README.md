@@ -192,6 +192,7 @@ library and each environment's details all open over the list, which carries on 
 | `s` | Stop it if it's running, or start it if it's stopped |
 | `d` | Delete it, once you've said yes |
 | `g` | Put it in a [group](#groups) of your own |
+| `j` | Open the ticket its branch is named for, like `FDE-390` for `adam/fde-390-1`, once `OO_TICKET_URL` says where tickets live |
 
 And these don't need one:
 
@@ -203,8 +204,10 @@ And these don't need one:
 | `,` | Open the [settings](#settings) |
 | `q` | Quit. Claude Code sessions carry on in their environments. |
 
-Under the list is more about the environment the cursor is on, and under that the last thing
-oo did, or what it's doing now. `L` shows everything it has done since it opened, where most
+Under the list is more about the environment the cursor is on: what it wants of you, its
+uncommitted files, its pull request's title with how its checks and reviews stand, and its
+ticket. On a screen 165 columns wide or more, that goes beside the list instead, with the
+full height to itself. Under that is the last thing oo did, or what it's doing now. `L` shows everything it has done since it opened, where most
 lines end with the command that does the same thing.
 
 **oo asks before anything is lost.** Deleting an environment, stopping one that has Claude
@@ -232,7 +235,7 @@ open in a browser to know:
 
 | Column | |
 | --- | --- |
-| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. A `•` in front means something has happened on it since you last opened the environment's details. |
+| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. A `•` in front means something has happened on it since you last opened the environment's details, which oo remembers from one run to the next. |
 | **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. |
 | **Review** | `changes: alex`, `approved 2`, `waiting on 4` or `1 commented`, then `2 open` if review threads are unresolved |
 
@@ -265,7 +268,8 @@ environments on that project. Ona knows nothing about them.
   group once it's gone.
 
 They're kept in `groups.json` in the same folder as your [library](#the-library), by
-environment ID, so an environment stays in its group when its branch changes.
+environment ID, so an environment stays in its group when its branch changes. `seen.json`
+beside it holds which pull requests you've looked at.
 
 #### Settings
 
@@ -283,9 +287,10 @@ environment ID, so an environment stays in its group when its branch changes.
 ### An environment's details
 
 `Enter` opens one environment, with tabs. Every key that acts on an environment in the list
-does the same here, to this one: `t`, `l`, `c`, `o`, `p`, `s`, `d` and `g`.
+does the same here, to this one: `t`, `l`, `c`, `o`, `p`, `s`, `d`, `g` and `j`.
 
-The first tab is the overview:
+The tabs are the top line. The first is named for the environment, with a `▲` if it wants
+something of you, and is its overview:
 
 - **Anything it wants of you** comes first, like a merged pull request.
 - **Changes since main:** its own commits, what's uncommitted, and which files changed by how
@@ -298,8 +303,8 @@ The first tab is the overview:
   it while `oo ui` is open. Whenever the changes move on, oo has it written again, with the
   last one left up to read meanwhile.
 
-An environment with a pull request has a **Pull request** tab next, with what its page on
-GitHub would tell you:
+An environment with a pull request has a tab for it next, named like `#1234 open ✕` with how
+its checks stand, and holding what its page on GitHub would tell you:
 
 - **Whether it can merge**, and if not, everything that's in the way: a draft, conflicts,
   failed or running checks, changes asked for, reviews still needed and from whom, unresolved
@@ -312,8 +317,16 @@ GitHub would tell you:
 - **Conversation:** every comment, review and thread, oldest first. What a bot wrote is
   only mentioned.
 
-`u` on that tab copies the pull request's link, `p` opens it, and `r` asks GitHub again. oo
-only reads pull requests: it doesn't reply, resolve, approve or merge.
+`u` on that tab copies the pull request's link, `p` opens it, and `r` asks GitHub again. Two
+more keys there hand its loose ends to Claude Code, in a new session in the environment:
+
+| Key | |
+| --- | --- |
+| `a` | Have Claude address the unresolved review threads: each one's file, line and what was said go in the prompt |
+| `f` | Have Claude fix the failed checks, starting from their names and links |
+
+Both tell Claude not to push, and to say what it did. oo itself only reads pull requests: it
+doesn't reply, resolve, approve or merge.
 
 The summary is written by Claude Code on your machine, from the diff git gave in the
 environment, with no tools. It uses the latest Haiku, for speed, unless you set
@@ -544,6 +557,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits` |
+| `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for `j` in `oo ui` |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
 ## How it works

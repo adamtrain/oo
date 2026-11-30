@@ -186,3 +186,38 @@ def page(detail: Detail, now: datetime) -> Text:
     for remark in rest:
         lines += _said(remark, now)
     return Text("\n").join(lines)
+
+
+def address(detail: Detail) -> str:
+    """A prompt asking Claude to deal with the unresolved review threads, if there are any."""
+    threads = [r for r in detail.remarks if r.kind == "thread" and not r.resolved]
+    if not threads:
+        return ""
+    listed = "\n\n".join(
+        f"- {thread.where or 'general'} ({thread.author}):\n  "
+        + thread.body.strip().replace("\n", "\n  ")
+        for thread in threads
+    )
+    return (
+        f"Pull request #{detail.number} ({detail.url}) has {len(threads)} unresolved review "
+        f"thread{'' if len(threads) == 1 else 's'}. For each one, make the change it asks "
+        "for, or tell me why you wouldn't. Read the code around each before changing it. "
+        "Don't push, and don't reply on GitHub: tell me what you did for each, so that I "
+        f"can.\n\n{listed}"
+    )
+
+
+def fix(detail: Detail) -> str:
+    """A prompt asking Claude to get the failing checks passing. Nothing if none have failed."""
+    failed = [check for check in detail.checks if check.state == "failed"]
+    if not failed:
+        return ""
+    listed = "\n".join(
+        f"- {check.name}" + (f": {check.url}" if check.url else "") for check in failed
+    )
+    return (
+        f"These checks failed on pull request #{detail.number} ({detail.url}):\n\n{listed}\n\n"
+        "Find out why each failed, from its logs, with gh or bk as it calls for. Fix what's "
+        "wrong in the code, and run what you can here to check. Don't push: tell me what you "
+        "found and what you changed."
+    )

@@ -9,6 +9,11 @@ from datetime import datetime
 from typing import Any
 
 PREFIX_VAR = "OO_BRANCH_PREFIX"
+# Where your tickets live on the web, with {} where the ticket goes, like
+# https://example.atlassian.net/browse/{}
+TICKET_VAR = "OO_TICKET_URL"
+# A ticket in a branch name: letters, a hyphen and a number, like fde-390.
+TICKET = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]{2,10})-(\d+)(?!\d)")
 
 # IDs are UUIDv7s, which share a timestamp up front, so the end is what tells them apart.
 SHORT_ID_LENGTH = 6
@@ -116,6 +121,20 @@ class Env:
     def repo(self) -> str:
         """Just the repository's name, e.g. `web`."""
         return self.repo_url.rstrip("/").rsplit("/", 1)[-1].removesuffix(".git")
+
+    @property
+    def ticket(self) -> str:
+        """The ticket its branch is named for, like `FDE-390`, or nothing if it isn't."""
+        found = TICKET.search(self.branch)
+        return f"{found[1].upper()}-{found[2]}" if found else ""
+
+    @property
+    def ticket_url(self) -> str:
+        """Where that ticket is on the web, if $OO_TICKET_URL says where tickets are."""
+        where = os.environ.get(TICKET_VAR, "").strip()
+        if not where or not self.ticket:
+            return ""
+        return where.replace("{}", self.ticket) if "{}" in where else f"{where}/{self.ticket}"
 
     def short_branch(self, prefix: str) -> str:
         """What you'd type to mean this environment: its branch without your prefix."""

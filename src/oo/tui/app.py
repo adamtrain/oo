@@ -16,13 +16,14 @@ from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
+from textual.containers import Container
 from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
 from textual.theme import Theme
 from textual.widgets import DataTable, Static
 
-from .. import attention, github, ona, prompts, render, tmux
+from .. import attention, github, ona, prompts, render, store, tmux
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
 from ..envs import Env, branch_prefix, by_branch
@@ -48,6 +49,9 @@ STALE_AFTER = 2 * REFRESH
 FLAG = "▲"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
+# How wide the screen has to be for what's under the list to go beside it instead, and how
+# wide that is then.
+WIDE, BESIDE = 165, 46
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Attention", "Review", "Active", "CI", "Changes")
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
@@ -105,6 +109,7 @@ class FleetScreen(Screen[None]):
         Binding("d", "delete", show=False),
         Binding("n", "new", show=False),
         Binding("g", "group", show=False),
+        Binding("j", "ticket", show=False),
         Binding("comma", "settings", show=False),
         Binding("question_mark", "help", show=False),
         Binding("L", "log", show=False),
@@ -146,8 +151,10 @@ class FleetScreen(Screen[None]):
 
     def compose(self) -> ComposeResult:
         yield Static("", id="strip")
-        yield EnvTable(id="envs", cursor_type="row")
-        yield Static("", id="detail")
+        # Side by side when there's the width for it, and one above the other when not.
+        with Container(id="main"):
+            yield EnvTable(id="envs", cursor_type="row")
+            yield Static("", id="detail")
         yield Static("", id="latest")
         yield Static(
             Text.assemble(
@@ -324,9 +331,12 @@ class FleetScreen(Screen[None]):
     def _github_answered(self, found: dict[str, BranchStatus]) -> None:
         before, self.github, self._github_problem = self.github, found, ""
         if before is None:
-            # The first answer is how things stand, not news.
+            # The first answer is how things stand, not news. What you'd looked at before
+            # oo last closed still counts as looked at.
             for env_id, status in found.items():
-                self.oo.pr_seen[env_id] = status.pr.updated if status.pr else None
+                self.oo.pr_seen.setdefault(env_id, status.pr.updated if status.pr else None)
+            self.oo.pr_seen = {i: when for i, when in self.oo.pr_seen.items() if i in found}
+            store.save_seen(self.oo.pr_seen)
         else:
             self._news(before, found)
         self.draw()
@@ -493,7 +503,7 @@ class FleetScreen(Screen[None]):
                 max(len(heading) * (heading != "flag"), *(row[i].cell_len for row in rows), 1) + 2
                 for i, heading in enumerate(headings)
             ]
-            if sum(needs) <= self.size.width:
+            if sum(needs) <= self._room():
                 break
             if extra in headings:
                 gone = headings.index(extra)
@@ -526,6 +536,10 @@ class FleetScreen(Screen[None]):
                 table.move_cursor(row=min(was_at, len(keys) - 1))
         self._title(sum(1 for env in envs if self._wants_you(env, flagged[env.id])))
         self.describe()
+
+    def _room(self) -> int:
+        """How many columns the list has to itself."""
+        return self.size.width - (BESIDE if self.size.width >= WIDE else 0)
 
     def _with_reviews(
         self, envs: list[Env], headings: list[str], cells: list[list[Text]]
@@ -579,6 +593,7 @@ class FleetScreen(Screen[None]):
         return None
 
     def on_resize(self) -> None:
+        self.query_one("#main").set_class(self.size.width >= WIDE, "wide")
         if self._answered:
             self.draw()
 
@@ -622,12 +637,22 @@ class FleetScreen(Screen[None]):
                 ),
             )
         ]
-        for flag in attention.flags(env, self._status(env)):
-            lines.append(Text.assemble((f"{FLAG} ", render.AMBER), flag.detail))
+        status = self._status(env)
+        for flag in attention.flags(env, status):
+            mark, look = ("✓ ", render.GREEN) if flag.good else (f"{FLAG} ", render.AMBER)
+            lines.append(Text.assemble((mark, look), flag.detail))
         if env.changes:
             more = env.changed_count - len(env.changes[:4])
             listed = ", ".join(env.changes[:4]) + (f" and {more} more" if more > 0 else "")
             lines.append(Text(f"Uncommitted: {listed}", style=render.FAINT))
+        pull = status.pr if status else None
+        if pull is not None and pull.title:
+            lines.append(Text.assemble((f"#{pull.number} ", render.FAINT), pull.title))
+            stands = [cell for cell in (pr.checks(pull), pr.reviews(pull)) if cell.plain]
+            if stands:
+                lines.append(Text("  ").join(stands))
+        if env.ticket:
+            lines.append(Text(f"Ticket {env.ticket}", style=render.FAINT))
         detail.update(Text("\n").join(lines))
 
     def show_working(self, message: str, seconds: float | None = None) -> None:
@@ -683,6 +708,7 @@ class FleetScreen(Screen[None]):
         # Opening it counts as having looked at its pull request.
         status = self._status(env)
         self.oo.pr_seen[env.id] = status.pr.updated if status and status.pr else None
+        store.save_seen(self.oo.pr_seen)
         return screen
 
     def action_connect(self) -> None:
@@ -830,6 +856,20 @@ class FleetScreen(Screen[None]):
         elif env := self._chosen():
             self.group(env)
 
+    def action_ticket(self) -> None:
+        if env := self._chosen():
+            self.ticket(env)
+
+    def ticket(self, env: Env) -> None:
+        """Open the ticket `env`'s branch is named for, if oo knows where tickets live."""
+        if not env.ticket:
+            self.toast(f"{render.names([env])} isn't named for a ticket.", "warning")
+        elif not env.ticket_url:
+            self.toast(f"It's for {env.ticket}. Set $OO_TICKET_URL to have j open tickets.")
+        else:
+            self.app.open_url(env.ticket_url)
+            self.log_line(render.success_line(f"Opened {env.ticket}"))
+
     def group(self, env: Env) -> None:
         """Choose which group `env` goes in."""
 
@@ -954,8 +994,15 @@ class OoApp(App[None]):
     ENABLE_COMMAND_PALETTE = False
     CSS = """
     #strip { height: 1; background: $panel; }
+    #main { height: 1fr; }
     #envs { height: 1fr; }
-    #detail { height: auto; max-height: 7; padding: 0 1; border-top: solid $panel; }
+    #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel; }
+    #main.wide { layout: horizontal; }
+    #main.wide #envs { width: 1fr; }
+    #main.wide #detail {
+        width: 46; height: 100%; max-height: 100%;
+        border-top: none; border-left: solid $panel;
+    }
     #latest { height: 1; padding: 0 1; }
     #hints { height: 1; padding: 0 1; }
 
@@ -996,7 +1043,6 @@ class OoApp(App[None]):
     #preview { width: 3fr; height: 1fr; padding: 0 1; border-left: solid $panel; }
     FillScreen #preview { border-left: none; border-top: solid $panel; margin-top: 1; }
 
-    DetailsScreen #head { height: 1; padding: 0 1; background: $panel; }
     DetailsScreen KeptTab Terminal { height: 1fr; }
     DetailsScreen TabbedContent, DetailsScreen ContentSwitcher { height: 1fr; }
     DetailsScreen TabPane { height: 1fr; padding: 0; }
@@ -1031,7 +1077,7 @@ class OoApp(App[None]):
         self.found: dict[str, list[tmux.Kept]] = {}
         self.leaving = False  # set once oo has been told to quit
         # When each environment's pull request had last changed, the last time you looked.
-        self.pr_seen: dict[str, datetime | None] = {}
+        self.pr_seen: dict[str, datetime | None] = store.load_seen()
 
     def unread(self, env_id: str, pull: github.PullRequest) -> bool:
         """Whether something has happened on a pull request since you last looked at it."""

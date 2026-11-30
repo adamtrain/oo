@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import tempfile
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +18,7 @@ from .envs import Env, by_branch
 
 SETTINGS = "settings.json"
 GROUPS = "groups.json"
+SEEN = "seen.json"
 
 
 def _read(name: str) -> dict[str, Any]:
@@ -62,6 +64,21 @@ class Settings:
 
     def save(self) -> None:
         _write(SETTINGS, {"keep_bk": self.keep_bk, "follow": self.follow})
+
+
+def load_seen() -> dict[str, datetime | None]:
+    """When each environment's pull request had last changed, the last time you looked at it."""
+    seen: dict[str, datetime | None] = {}
+    for env_id, when in _read(SEEN).items():
+        try:
+            seen[env_id] = datetime.fromisoformat(when) if isinstance(when, str) else None
+        except ValueError:
+            seen[env_id] = None
+    return seen
+
+
+def save_seen(seen: dict[str, datetime | None]) -> None:
+    _write(SEEN, {env_id: when.isoformat() if when else None for env_id, when in seen.items()})
 
 
 @dataclass(slots=True)
