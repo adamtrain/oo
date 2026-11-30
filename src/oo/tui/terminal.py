@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import base64
 import contextlib
 import fcntl
 import os
 import pty
+import re
 import signal
 import struct
 import subprocess
@@ -46,6 +48,15 @@ QUICK = 3
 
 # The modes that switch to the page full-screen programs draw on, and back.
 ALTERNATE = (47, 1047, 1049)
+# The modes by which a program asks to be told about the mouse, and the one that says how.
+MOUSE = (1000, 1002, 1003)
+SGR_MOUSE = 1006
+# Seconds without a word from the command before it counts as having gone quiet.
+QUIET = 1.5
+# A program putting something on your clipboard, as OSC 52: the text is in base64.
+CLIPBOARD = re.compile(rb"\x1b\]52;[^;\x07\x1b]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)")
+CLIPBOARD_START = b"\x1b]52;"
+LINK = re.compile(r"https?://[^\s\"'<>]+")
 
 # How many lines that have scrolled off the top to keep, for the mouse wheel to bring back.
 HISTORY = 5000
@@ -135,14 +146,27 @@ class _Screen(pyte.HistoryScreen):
     before, rather than leaving its last page behind.
     """
 
-    def __init__(self, columns: int, lines: int, answer):
+    def __init__(self, columns: int, lines: int, answer, ring=None):
         super().__init__(columns, lines, history=HISTORY, ratio=0.5)
         self._answer = answer
+        self._ring = ring
+        self.mouse = False  # whether the program wants to hear about the mouse
+        self.sgr = False  # and whether it wants it in the newer, roomier form
         # What was on the main page, and where the cursor was, while the other one is up.
         self._main: tuple[Any, int, int] | None = None
 
     def write_process_input(self, data: str) -> None:
         self._answer(data)
+
+    def bell(self, *args: Any) -> None:
+        if self._ring:
+            self._ring()
+
+    def _mouse(self, modes: tuple[int, ...], on: bool) -> None:
+        if any(mode in MOUSE for mode in modes):
+            self.mouse = on
+        if SGR_MOUSE in modes:
+            self.sgr = on
 
     @property
     def alternate(self) -> bool:
@@ -150,6 +174,8 @@ class _Screen(pyte.HistoryScreen):
         return self._main is not None
 
     def set_mode(self, *modes: int, **kwargs: Any) -> None:
+        if kwargs.get("private"):
+            self._mouse(modes, True)
         if kwargs.get("private") and any(mode in ALTERNATE for mode in modes):
             modes = tuple(mode for mode in modes if mode not in ALTERNATE)
             if self._main is None:
@@ -160,6 +186,8 @@ class _Screen(pyte.HistoryScreen):
             super().set_mode(*modes, **kwargs)
 
     def reset_mode(self, *modes: int, **kwargs: Any) -> None:
+        if kwargs.get("private"):
+            self._mouse(modes, False)
         if kwargs.get("private") and any(mode in ALTERNATE for mode in modes):
             modes = tuple(mode for mode in modes if mode not in ALTERNATE)
             if self._main is not None:
@@ -200,7 +228,8 @@ class _Screen(pyte.HistoryScreen):
 class Terminal(Widget, can_focus=True):
     """Runs `command` on a pseudo-terminal, shows its screen, and types what you type into it.
 
-    It stops at the basics: the mouse only scrolls back, and programs can't be told about it.
+    The mouse wheel scrolls back, or is passed to a full-screen program that asks for it, which
+    is how scrolling works inside tmux. Programs aren't told about clicks.
     """
 
     DEFAULT_CSS = "Terminal { height: 1fr; width: 1fr; }"
@@ -216,11 +245,28 @@ class Terminal(Widget, can_focus=True):
     class Dismissed(Message):
         """A key was pressed after the command ended: whoever shows this can put it away."""
 
+    class Rang(Message):
+        """The command rang the bell, which is how a program says it wants you."""
+
+        def __init__(self, terminal: Terminal):
+            super().__init__()
+            self.terminal = terminal
+
+    class Copied(Message):
+        """The command put `text` on the clipboard."""
+
+        def __init__(self, terminal: Terminal, text: str):
+            super().__init__()
+            self.terminal = terminal
+            self.text = text
+
     def __init__(self, command: list[str], *, id: str | None = None):
         super().__init__(id=id)
         self.command = command
         self.code: int | None = None  # how the command ended, once it has
-        self._vt = _Screen(80, 24, self.send)
+        self._vt = _Screen(80, 24, self.send, self._rang)
+        self.heard = 0.0  # when the command last printed anything, on the monotonic clock
+        self._unfinished = b""  # the start of something for the clipboard, cut off mid-way
         self._feed = pyte.ByteStream(self._vt)
         self._vt_lock = threading.Lock()
         self._looks: dict[tuple, Style] = {}
@@ -272,6 +318,8 @@ class Terminal(Widget, can_focus=True):
                 break  # how Linux says the other end has closed
             if not data:
                 break
+            self.heard = time.monotonic()
+            self._clipboard(data)
             with self._vt_lock:
                 try:
                     self._feed.feed(data)
@@ -285,6 +333,39 @@ class Terminal(Widget, can_focus=True):
         with contextlib.suppress(OSError):
             os.close(fd)
         self.post_message(self.Finished(self, self.code))
+
+    def _rang(self) -> None:
+        self.post_message(self.Rang(self))
+
+    def _clipboard(self, data: bytes) -> None:
+        """Pass on anything the command is putting on the clipboard, which pyte doesn't."""
+        if not self._unfinished and CLIPBOARD_START not in data:
+            return
+        data = self._unfinished + data
+        for found in CLIPBOARD.finditer(data):
+            with contextlib.suppress(ValueError):
+                text = base64.b64decode(found[1]).decode(errors="replace")
+                if text:
+                    self.post_message(self.Copied(self, text))
+        # One that hasn't all arrived yet waits for the rest, within reason.
+        start = data.rfind(CLIPBOARD_START)
+        cut_off = start != -1 and not CLIPBOARD.match(data, start) and len(data) - start < 1 << 20
+        self._unfinished = data[start:] if cut_off else b""
+
+    @property
+    def busy(self) -> bool:
+        """Whether the command has printed anything in the last moment or two."""
+        return self.code is None and time.monotonic() - self.heard < QUIET
+
+    def links(self) -> list[str]:
+        """The web addresses on the screen, top to bottom, each put back together if wrapped."""
+        with self._vt_lock:
+            rows = list(self._vt.display)
+        text = ""
+        for row in rows:
+            # A row filled to its last column runs straight on into the next one.
+            text += row if row and not row[-1].isspace() else row.rstrip() + "\n"
+        return list(dict.fromkeys(LINK.findall(text)))
 
     def _redraw(self) -> None:
         if self._stale:
@@ -332,17 +413,27 @@ class Terminal(Widget, can_focus=True):
         event.stop()
         self.send(event.text)
 
-    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+    def _wheel(self, event: events.MouseEvent, up: bool) -> None:
+        """Scroll back, or tell a full-screen program that asked to hear about the mouse."""
         event.stop()
         with self._vt_lock:
-            self._vt.prev_page()
+            told = self._vt.alternate and self._vt.mouse
+            sgr = self._vt.sgr
+            if not told:
+                self._vt.prev_page() if up else self._vt.next_page()
+        if told:
+            button, x, y = (64 if up else 65), event.x + 1, event.y + 1
+            if sgr:
+                self.send(f"\x1b[<{button};{x};{y}M")
+            elif x < 224 and y < 224:
+                self.send("\x1b[M" + chr(32 + button) + chr(32 + x) + chr(32 + y))
         self.refresh()
 
+    def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
+        self._wheel(event, True)
+
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
-        event.stop()
-        with self._vt_lock:
-            self._vt.next_page()
-        self.refresh()
+        self._wheel(event, False)
 
     def on_unmount(self) -> None:
         self.stop()

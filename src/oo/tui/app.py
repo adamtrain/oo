@@ -7,6 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, ClassVar
@@ -20,7 +21,7 @@ from textual.notifications import SeverityLevel
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, RichLog, Static
 
-from .. import attention, github, ona, prompts, render
+from .. import attention, github, ona, prompts, render, tmux
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE, BK_TOKEN_VAR
 from ..envs import Env, branch_prefix, by_branch
@@ -194,6 +195,33 @@ class FleetScreen(Screen[None]):
     def action_reload(self) -> None:
         self._github_asked = 0.0
         self.reload()
+        self.spawn(self._find_kept)
+
+    def _find_kept(self) -> None:
+        """Ask each running environment which Claude Code sessions it has going.
+
+        That's how sessions an earlier oo left running show up in this one. Runs off to one
+        side, since it's an ssh connection apiece.
+        """
+        running = [env for env in self.envs if env.running]
+        if not running:
+            return
+        try:
+            ops.ensure_ssh(running[0].id)
+        except ops.ERRORS:
+            return
+
+        def look(env: Env) -> tuple[str, list[tmux.Kept] | None]:
+            try:
+                return env.id, tmux.listing(env.id)
+            except ops.ERRORS:
+                return env.id, None  # what was known about it stands
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            for env_id, found in pool.map(look, running):
+                if found is not None:
+                    self.oo.found[env_id] = found
+        self.on_ui(self.draw)
 
     def _load(self) -> None:
         try:
@@ -229,6 +257,7 @@ class FleetScreen(Screen[None]):
         if not self._answered:
             self._answered = True
             self.show_working("")
+            self.spawn(self._find_kept)
         if self._problem:
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
@@ -396,15 +425,17 @@ class FleetScreen(Screen[None]):
         return details.waiting if details else 0
 
     def _sessions(self, env: Env) -> Text | None:
-        """What the Claude Code sessions oo is running in `env` are up to, if it has any."""
+        """What Claude Code is up to in `env`: its own sessions there, and a task's agents."""
         details = self.oo.details.get(env.id)
-        if details is None or not details.panes:
-            return None
-        if details.waiting:
+        if details and details.waiting:
             return Text("Claude needs you", style=render.AMBER)
-        if working := details.working:
+        if working := (details.working + details.lively if details else 0):
             return Text(f"{working} Claude working", style=render.ACCENT)
-        if any(pane.turns for pane in details.panes):
+        # Going by the close-up if there is one, and otherwise by what was found on looking.
+        kept = len(details.kept) if details else len(self.oo.found.get(env.id, []))
+        if kept and env.running:
+            return Text(f"{kept} Claude", style=render.ACCENT)
+        if details and any(pane.turns for pane in details.panes):
             return Text("Claude answered", style=render.GREEN)
         return None
 
@@ -605,7 +636,10 @@ class FleetScreen(Screen[None]):
             self.open_details(env).start(chosen.run)
 
     def action_leave(self) -> None:
-        """Quit, once you've agreed to cut short any Claude Code sessions still working."""
+        """Quit, once you've agreed to cut short any task's agents that are still working.
+
+        Sessions of Claude Code itself need no asking: they carry on in their environments.
+        """
         working = sum(details.working for details in self.oo.details.values())
         if not working:
             self.app.exit()
@@ -615,7 +649,7 @@ class FleetScreen(Screen[None]):
             if yes:
                 self.app.exit()
 
-        what = "1 Claude session is" if working == 1 else f"{working} Claude sessions are"
+        what = "1 agent is" if working == 1 else f"{working} agents are"
         self.app.push_screen(
             ConfirmScreen(f"{what} still working.", "Quitting cuts them short.", yes="Quit"),
             answered,
@@ -655,6 +689,7 @@ class OoApp(App[None]):
     .box.terminal #bar { height: 1; color: $text-muted; }
 
     DetailsScreen #head { height: 1; padding: 0 1; background: $panel; }
+    DetailsScreen KeptTab Terminal { height: 1fr; }
     DetailsScreen TabbedContent, DetailsScreen ContentSwitcher { height: 1fr; }
     DetailsScreen TabPane { height: 1fr; padding: 0; }
     DetailsScreen #page, DetailsScreen .report { padding: 0 1; }
@@ -668,6 +703,8 @@ class OoApp(App[None]):
         self.terminals: dict[str, TerminalScreen] = {}
         # The close-up of each environment you've opened, with the sessions running in it.
         self.details: dict[str, DetailsScreen] = {}
+        # The Claude Code sessions found running in each environment, when oo last looked.
+        self.found: dict[str, list[tmux.Kept]] = {}
         self.leaving = False  # set once oo has been told to quit
 
     def exit(self, *args: Any, **kwargs: Any) -> None:

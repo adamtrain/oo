@@ -5,6 +5,7 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import pytest
 from conftest import raw_env
@@ -24,7 +25,7 @@ from textual.widgets import (
 )
 from typer.testing import CliRunner
 
-from oo import buildkite, changes, claude, cli, github, headless, ona, ssh, summary
+from oo import buildkite, changes, claude, cli, github, headless, ona, ssh, summary, tmux
 from oo.buildkite import Login
 from oo.changes import Changes
 from oo.envs import Env
@@ -36,11 +37,12 @@ from oo.tui import clipboard, ops
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
+from oo.tui.kept import KeptTab
 from oo.tui.library import FillScreen, LibraryScreen
 from oo.tui.modals import ConfirmScreen
 from oo.tui.new import NewScreen
 from oo.tui.session import ClaudePane
-from oo.tui.terminal import TerminalScreen, typed
+from oo.tui.terminal import Terminal, TerminalScreen, typed
 
 NOW = datetime.now(UTC)
 
@@ -58,6 +60,18 @@ PR_URL = "https://github.com/acme/widgets/pull/7"
 
 # Stands in for an SSH session: says where it is, repeats a line back, and ends when told to.
 SHELL = 'echo "in $0"; while read line; do [ "$line" = exit ] && exit 0; echo "got:$line"; done'
+
+
+# Stands in for Claude Code itself in a tab: says which session it is and what it was started
+# on, repeats each line back, and exits when told to.
+CLAUDE = (
+    'echo "claude $0: $1"; '
+    'while read line; do [ "$line" = /exit ] && exit 0; echo "got:$line"; done'
+)
+
+
+# What printf turns into the escape character, and into the bell.
+ESCAPE, BELL = chr(92) + "033", chr(92) + "007"
 
 
 class FakeSession:
@@ -142,6 +156,15 @@ class World:
         self.summaries: list[str] = []  # each prompt Claude was given to summarize from
         self.sessions: list[FakeSession] = []  # every Claude Code session started, in order
         self.hold = False  # whether new sessions wait to be told before they answer
+        # The Claude Code sessions running in each environment, and the ones oo has ended.
+        self.kept: dict[str, list[tmux.Kept]] = {}
+        self.ended: list[tuple[str, str]] = []
+
+    def listing(self, env_id, timeout=30):
+        return list(self.kept.get(env_id, []))
+
+    def end(self, env_id, name, timeout=30):
+        self.ended.append((env_id, name))
 
     def fetch(self, env_id, checkout, timeout=60):
         self.asked_git.append(env_id)
@@ -189,6 +212,14 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(changes, "fetch", world.fetch)
     monkeypatch.setattr(summary, "generate", world.generate)
     monkeypatch.setattr(headless, "Session", world.session)
+    monkeypatch.setattr(tmux, "listing", world.listing)
+    monkeypatch.setattr(tmux, "end", world.end)
+    # Claude Code itself is a real command on a real pseudo-terminal too.
+    monkeypatch.setattr(
+        tmux,
+        "command",
+        lambda env_id, checkout, name, label, prompt="": ["sh", "-c", CLAUDE, name, prompt],
+    )
     monkeypatch.setattr(claude, "check_installed", lambda: None)
     monkeypatch.setattr(claude, "set_up_host", lambda env_id, live: claude.own_host(env_id))
     monkeypatch.setattr(claude, "open_link", world.opened.append)
@@ -1199,8 +1230,8 @@ def test_trouble_asking_git_or_claude_is_said_in_place(world, monkeypatch):
 def test_a_claude_session_shows_what_happens_and_takes_replies(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
-        await until(pilot, lambda: screen.panes, "the session")
+        await screen.add_session()
+        await pilot.pause()
         [pane] = screen.panes
         assert tab_names(screen) == ["Overview", "Claude 1"]
         assert pilot.app.focused is pane.query_one(Input)
@@ -1237,35 +1268,177 @@ def test_a_claude_session_shows_what_happens_and_takes_replies(world):
     drive(scenario)
 
 
-def test_sessions_get_a_tab_each_and_keys_to_move_between_and_close_them(world):
+async def kept_tab(pilot: Pilot, screen: DetailsScreen, name: str) -> KeptTab:
+    """Wait for the tab of the session called `name` to be attached and saying something."""
+    await until(pilot, lambda: any(t.kept == name for t in screen.kept), f"{name}'s tab")
+    tab = next(t for t in screen.kept if t.kept == name)
+    await until(pilot, lambda: tab.terminal and f"claude {name}" in tab.terminal.text, "Claude")
+    return tab
+
+
+def terminal_of(tab: KeptTab) -> Terminal:
+    assert tab.terminal is not None
+    return tab.terminal
+
+
+def test_n_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         tabs = screen.query_one(TabbedContent)
         await pilot.press("n")
-        await until(pilot, lambda: len(screen.panes) == 1, "the first")
-        # Escape leaves the line you type on for the tabs, where the keys work.
-        await pilot.press("escape")
-        assert isinstance(pilot.app.screen, DetailsScreen)
+        tab = await kept_tab(pilot, screen, "oo-1")
+        assert tab_names(screen)[:2] == ["Overview", "Claude 1"] and tabs.active == "kept-oo-1"
+        assert tab.terminal is not None and pilot.app.focused is tab.terminal
+        # n, x and Escape are Claude Code's in here, not oo's.
+        await pilot.press(*"nx", "enter", "escape")
+        await until(pilot, lambda: "got:nx" in terminal_of(tab).text, "the echo")
+        assert len(screen.kept) == 1 and isinstance(pilot.app.screen, DetailsScreen)
+        # ctrl+backslash is the way out to the tabs, where oo's keys work again.
+        await pilot.press("ctrl+backslash", "n")
+        other = await kept_tab(pilot, screen, "oo-2")
+        assert tabs.active == "kept-oo-2" and other.heading == "Claude 2"
+        await pilot.press("ctrl+backslash", "left_square_bracket")
+        assert tabs.active == "kept-oo-1"
+        assert pilot.app.focused is not tab.terminal  # arriving doesn't put you in it
+        await pilot.press("enter")
+        assert pilot.app.focused is tab.terminal
+
+    drive(scenario)
+
+
+def test_x_ends_a_session_for_good_once_youve_said_so(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
         await pilot.press("n")
-        await until(pilot, lambda: len(screen.panes) == 2, "the second")
-        assert tab_names(screen) == ["Overview", "Claude 1", "Claude 2"]
-        assert tabs.active == "claude-2"
-        await pilot.press("escape", "left_square_bracket")
-        assert tabs.active == "claude-1"
-        await pilot.press("left_square_bracket")
-        assert tabs.active == "overview"
-        await pilot.press("x")  # the overview stays
-        assert tab_names(screen) == ["Overview", "Claude 1", "Claude 2"]
-        await pilot.press("right_square_bracket", "i")
-        assert pilot.app.focused is screen.panes[0].query_one(Input)
-        await pilot.press("escape", "x")
-        await until(pilot, lambda: len(screen.panes) == 1, "it to close")
-        assert tab_names(screen) == ["Overview", "Claude 2"]
-        assert world.sessions[0].stopped and not world.sessions[1].stopped
-        # A second Escape goes back to the list.
-        await pilot.press("escape")
-        await pilot.press("escape")
+        await kept_tab(pilot, screen, "oo-1")
+        await pilot.press("ctrl+backslash", "x")
+        await pilot.pause()
+        confirm = pilot.app.screen
+        assert isinstance(confirm, ConfirmScreen) and confirm.question == "End Claude 1?"
+        await pilot.press("n")
+        await pilot.pause()
+        assert len(screen.kept) == 1 and world.ended == []
+        await pilot.press("x")
+        await pilot.pause()
+        await pilot.press("y")
+        await until(pilot, lambda: world.ended == [("1111-busy", "oo-1")], "it to end there")
+        await until(pilot, lambda: not screen.kept, "its tab to go")
+        assert tab_names(screen) == ["Overview"]
+
+    drive(scenario)
+
+
+def test_a_session_whose_claude_exits_loses_its_tab(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.press("n")
+        await kept_tab(pilot, screen, "oo-1")
+        await pilot.press(*"/exit", "enter")
+        await until(pilot, lambda: not screen.kept, "its tab to go")
+        assert world.ended == []  # it ended itself
+
+    drive(scenario)
+
+
+def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world):
+    world.kept["1111-busy"] = [tmux.Kept("oo-3", "Self-review"), tmux.Kept("oo-5", "oo-5")]
+
+    async def scenario(pilot: Pilot) -> None:
+        # The list knows about them before you've opened anything.
+        await until(pilot, lambda: rows(pilot)[0][-1] == "2 Claude", "the list to say so")
+        screen = await open_details(pilot)
+        await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
+        assert tab_names(screen) == ["Overview", "Self-review", "oo-5"]
+        assert all(tab.terminal is None for tab in screen.kept)
+        await pilot.press("right_square_bracket")
+        tab = await kept_tab(pilot, screen, "oo-3")
+        assert screen.kept[1].terminal is None
+        # A new one takes the next number up from what's there.
+        await pilot.press("n")
+        new = await kept_tab(pilot, screen, "oo-6")
+        assert new.heading == "Claude 6" and tab.heading == "Self-review"
+        # Coming back finds nothing new, and doesn't double up.
+        await pilot.press("ctrl+backslash", "escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
+        world.kept["1111-busy"].append(tmux.Kept("oo-6", "Claude 6"))
+        await open_details(pilot)
+        await pilot.pause()
+        assert [t.kept for t in screen.kept] == ["oo-3", "oo-5", "oo-6"]
+
+    drive(scenario)
+
+
+def test_a_session_drawing_shows_as_working_on_its_tab_and_in_the_list(world, monkeypatch):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.press("n")
+        tab = await kept_tab(pilot, screen, "oo-1")
+        assert tab.terminal is not None
+        tab.terminal.heard = time.monotonic() + 60  # as if it won't stop drawing
+        screen._pulse()
+        assert tab_names(screen) == ["Overview", "◐ Claude 1"]
+        assert rows(pilot)[0][-1] == "1 Claude working"
+        tab.terminal.heard = 0
+        screen._pulse()
+        assert tab_names(screen) == ["Overview", "Claude 1"]
+        assert rows(pilot)[0][-1] == "1 Claude"
+
+    drive(scenario)
+
+
+def test_u_copies_the_link_on_a_sessions_screen_even_when_its_wrapped(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+    link = "https://claude.ai/oauth/authorize?code=true&client_id=" + "abc123" * 30
+    monkeypatch.setattr(
+        tmux,
+        "command",
+        lambda *args, **kwargs: ["sh", "-c", f"echo 'Open this:'; echo '{link}'; read x"],
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.press("n")
+        await until(pilot, lambda: screen.kept and screen.kept[0].terminal, "the tab")
+        terminal = screen.kept[0].terminal
+        assert terminal is not None
+        await until(pilot, lambda: "abc123" in terminal.text, "the link")
+        assert len(link) > terminal.size.width  # so it's on more than one row
+        await pilot.press("ctrl+backslash", "u")
+        assert copied == [link]
+
+    drive(scenario)
+
+
+def test_what_a_session_copies_lands_on_your_clipboard(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+    script = f"printf '{ESCAPE}]52;c;aGVsbG8gdGhlcmU={BELL}'; read x"
+    monkeypatch.setattr(tmux, "command", lambda *args, **kwargs: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_details(pilot)
+        await pilot.press("n")
+        await until(pilot, lambda: copied, "the copy")
+        assert copied == ["hello there"]
+
+    drive(scenario)
+
+
+def test_the_wheel_is_passed_to_a_full_screen_program_that_asks_for_the_mouse(world, monkeypatch):
+    on = f"{ESCAPE}[?1049h{ESCAPE}[?1000h{ESCAPE}[?1006h"
+    script = f"printf '{on}'; stty -echo; cat -v"
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        terminal = (await open_ssh(pilot)).terminal
+        await until(pilot, lambda: terminal._vt.mouse and terminal._vt.sgr, "it to ask")
+        wheel = SimpleNamespace(x=4, y=2, stop=lambda: None)
+        terminal._wheel(wheel, True)  # ty: ignore[invalid-argument-type]
+        terminal._wheel(wheel, False)  # ty: ignore[invalid-argument-type]
+        terminal.send(chr(10))  # cat reads a line at a time
+        await until(pilot, lambda: "^[[<65;5;3M" in terminal.text, "the program to hear")
+        assert "^[[<64;5;3M^[[<65;5;3M" in terminal.text
 
     drive(scenario)
 
@@ -1275,8 +1448,8 @@ def test_sessions_carry_on_while_youre_elsewhere_and_the_list_says_so(world):
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
-        await until(pilot, lambda: screen.panes, "the session")
+        await screen.add_session()
+        await pilot.pause()
         await pilot.press(*"Fix it", "enter")
         [pane] = screen.panes
         await until(pilot, lambda: pane.busy and world.sessions[0].sent, "it to start")
@@ -1301,8 +1474,8 @@ def test_quitting_asks_first_while_claude_is_working(world):
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
-        await until(pilot, lambda: screen.panes, "the session")
+        await screen.add_session()
+        await pilot.pause()
         await pilot.press(*"Fix it", "enter")
         await until(pilot, lambda: screen.working == 1, "it to start")
         await pilot.press("escape", "escape")
@@ -1311,7 +1484,7 @@ def test_quitting_asks_first_while_claude_is_working(world):
         await pilot.pause()
         confirm = pilot.app.screen
         assert isinstance(confirm, ConfirmScreen)
-        assert confirm.question == "1 Claude session is still working."
+        assert confirm.question == "1 agent is still working."
         await pilot.press("n")
         await pilot.pause()
         assert isinstance(pilot.app.screen, FleetScreen)
@@ -1326,8 +1499,8 @@ def test_quitting_with_claude_mid_turn_leaves_quietly(world):
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
-        await until(pilot, lambda: screen.panes, "the session")
+        await screen.add_session()
+        await pilot.pause()
         await pilot.press(*"Fix it", "enter")
         await until(pilot, lambda: screen.working == 1, "it to start")
         await pilot.press("escape", "escape")
@@ -1345,8 +1518,8 @@ def test_quitting_with_claude_mid_turn_leaves_quietly(world):
 def test_the_close_up_of_a_deleted_environment_is_put_away(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
-        await until(pilot, lambda: screen.panes, "the session")
+        await screen.add_session()
+        await pilot.pause()
         await pilot.press("escape", "escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
         del world.envs[0]
@@ -1358,7 +1531,7 @@ def test_the_close_up_of_a_deleted_environment_is_put_away(world):
     drive(scenario)
 
 
-def test_running_a_prompt_opens_a_claude_session_on_the_environment(library, world):
+def test_running_a_prompt_starts_claude_code_itself_on_it(library, world):
     async def scenario(pilot: Pilot) -> None:
         await open_library(pilot)
         await pilot.press(*"standup", "enter")
@@ -1367,11 +1540,11 @@ def test_running_a_prompt_opens_a_claude_session_on_the_environment(library, wor
         await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
         screen = pilot.app.screen
         assert isinstance(screen, DetailsScreen)
-        await until(pilot, lambda: screen.panes, "the session")
-        await answered(pilot, *screen.panes)
-        assert world.sessions[0].sent == ["What changed since yesterday?"]
+        tab = await kept_tab(pilot, screen, "oo-1")
+        assert tab.terminal is not None
+        assert "claude oo-1: What changed since yesterday?" in tab.terminal.text
         assert tab_names(screen) == ["Overview", "standup"]
-        assert screen.query_one(TabbedContent).active == "claude-1"
+        assert world.sessions == []  # not an agent of oo's own
 
     drive(scenario)
 
@@ -1490,8 +1663,8 @@ FRUIT = {
 async def session_asking(pilot: Pilot, world: World, *turn: headless.Event) -> ClaudePane:
     """Open a session whose first turn says `turn`, and wait for it to put something to you."""
     screen = await open_details(pilot)
-    await pilot.press("n")
-    await until(pilot, lambda: screen.panes, "the session")
+    await screen.add_session()
+    await pilot.pause()
     world.sessions[0].turns = [list(turn)]
     await pilot.press(*"Push it", "enter")
     [pane] = screen.panes
@@ -1646,8 +1819,8 @@ def test_a_question_can_be_left_unanswered(world):
 def test_a_session_waiting_on_you_shows_in_the_list_and_takes_the_cursor_when_you_return(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
-        await until(pilot, lambda: screen.panes, "the session")
+        await screen.add_session()
+        await pilot.pause()
         world.hold = True
         world.sessions[0].go.clear()
         world.sessions[0].turns = [[ask("r-1", "git push"), WAIT, DONE]]
@@ -1702,9 +1875,9 @@ def test_ssh_and_the_library_open_from_the_close_up_too(library, world):
         await pilot.press(*"standup", "enter")
         await pilot.pause()
         pilot.app.screen.query_one("#run", Button).press()
-        await until(pilot, lambda: screen.panes, "the session")
+        await until(pilot, lambda: screen.kept, "the session")
         assert pilot.app.screen is screen
-        assert world.sessions[0].env_id == "2222-idle"
+        assert screen.kept[0].env.id == "2222-idle"
 
     drive(scenario)
 

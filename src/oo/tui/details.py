@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from dataclasses import dataclass, field
+from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
 from rich.markdown import Markdown
@@ -22,13 +23,16 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import Footer, Input, Static, TabbedContent, TabPane, Tabs
 
-from .. import attention, changes, render, summary
+from .. import attention, changes, render, ssh, summary, tmux
 from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
 from ..prompts import Run
 from . import clipboard, ops
+from .kept import KeptTab
+from .modals import ConfirmScreen
 from .session import ClaudePane
+from .terminal import Terminal
 
 if TYPE_CHECKING:
     from .app import FleetScreen
@@ -56,8 +60,11 @@ class DetailsScreen(Screen[None]):
         Binding("t", "terminal", "SSH"),
         Binding("g", "regenerate", "Redo summary"),
         Binding("c", "copy_summary", "Copy summary"),
-        Binding("i", "reply", "Reply"),
+        Binding("i,enter", "reply", "Into the tab", key_display="i"),
+        Binding("u", "copy_link", "Copy link"),
         Binding("x", "close_tab", "Close tab"),
+        # Inside a session every key is Claude Code's, bar this one, which is the way out.
+        Binding("ctrl+backslash", "tabs", "To the tabs", priority=True),
         Binding("right_square_bracket", "step(1)", "Next tab", key_display="]"),
         Binding("left_square_bracket", "step(-1)", "Previous tab", show=False),
     ]
@@ -76,6 +83,8 @@ class DetailsScreen(Screen[None]):
         self._groups: list[_Group] = []
         self._queued: list[Run] = []
         self._home = threading.get_ident()
+        self._finding = False
+        self._tabbed: set[str] = set()  # the sessions that have a tab, or one on its way
 
     def compose(self) -> ComposeResult:
         yield Static("", id="head")
@@ -94,6 +103,8 @@ class DetailsScreen(Screen[None]):
     def on_mount(self) -> None:
         self._home = threading.get_ident()
         self.look()
+        self.find_kept()
+        self.set_interval(1, self._pulse)
         queued, self._queued = self._queued, []
         for run in queued:
             self.run_worker(self._start(run))
@@ -101,6 +112,7 @@ class DetailsScreen(Screen[None]):
     def on_screen_resume(self) -> None:
         if self.is_mounted:
             self.look()
+            self.find_kept()
             if pane := self._active_pane():
                 pane.attend()
 
@@ -269,7 +281,119 @@ class DetailsScreen(Screen[None]):
         self._show(OVERVIEW)
         self.look(again=True)
 
-    # Claude Code sessions, a tab each.
+    # Claude Code itself, a tab each: sessions kept running in the environment.
+
+    @property
+    def kept(self) -> list[KeptTab]:
+        return list(self.query(KeptTab)) if self.is_mounted else []
+
+    @property
+    def lively(self) -> int:
+        """How many of those sessions have something going on in them right now."""
+        return sum(1 for tab in self.kept if tab.busy)
+
+    def _active_kept(self) -> KeptTab | None:
+        active = self.query_one(TabbedContent).active_pane
+        return next(iter(active.query(KeptTab)), None) if active else None
+
+    def find_kept(self) -> None:
+        """Look for sessions already running in the environment, and give each a tab."""
+        if self.env.running and not self._finding:
+            self._finding = True
+            threading.Thread(target=self._find, daemon=True).start()
+
+    def _find(self) -> None:
+        try:
+            ops.ensure_ssh(self.env.id)
+            found = tmux.listing(self.env.id)
+        except ops.ERRORS:
+            return  # the tabs it has stand, and the next look tries again
+        finally:
+            self._finding = False
+        # Giving them tabs is the screen's own work to do, in its own time.
+        self._on_ui(lambda: self.run_worker(self._found(found)))
+
+    async def _found(self, found: list[tmux.Kept]) -> None:
+        for session in found:
+            # Two looks can come back at once, and a tab takes a moment to arrive.
+            if session.name not in self._tabbed:
+                await self.add_kept(session.label, name=session.name, show=False, later=True)
+        self._tell_list()
+
+    async def add_kept(
+        self,
+        heading: str = "",
+        prompt: str = "",
+        *,
+        name: str = "",
+        show: bool = True,
+        later: bool = False,
+    ) -> KeptTab:
+        """Open Claude Code in a new tab: a new session, or one found running called `name`."""
+        name = name or tmux.next_name(self._tabbed)
+        self._tabbed.add(name)
+        tab = KeptTab(self.env, name, heading or f"Claude {tmux.number(name)}", prompt, later)
+        await self.query_one(TabbedContent).add_pane(TabPane(tab.heading, tab, id=f"kept-{name}"))
+        if show:
+            self._show(f"kept-{name}")
+            tab.attend()
+        self._tell_list()
+        return tab
+
+    def _pulse(self) -> None:
+        """Mark the tabs whose sessions have something going on, a second at a time."""
+        if getattr(self.app, "leaving", False):
+            return
+        tabs = self.query_one(TabbedContent)
+        changed = False
+        for tab in self.kept:
+            label = f"◐ {tab.heading}" if tab.busy else tab.heading
+            shown = tabs.get_tab(f"kept-{tab.kept}")
+            if str(shown.label) != label:
+                shown.label = label
+                changed = True
+        if changed:
+            self._tell_list()
+
+    @on(KeptTab.Ended)
+    async def _ended(self, event: KeptTab.Ended) -> None:
+        """Claude Code exited in a session, so its tab goes."""
+        self.set_focus(self.query_one(Tabs))
+        await self.query_one(TabbedContent).remove_pane(f"kept-{event.tab.kept}")
+        self._tabbed.discard(event.tab.kept)
+        self._tell_list()
+
+    @on(Terminal.Rang)
+    def _rang(self, event: Terminal.Rang) -> None:
+        """Claude Code rang the bell, which is how it says it wants you."""
+        tab = next((tab for tab in self.kept if tab.terminal is event.terminal), None)
+        if tab and not tab.showing:
+            self.app.notify(
+                f"{tab.heading} wants you in {render.names([self.env])}.",
+                severity="warning",
+                markup=False,
+            )
+
+    @on(Terminal.Copied)
+    def _copied(self, event: Terminal.Copied) -> None:
+        clipboard.copy(self.app, event.text)
+        self.app.notify("Copied from the session to your clipboard.", markup=False)
+
+    def action_tabs(self) -> None:
+        """Leave the session for the tabs, where oo's own keys work."""
+        self.set_focus(self.query_one(Tabs))
+
+    def action_copy_link(self) -> None:
+        """Copy the last web address on the session's screen, such as the one to log in at."""
+        tab = self._active_kept()
+        links = tab.terminal.links() if tab and tab.terminal else []
+        if links:
+            clipboard.copy(self.app, links[-1])
+            self.app.notify(f"Copied {links[-1]}", markup=False)
+        else:
+            self.app.notify("There's no link on that screen to copy.", severity="warning")
+
+    # Agents set going by a task from the library: Claude Code run headless, a tab each.
 
     @property
     def panes(self) -> list[ClaudePane]:
@@ -318,22 +442,24 @@ class DetailsScreen(Screen[None]):
         self.query_one(TabbedContent).active = tab
 
     def start(self, run: Run) -> None:
-        """Start what a prompt or task from the library asks for: a tab for each of its agents."""
+        """Start what the library asks for: Claude Code on a prompt, or a task's agents."""
         if self.is_mounted:
             self.run_worker(self._start(run))
         else:
             self._queued.append(run)  # it's on its way to the screen, and starts once it's there
 
     async def _start(self, run: Run) -> None:
-        alone = len(run.agents) == 1 and not run.then
-        group = None if alone else _Group(run)
-        if group:
-            # Before any of them starts: a quick one can answer while the rest are still opening.
-            self._groups.append(group)
+        if len(run.agents) == 1 and not run.then:
+            # A prompt on its own goes to Claude Code itself, in a session that's kept.
+            name, asked = run.agents[0]
+            await self.add_kept(name, asked)
+            return
+        group = _Group(run)
+        # Before any of them starts: a quick one can answer while the rest are still opening.
+        self._groups.append(group)
         for i, (name, asked) in enumerate(run.agents):
             pane = ClaudePane(self.env, name, asked)
-            if group:
-                group.panes.append(pane)
+            group.panes.append(pane)
             await self._open(pane, show=i == 0)
 
     @on(ClaudePane.Changed)
@@ -372,9 +498,17 @@ class DetailsScreen(Screen[None]):
 
     @on(TabbedContent.TabActivated)
     def _arrived(self) -> None:
-        """You've come to a tab: if its session is waiting on you, that's where the cursor goes."""
-        if (pane := self._active_pane()) and self.is_current:
+        """You've come to a tab: if its session is waiting on you, that's where the cursor goes.
+
+        A session of Claude Code itself is connected to, if it wasn't yet, but the cursor
+        stays on the tabs: once it's in there, every key is Claude Code's.
+        """
+        if not self.is_current:
+            return
+        if pane := self._active_pane():
             pane.attend()
+        elif tab := self._active_kept():
+            tab.connect()
 
     @on(ClaudePane.Turned)
     async def _turned(self, event: ClaudePane.Turned) -> None:
@@ -426,17 +560,47 @@ class DetailsScreen(Screen[None]):
         )
 
     async def action_new_session(self) -> None:
-        await self.add_session()
+        await self.add_kept()
 
     async def action_close_tab(self) -> None:
         tabs = self.query_one(TabbedContent)
         if tabs.active == OVERVIEW or not tabs.active:
             self.app.bell()
             return
+        if tab := self._active_kept():
+            # Closing its tab ends the session for good, so that's worth a question.
+            self.app.push_screen(
+                ConfirmScreen(
+                    f"End {tab.heading}?",
+                    "Claude Code stops, whatever it's doing. To leave it running, just go "
+                    "back to the list.",
+                    yes="End it",
+                ),
+                partial(self._end, tab),
+            )
+            return
         for pane in tabs.get_pane(tabs.active).query(ClaudePane):
             pane.stop()
         await tabs.remove_pane(tabs.active)
         self._tell_list()
+
+    async def _end(self, tab: KeptTab, yes: bool | None) -> None:
+        if not yes:
+            return
+        tab.stop()
+        self.set_focus(self.query_one(Tabs))
+        await self.query_one(TabbedContent).remove_pane(f"kept-{tab.kept}")
+        self._tabbed.discard(tab.kept)
+        self._tell_list()
+        threading.Thread(target=self._end_there, args=(tab.kept,), daemon=True).start()
+
+    def _end_there(self, name: str) -> None:
+        """End the session in the environment. Runs off to one side."""
+        try:
+            tmux.end(self.env.id, name)
+        except ssh.SshError as e:
+            said = " ".join(part for part in (str(e), e.hint) if part)
+            self._on_ui(partial(self.app.notify, said, severity="error", markup=False))
 
     def action_step(self, by: int) -> None:
         tabs = self.query_one(Tabs)
@@ -444,8 +608,10 @@ class DetailsScreen(Screen[None]):
         tabs.action_next_tab() if by > 0 else tabs.action_previous_tab()
 
     def action_reply(self) -> None:
-        """Put the cursor where the session wants you: its question, or the line you type on."""
-        if (pane := self._active_pane()) and not pane.attend():
+        """Put the cursor in the tab: in Claude Code, on a question, or on the line you type on."""
+        if tab := self._active_kept():
+            tab.attend()
+        elif (pane := self._active_pane()) and not pane.attend():
             pane.focus_reply()
 
     def action_terminal(self) -> None:
@@ -462,6 +628,8 @@ class DetailsScreen(Screen[None]):
             self.dismiss(None)
 
     def stop(self) -> None:
-        """Cut short every session here."""
+        """Cut short every agent here, and stop looking at the sessions that are kept."""
         for pane in self.panes:
             pane.stop()
+        for tab in self.kept:
+            tab.stop()

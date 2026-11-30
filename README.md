@@ -34,7 +34,8 @@ $ oo c login
 - **A live view when you want one.** `oo ui` is the list, full screen and kept up to date, with
   a key for each thing you'd do to an environment and a flag on the ones that want a look.
 - **Claude Code in every environment.** From `oo ui`, see what each environment has changed
-  and what for, run Claude Code sessions in tabs, and set several agents on a task at once.
+  and what for, run Claude Code in tabs that carry on after you quit, and set several agents
+  on a task at once.
 - **Knows what you mean.** `oo c`, `oo open` and `oo claude` with no branch use the one running
   environment, or let you pick from a list. Typos get a "did you mean".
 - **A fresh environment in one command.** `oo new` creates an environment the way you did last
@@ -190,7 +191,7 @@ environment's close-up all open over the list, which carries on underneath.
 | `d` | Delete it, once you've said yes. oo warns you first about work GitHub doesn't have. |
 | `n` | Create an environment, from a form with `oo new`'s options set to what you used last |
 | `r` | Ask Ona and GitHub again right now |
-| `q` | Quit. oo asks first if Claude is still working somewhere. |
+| `q` | Quit. Claude Code sessions carry on in their environments. oo asks first if a task's agents are still working. |
 
 Under the list is more about the environment the cursor is on. Under that is a log of what oo
 has done, where most lines end with the command that does the same thing.
@@ -203,9 +204,10 @@ narrow for that column leaves it out, and the reason shows under the list instea
 | **idle 3h** | It's running, and nothing has happened in it for an hour or more |
 | **merged** | Its pull request is merged, so it can probably go |
 | **unsaved work** | It's stopped, with uncommitted files or a commit GitHub doesn't have |
-| **Claude needs you** | One of oo's Claude Code sessions in it is waiting on your answer |
-| **2 Claude working** | That many of oo's Claude Code sessions in it are mid-turn |
-| **Claude answered** | Its sessions have all finished their turns |
+| **Claude needs you** | One of a task's agents in it is waiting on your answer |
+| **2 Claude working** | That many Claude Code sessions in it are busy |
+| **2 Claude** | It has that many Claude Code sessions going, none of them busy |
+| **Claude answered** | A task's agents have all finished their turns |
 
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
 and `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
@@ -241,52 +243,60 @@ environment, with no tools. It uses
 the latest Haiku, for speed, unless you set `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut
 short.
 
-Every other tab is a Claude Code session in the environment, run by oo:
+Every other tab is Claude Code. `n` opens a new one: oo SSHes into the environment and runs
+the real `claude` there, in a terminal in the tab. It's Claude Code as you know it, with its
+own prompts, slash commands and `/login`.
 
 | Key | |
 | --- | --- |
-| `n` | Open a new session, and type what you want |
-| `l` | Start one from the library, or a task's worth |
-| `i` | Put the cursor where the session wants you: what it's asking, or its reply line |
+| `n` | Open Claude Code in a new tab |
+| `l` | Start it on a prompt from the library, or set a task's agents going |
+| `i` or `Enter` | Go into the tab. From then on every key is Claude Code's. |
+| `ctrl+\` | Come back out to the tabs, where the keys in this table work |
 | `[` `]` | Go to the previous or next tab |
-| `x` | Close the tab, stopping its session |
+| `u` | Copy the last link on the session's screen, such as the one `/login` gives you |
+| `x` | End the session and close its tab, once you've said yes |
 | `g` | Write the summary again |
 | `c` | Copy the summary to your clipboard, with `pbcopy` on a Mac |
 | `t` | SSH into the environment |
-| `Esc` | From a reply line, back to the tabs, where these keys work. From there, back to the list. |
+| `Esc` | From the tabs, back to the list |
 
-Sessions carry on when you go back to the list or into another environment, and are as you
-left them when you return. A tab shows `◐` while its session is working. When one you aren't
-watching finishes, oo tells you. They last as long as `oo ui` does: quitting ends them.
+**Sessions outlive `oo ui`.** Each runs in a tmux session in the environment, so it carries on
+when you go back to the list, quit oo or lose your connection. The next `oo ui` asks each
+running environment what it has going, shows `2 Claude` beside it in the list, and gives each
+session its tab back when you open the environment. They last until Claude Code exits, you
+close the tab with `x`, or the environment stops. Without tmux in an environment, Claude Code
+still runs, but ends when oo does.
 
-Each session runs the Claude Code CLI in the environment's repo over SSH. oo shows each thing
-Claude says and each tool it uses as they happen. It needs `claude` installed and logged in
-there.
+A tab shows `◐` while its session is drawing, which is what Claude Code does while it's
+working, and the list counts those as `1 Claude working`. If Claude Code rings the terminal
+bell in a tab you aren't looking at, oo tells you. What it copies to the clipboard reaches
+yours, and the mouse wheel scrolls back through the session.
 
-When Claude Code wants your say-so to use a tool, the turn waits and oo asks you, above the
-line you type on, showing the command, or the file and the change to it:
-
-| Key | |
-| --- | --- |
-| `y` | Allow it, this once |
-| `a` | Allow it, and anything the same rule covers, for the rest of the session. The rule is the one Claude Code suggests, like `Bash(git push:*)` or edits to files, and oo shows it. |
-| `d` | Deny it. Claude is told you said no, and carries on from there. |
-
-When Claude asks you a question, its choices come up the same way. Enter picks the one the
-cursor is on. Where several can be picked, Enter ticks them and Done moves on. "Something
-else…" lets you type an answer of your own, and `Esc` leaves the question unanswered.
-
-A tab whose session is waiting on you shows `?`, the list flags its environment with "Claude
-needs you", and oo tells you if you're looking at something else. Several requests at once
-are asked one at a time.
-
-What you're asked about is up to Claude Code's settings in the environment: anything they
-already allow goes ahead unasked. To change that for every session oo runs, put the arguments
-in `OO_CLAUDE_ARGS`:
+Claude Code has to be installed in the environment and logged in there. The first time, run
+`/login` in a tab; `u` copies the link it shows. `OO_CLAUDE_ARGS` adds arguments to every
+`claude` oo starts:
 
 ```sh
 export OO_CLAUDE_ARGS="--permission-mode acceptEdits"
 ```
+
+A [task](#tasks) from the library is different: its agents are run by oo, one per tab, so
+that oo can collect what each says. Those tabs show what Claude says and does as it goes,
+with a line to answer on. When one wants your say-so to use a tool, the turn waits and oo
+asks you:
+
+| Key | |
+| --- | --- |
+| `y` | Allow it, this once |
+| `a` | Allow it, and anything the same rule covers, for the rest of that agent's session. The rule is the one Claude Code suggests, like `Bash(git push:*)` or edits to files, and oo shows it. |
+| `d` | Deny it. Claude is told you said no, and carries on from there. |
+
+When an agent asks you a question, its choices come up the same way. Enter picks the one the
+cursor is on. Where several can be picked, Enter ticks them and Done moves on. "Something
+else…" lets you type an answer of your own, and `Esc` leaves the question unanswered. A tab
+whose agent is waiting on you shows `?`, and the list flags its environment with "Claude needs
+you". Agents end when oo does, and oo asks before quitting while any are working.
 
 ### The library
 
@@ -323,7 +333,7 @@ with these names start as what oo knows about the environment:
 
 Then choose where a prompt goes:
 
-- **Run in environment** opens it as a session in a tab of the environment's close-up.
+- **Run in environment** starts Claude Code on it, in a tab of the environment's close-up.
 - **Type into Claude app** opens a new session on the environment in the Claude desktop app,
   with the prompt typed in. The app never sends a prompt from a link, so pressing Enter there
   is yours to do. A prompt over 12,000 characters is too long for a link, so oo puts it on
@@ -354,7 +364,8 @@ Merge these reviews into one list, most important first.
 
 - What comes before the first heading starts every agent's prompt.
 - `x2` after a name runs that many agents with the same prompt, called `tests 1` and `tests 2`.
-- Each agent gets a tab, so you can watch any of them and answer it.
+- Each agent gets a tab, so you can watch any of them and answer it. Agents are run by oo
+  rather than being Claude Code's own screen, which is what lets oo gather their answers.
 - With a `## then`, once every agent has finished, oo starts one more session with that text
   followed by what each agent said. It's a session like any other, to carry on in.
 - Without one, oo puts what each agent said in a report tab.
@@ -522,12 +533,20 @@ summary, it pipes those to `claude -p` on your machine, with `--tools ""` so tha
 only read what it's given, and `--no-session-persistence` so that nothing is kept.
 
 A prompt goes to the Claude desktop app as `q` in the same `claude://code/new` link `oo claude`
-opens. To run Claude Code itself, oo runs one `claude -p` per turn over `ssh`, through a
-login `bash` so that `claude` is on the `PATH`, with `--input-format stream-json` and
-`--output-format stream-json` so that it talks JSON both ways. The prompt goes down stdin,
+opens.
+
+A Claude Code tab runs `ssh -t` to the environment, on a pseudo-terminal like the SSH one,
+with a command that starts or rejoins a tmux session there:
+`tmux -L oo -f /dev/null new-session -A -s oo-1 claude`. `-L oo` is a tmux server of oo's own,
+apart from any tmux you use there, and `-f /dev/null` keeps your tmux settings out of it. `-A`
+joins the session if it exists, which is all that picking one up again takes. oo finds the
+sessions in an environment with `tmux -L oo list-sessions`, and ends one with `kill-session`.
+
+A task's agents are Claude Code too, run another way: one `claude -p` per turn over `ssh`,
+through a login `bash` so that `claude` is on the `PATH`, with `--input-format stream-json`
+and `--output-format stream-json` so that it talks JSON both ways. The prompt goes down stdin,
 never on a command line, and each line that comes back is something Claude said or did. Later
-turns add `--resume` with the session ID the first one reported. A task is that, once per
-agent, at the same time.
+turns add `--resume` with the session ID the first one reported.
 
 `--permission-prompt-tool stdio` has Claude Code send anything that needs your say-so down
 the same pipe, as a `control_request`, and wait for a `control_response` on stdin. Claude's
@@ -556,7 +575,8 @@ src/oo/
 ├── buildkite.py # reads your Buildkite token through bk, and signs bk in on an environment
 ├── ssh.py       # copies files over ssh and scp, for `oo cp`, `oo new`, `oo gh-hosts` and `oo bk-token`
 ├── claude.py    # hands an environment to the Claude desktop app, for `oo claude`
-├── headless.py  # runs Claude Code in an environment itself, a turn at a time
+├── tmux.py      # Claude Code sessions kept running in an environment, to come back to
+├── headless.py  # runs Claude Code in an environment a turn at a time, for a task's agents
 ├── attention.py # which environments want a look, and why
 ├── changes.py   # what an environment has changed since main, asked of git there
 ├── summary.py   # what those changes are for, written by Claude Code here
@@ -567,8 +587,9 @@ src/oo/
     ├── ops.py       # what the keys do, reported rather than printed
     ├── new.py       # the form for a new environment
     ├── details.py   # one environment up close: its changes, and tabs of sessions
-    ├── session.py   # a Claude Code session run by oo
-    ├── asking.py    # what a session puts to you: may it use this tool, which of these
+    ├── kept.py      # Claude Code itself in a tab
+    ├── session.py   # one of a task's agents in a tab
+    ├── asking.py    # what an agent puts to you: may it use this tool, which of these
     ├── terminal.py  # SSH in a terminal over the list
     ├── library.py   # picking a prompt or task and filling it in
     ├── modals.py    # the question before deleting
