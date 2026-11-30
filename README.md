@@ -208,8 +208,8 @@ narrow for that column leaves it out, and the reason shows under the list instea
 
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
 and `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
-It's a basic terminal: a full-screen program like `vim` works, but leaves its last page behind
-when it exits.
+It's `xterm-256color` to what runs in it, and full-screen programs like `vim` get a page of
+their own, so leaving one puts back what was there. Programs can't use the mouse in it.
 
 While `oo ui` is open, it also keeps `bk` signed in on every running environment. It copies
 your Buildkite CLI token to each one when it opens, to any that start running later, and to
@@ -224,14 +224,19 @@ not it had a token before, so set `OO_BK_TOKEN=0` if you'd rather it left them a
 
 - **What it is:** its repo, pull request, ID and anything flagged about it.
 - **Changes since main:** its own commits, what's uncommitted, and which files changed by how
-  much. oo asks git in the environment, comparing with where the branch left `main` as the
-  environment last saw it. It doesn't fetch. A stopped environment shows what Ona last saw.
+  much. oo asks git in the environment over SSH each time, so this is what's there now,
+  pushed or not. It compares with where the branch left `main` as the environment last saw
+  it, and doesn't fetch. A stopped environment shows what Ona last saw.
+- **What the remote doesn't have:** when the environment has commits that aren't on any of
+  the remote's branches, or uncommitted files, `▲ not all on the remote` shows at the top of
+  every tab, and the changes say how many of each. It goes once everything is pushed.
 - **What they're for:** a few lines from Claude on what the changes do, to remind you what
   each environment is up to. oo writes it the first time you open the environment and keeps
   it while `oo ui` is open. Whenever the changes move on, oo has it written again, with the
   last one left up to read meanwhile. `g` writes it again whether or not anything changed.
 
-The summary is written by Claude Code on your machine, from the diff, with no tools. It uses
+The summary is written by Claude Code on your machine, from the diff git gave in the
+environment, with no tools. It uses
 the latest Haiku, for speed, unless you set `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut
 short.
 

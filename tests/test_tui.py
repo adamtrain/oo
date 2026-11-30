@@ -496,6 +496,37 @@ def test_the_terminal_has_tab_stops_all_the_way_across(world, monkeypatch):
     drive(scenario)
 
 
+def test_a_full_screen_program_gets_a_page_of_its_own_and_gives_the_first_back(world, monkeypatch):
+    script = (
+        "echo before; printf '\\033[?1049h\\033[H'; echo FULL; read x; "
+        "printf '\\033[?1049l'; echo after; read y"
+    )
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        terminal = (await open_ssh(pilot)).terminal
+        await until(pilot, lambda: "FULL" in terminal.text, "the program")
+        assert "before" not in terminal.text
+        await pilot.press("enter")
+        await until(pilot, lambda: "after" in terminal.text, "it to leave")
+        assert terminal.text.split() == ["before", "after"]
+
+    drive(scenario)
+
+
+def test_the_terminal_carries_on_past_what_it_cant_make_sense_of(world, monkeypatch):
+    # The first is what vim asks about the keyboard, which pyte takes for a colour and chokes on.
+    script = "printf 'one \\033[?4mtwo \\033[?99999;1$ythree'; read x"
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        terminal = (await open_ssh(pilot)).terminal
+        await until(pilot, lambda: "three" in terminal.text, "the rest")
+        assert terminal.text.startswith("one two")
+
+    drive(scenario)
+
+
 def test_typed_keys_become_what_a_terminal_sends():
     assert typed("up", None) == "\x1b[A"
     assert typed("enter", "\r") == "\r"
@@ -1038,6 +1069,36 @@ def test_the_last_summary_stays_up_while_the_next_is_written(world, monkeypatch)
         await pilot.pause()
         assert "Summary 2." in text_of(screen, "#summary")
         assert "writing it again" not in text_of(screen, "#summary")
+
+    drive(scenario)
+
+
+def test_says_when_the_environment_has_what_the_remote_doesnt(world):
+    async def scenario(pilot: Pilot) -> None:
+        world.changes = Changes(commits=("1a2b3c4 one",), files=(" M a.py",), diff="+x", unpushed=2)
+        screen = await open_details(pilot)
+        assert "▲ not all on the remote" in text_of(screen, "#head")
+        assert "The remote doesn't have all of this: 2 commits to push and 1 uncommitted file." in (
+            text_of(screen, "#changes")
+        )
+        assert "Commits not pushed yet: 2" in world.summaries[0]
+        # Once it's all pushed, the flag goes.
+        world.changes = Changes(commits=("1a2b3c4 one",), diff="+x")
+        await pilot.press("g")
+        await until(pilot, lambda: "not all" not in text_of(screen, "#head"), "the flag to go")
+        assert "The remote doesn't have" not in text_of(screen, "#changes")
+
+    drive(scenario)
+
+
+def test_a_stopped_environment_goes_by_what_ona_and_github_last_said(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot, "down", "down")
+        assert "▲ not all on the remote" in text_of(screen, "#head")
+        await pilot.press("escape")
+        await pilot.pause()
+        tidy = await open_details(pilot, "down")
+        assert "not all on the remote" not in text_of(tidy, "#head")
 
     drive(scenario)
 

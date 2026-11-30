@@ -44,6 +44,8 @@ def prompt(env: Env, changes: Changes, status: BranchStatus | None = None) -> st
         parts.append("Commits since main, newest first:\n" + "\n".join(changes.commits))
     if changes.files:
         parts.append("Uncommitted, from git status:\n" + "\n".join(changes.files))
+    if changes.unpushed:
+        parts.append(f"Commits not pushed yet: {changes.unpushed}")
     if changes.stat:
         parts.append("Files changed:\n" + changes.stat)
     cut = " (cut short: the whole diff is longer)" if changes.cut else ""

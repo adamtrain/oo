@@ -115,14 +115,26 @@ class DetailsScreen(Screen[None]):
             if before != (env.phase, env.commit, env.changes, env.changed_count):
                 self.look()
 
+    def local(self) -> str:
+        """What this environment has that the remote doesn't, in words, or nothing.
+
+        Going by git in the environment when it's been asked, and otherwise by what Ona and
+        GitHub last said.
+        """
+        if self.env.running and self.changes is not None:
+            return self.changes.local
+        return attention.unsaved(self.env, self.status)
+
     def _facts(self) -> None:
         env, status = self.env, self.status
         pr = status.pr if status else None
-        self.query_one("#head", Static).update(
-            Text.assemble(
-                (env.branch or env.name or env.id, "bold"), "  ", render.phase(env), "  "
-            ).append_text(render.pull_request(status))
-        )
+        head = Text.assemble(
+            (env.branch or env.name or env.id, "bold"), "  ", render.phase(env), "  "
+        ).append_text(render.pull_request(status))
+        if self.local():
+            # Up top, where it shows whichever tab you're on.
+            head.append("   ▲ not all on the remote", style=render.AMBER)
+        self.query_one("#head", Static).update(head)
         rows = [
             ("Repo", f"{env.repo} in {env.checkout}" if env.checkout else env.repo),
             ("Name", env.name),
@@ -201,11 +213,18 @@ class DetailsScreen(Screen[None]):
 
     def _show_changes(self, found: Changes) -> None:
         self.changes = found
+        self._facts()
         if found.empty:
             said = Text("Nothing: it's where main was when it branched.", style=render.FAINT)
             self.query_one("#changes", Static).update(said)
             return
         lines: list[Text] = []
+        if found.local:
+            lines.append(
+                Text.assemble(
+                    ("▲ ", render.AMBER), f"The remote doesn't have all of this: {found.local}."
+                )
+            )
         if found.commits:
             count = len(found.commits)
             lines.append(Text(f"{count} commit{'' if count == 1 else 's'}", style="bold"))

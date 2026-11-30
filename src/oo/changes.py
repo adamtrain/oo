@@ -23,6 +23,19 @@ class Changes:
     stat: str = ""  # which files changed and by how much, committed or not
     diff: str = ""
     cut: bool = False  # whether the diff was too long to bring back whole
+    # How many of its commits no branch on the remote has, as far as the environment knows.
+    unpushed: int = 0
+
+    @property
+    def local(self) -> str:
+        """What's here that the remote doesn't have, e.g. `2 commits to push`, or nothing."""
+        parts = []
+        if self.unpushed:
+            parts.append(f"{self.unpushed} commit{'' if self.unpushed == 1 else 's'} to push")
+        if self.files:
+            count = len(self.files)
+            parts.append(f"{count} uncommitted file{'' if count == 1 else 's'}")
+        return " and ".join(parts)
 
     @property
     def empty(self) -> bool:
@@ -51,6 +64,8 @@ def script(checkout: str, base: str = BASE) -> str:
         f'echo "{MARK}commits"; '
         '[ -n "$base" ] && git log --oneline --no-decorate "$base"..HEAD | head -50; '
         f'echo "{MARK}files"; git status --porcelain | head -100; '
+        # Its commits that aren't on any of the remote's branches, as last fetched or pushed.
+        f'echo "{MARK}unpushed"; git rev-list --count HEAD --not --remotes 2>/dev/null; '
         f'echo "{MARK}stat"; git diff --stat=100 "${{base:-HEAD}}" | tail -60; '
         f'echo "{MARK}diff"; git diff "${{base:-HEAD}}" | head -c {MAX_DIFF + 1}'
     )
@@ -75,6 +90,7 @@ def parse(output: str) -> Changes:
         elif part:
             parts[part].append(line)
     diff = "\n".join(parts.get("diff", []))
+    counted = "".join(parts.get("unpushed", [])).strip()
     cut = len(diff.encode()) > MAX_DIFF
     if cut:
         diff = diff.encode()[:MAX_DIFF].decode(errors="ignore")
@@ -85,6 +101,7 @@ def parse(output: str) -> Changes:
         stat="\n".join(parts.get("stat", [])).rstrip(),
         diff=diff,
         cut=cut,
+        unpushed=int(counted) if counted.isdigit() else 0,
     )
 
 

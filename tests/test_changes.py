@@ -103,3 +103,18 @@ def test_fetch_asks_over_ssh_in_the_repo(monkeypatch):
     assert asked == [("env-1", changes.script("/workspaces/widgets"))]
     with pytest.raises(ssh.SshError):
         changes.fetch("env-1", "")
+
+
+def test_counts_the_commits_no_branch_on_the_remote_has(repo, tmp_path):
+    # With no remote at all, none of its commits are anywhere else.
+    assert report(repo).unpushed == 2
+    git(tmp_path, "init", "-q", "--bare", "remote.git")
+    git(repo, "remote", "add", "origin", str(tmp_path / "remote.git"))
+    git(repo, "push", "-q", "origin", "main")
+    found = report(repo)
+    assert found.unpushed == 1 and found.local == "1 commit to push and 2 uncommitted files"
+    git(repo, "push", "-q", "origin", "sam/feat")
+    assert report(repo).unpushed == 0
+    assert report(repo).local == "2 uncommitted files"
+    git(repo, "stash", "-q", "--include-untracked")
+    assert report(repo).local == ""

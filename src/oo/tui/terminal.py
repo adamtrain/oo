@@ -13,9 +13,11 @@ import sys
 import termios
 import threading
 import time
-from typing import ClassVar
+from collections import defaultdict
+from typing import Any, ClassVar
 
 import pyte
+from pyte.screens import StaticDefaultDict
 from rich.segment import Segment
 from rich.style import Style
 from textual import events, on
@@ -41,6 +43,9 @@ ADOPT = (
 
 # A command that fails within this many seconds stays on screen until you've read why.
 QUICK = 3
+
+# The modes that switch to the page full-screen programs draw on, and back.
+ALTERNATE = (47, 1047, 1049)
 
 # How many lines that have scrolled off the top to keep, for the mouse wheel to bring back.
 HISTORY = 5000
@@ -123,21 +128,79 @@ def _color(name: str) -> str | None:
 
 
 class _Screen(pyte.HistoryScreen):
-    """A pyte screen that answers what programs ask of the terminal, like where the cursor is."""
+    """pyte's screen, with two things it lacks.
+
+    It answers what programs ask of the terminal, like where the cursor is. And it has the
+    second page that full-screen programs draw on, so that leaving one puts back what was there
+    before, rather than leaving its last page behind.
+    """
 
     def __init__(self, columns: int, lines: int, answer):
         super().__init__(columns, lines, history=HISTORY, ratio=0.5)
         self._answer = answer
+        # What was on the main page, and where the cursor was, while the other one is up.
+        self._main: tuple[Any, int, int] | None = None
 
     def write_process_input(self, data: str) -> None:
         self._answer(data)
+
+    @property
+    def alternate(self) -> bool:
+        """Whether a full-screen program has the other page up."""
+        return self._main is not None
+
+    def set_mode(self, *modes: int, **kwargs: Any) -> None:
+        if kwargs.get("private") and any(mode in ALTERNATE for mode in modes):
+            modes = tuple(mode for mode in modes if mode not in ALTERNATE)
+            if self._main is None:
+                self._main = (self.buffer, self.cursor.x, self.cursor.y)
+                self.buffer = defaultdict(lambda: StaticDefaultDict(self.default_char))
+                self.dirty.update(range(self.lines))
+        if modes:
+            super().set_mode(*modes, **kwargs)
+
+    def reset_mode(self, *modes: int, **kwargs: Any) -> None:
+        if kwargs.get("private") and any(mode in ALTERNATE for mode in modes):
+            modes = tuple(mode for mode in modes if mode not in ALTERNATE)
+            if self._main is not None:
+                self.buffer, self.cursor.x, self.cursor.y = self._main
+                self._main = None
+                self.dirty.update(range(self.lines))
+        if modes:
+            super().reset_mode(*modes, **kwargs)
+
+    def select_graphic_rendition(self, *attrs: int, **kwargs: Any) -> None:
+        # With a ? in it, as vim sends, it's a question about the keyboard, not a colour.
+        if not kwargs.get("private"):
+            super().select_graphic_rendition(*attrs)
+
+    # What scrolls off the other page isn't history: it's a program redrawing itself.
+
+    def index(self) -> None:
+        if self.alternate:
+            pyte.Screen.index(self)
+        else:
+            super().index()
+
+    def reverse_index(self) -> None:
+        if self.alternate:
+            pyte.Screen.reverse_index(self)
+        else:
+            super().reverse_index()
+
+    def prev_page(self) -> None:
+        if not self.alternate:
+            super().prev_page()
+
+    def next_page(self) -> None:
+        if not self.alternate:
+            super().next_page()
 
 
 class Terminal(Widget, can_focus=True):
     """Runs `command` on a pseudo-terminal, shows its screen, and types what you type into it.
 
-    It stops at the basics. There's no alternate screen, so a full-screen program leaves its
-    last page behind, and the mouse only scrolls back.
+    It stops at the basics: the mouse only scrolls back, and programs can't be told about it.
     """
 
     DEFAULT_CSS = "Terminal { height: 1fr; width: 1fr; }"
@@ -210,7 +273,12 @@ class Terminal(Widget, can_focus=True):
             if not data:
                 break
             with self._vt_lock:
-                self._feed.feed(data)
+                try:
+                    self._feed.feed(data)
+                except Exception:
+                    # Something pyte can't make sense of. Drop it and carry on reading, with
+                    # a fresh reader: a terminal that stops showing anything is worse.
+                    self._feed = pyte.ByteStream(self._vt)
             self._stale = True
         self.code = process.wait()
         self._master = None
