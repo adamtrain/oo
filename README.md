@@ -385,11 +385,19 @@ Merge these reviews into one list, most important first.
 
 - What comes before the first heading starts every agent's prompt.
 - `x2` after a name runs that many agents with the same prompt, called `tests 1` and `tests 2`.
-- Each agent gets a tab, so you can watch any of them and answer it. Agents are run by oo
-  rather than being Claude Code's own screen, which is what lets oo gather their answers.
-- With a `## then`, once every agent has finished, oo starts one more session with that text
-  followed by what each agent said. It's a session like any other, to carry on in.
-- Without one, oo puts what each agent said in a report tab.
+
+A task can be run three ways:
+
+- **Run 3 agents** has oo run them, each in a tab, so you can watch any of them and answer
+  it. They're run by oo rather than being Claude Code's own screen, which is what lets oo
+  gather their answers. With a `## then`, once every agent has finished, oo starts one more
+  session with that text followed by what each agent said, to carry on in. Without one, oo
+  puts what each said in a report tab. These agents end when `oo ui` does.
+- **One Claude Code session** starts Claude Code itself, in a tab that's kept, with the task
+  as instructions: run these agents as subagents, all at once, then do what follows
+  `## then`, or report what each said. You carry on in that session, and it outlives `oo ui`.
+- **Type into Claude app** opens a new session on the environment in the Claude desktop app
+  with those same instructions typed in, for you to send and carry on with there.
 
 The agents share the environment's one checkout, so a task suits reading and reviewing better
 than several agents editing at once. If you'd rather have Claude run its own subagents inside

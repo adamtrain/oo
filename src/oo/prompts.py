@@ -62,9 +62,33 @@ class Run:
     then: str = ""  # what to ask of one more session, given what they all said
 
     @property
+    def alone(self) -> bool:
+        """Whether it's just the one agent, with nothing to do afterwards: a plain prompt."""
+        return len(self.agents) == 1 and not self.then
+
+    @property
+    def orchestration(self) -> str:
+        """It all as one prompt, for a single session of Claude Code to carry out.
+
+        A task becomes instructions to run its agents as subagents, all at once, and then do
+        what follows `## then`, or failing that report what each one said.
+        """
+        if self.alone:
+            return self.agents[0][1]
+        agents = "\n\n".join(f"## agent: {name}\n\n{asked}" for name, asked in self.agents)
+        after = self.then or "Tell me what each agent said, under its name."
+        return (
+            f"Use subagents for this. Start all {len(self.agents)} of the agents below at "
+            "once, each as a subagent of its own, giving each exactly the prompt under its "
+            "name. Wait for every one of them to finish.\n\n"
+            f"{agents}\n\n"
+            f"## once they have all finished\n\n{after}"
+        )
+
+    @property
     def text(self) -> str:
         """It all as one piece of text, to copy."""
-        if len(self.agents) == 1 and not self.then:
+        if self.alone:
             return self.agents[0][1]
         parts = [f"## agent: {name}\n\n{asked}" for name, asked in self.agents]
         return "\n\n".join([*parts, *([f"## then\n\n{self.then}"] if self.then else [])])

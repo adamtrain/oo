@@ -30,7 +30,7 @@ from ..ona import OnaError
 from ..store import Groups, Settings
 from . import clipboard, ops
 from .details import DetailsScreen
-from .library import COPY, DESKTOP, RUN, Chosen, LibraryScreen
+from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import ConfirmScreen, GroupScreen, NameScreen, SettingsScreen
 from .new import NewScreen
 from .terminal import TerminalScreen
@@ -720,9 +720,11 @@ class FleetScreen(Screen[None]):
         """Send a filled-in prompt or task where the library said to."""
         if chosen is None:
             return
-        prompt, where = chosen.run.text, chosen.where
+        where = chosen.where
+        # One session is given a task as instructions to run its agents itself.
+        prompt = chosen.run.orchestration
         if where == COPY or env is None:
-            clipboard.copy(self.app, prompt)
+            clipboard.copy(self.app, chosen.run.text)
             self.toast("Copied it to your clipboard.")
         elif where == DESKTOP:
 
@@ -734,6 +736,8 @@ class FleetScreen(Screen[None]):
             self.job(partial(ops.open_in_claude, env, list(self.envs), self.say, prompt), opened)
         elif where == RUN:
             self.open_details(env).start(chosen.run)
+        elif where == AGENTS:
+            self.open_details(env).start(chosen.run, agents=True)
 
     def action_leave(self) -> None:
         """Quit, once you've agreed to cut short any task's agents that are still working.

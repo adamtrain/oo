@@ -81,7 +81,7 @@ class DetailsScreen(Screen[None]):
         self._count = 0
         self._reports = 0
         self._groups: list[_Group] = []
-        self._queued: list[Run] = []
+        self._queued: list[tuple[Run, bool]] = []
         self._home = threading.get_ident()
         self._finding = False
         self._tabbed: set[str] = set()  # the sessions that have a tab, or one on its way
@@ -106,8 +106,8 @@ class DetailsScreen(Screen[None]):
         self.find_kept()
         self.set_interval(1, self._pulse)
         queued, self._queued = self._queued, []
-        for run in queued:
-            self.run_worker(self._start(run))
+        for run, agents in queued:
+            self.run_worker(self._start(run, agents))
 
     def on_screen_resume(self) -> None:
         if self.is_mounted:
@@ -441,18 +441,22 @@ class DetailsScreen(Screen[None]):
         self.set_focus(self.query_one(Tabs))
         self.query_one(TabbedContent).active = tab
 
-    def start(self, run: Run) -> None:
-        """Start what the library asks for: Claude Code on a prompt, or a task's agents."""
-        if self.is_mounted:
-            self.run_worker(self._start(run))
-        else:
-            self._queued.append(run)  # it's on its way to the screen, and starts once it's there
+    def start(self, run: Run, agents: bool = False) -> None:
+        """Start what the library asks for.
 
-    async def _start(self, run: Run) -> None:
-        if len(run.agents) == 1 and not run.then:
-            # A prompt on its own goes to Claude Code itself, in a session that's kept.
-            name, asked = run.agents[0]
-            await self.add_kept(name, asked)
+        It goes to Claude Code itself, in a session that's kept: a prompt as it is, and a
+        task as instructions to run its agents as subagents. Or, with `agents`, each of a
+        task's agents is run by oo, in a tab of its own, and oo gathers what they say.
+        """
+        if self.is_mounted:
+            self.run_worker(self._start(run, agents))
+        else:
+            # It's on its way to the screen, and starts once it's there.
+            self._queued.append((run, agents))
+
+    async def _start(self, run: Run, agents: bool) -> None:
+        if run.alone or not agents:
+            await self.add_kept(run.title, run.orchestration)
             return
         group = _Group(run)
         # Before any of them starts: a quick one can answer while the rest are still opening.

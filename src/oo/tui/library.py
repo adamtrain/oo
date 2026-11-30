@@ -18,9 +18,9 @@ from textual.widgets.option_list import Option
 from .. import render
 from ..prompts import BLANK, PROMPTS_VAR, Prompt, Run
 
-# What a filled-in prompt can be sent to: your clipboard, a new session in the Claude desktop
-# app, or Claude Code run by oo in the environment.
-COPY, DESKTOP, RUN = "copy", "desktop", "run"
+# Where something from the library can be sent: your clipboard, a new session in the Claude
+# desktop app, Claude Code itself in the environment, or, for a task, agents run by oo.
+COPY, DESKTOP, RUN, AGENTS = "copy", "desktop", "run", "agents"
 
 
 @dataclass(frozen=True, slots=True)
@@ -170,9 +170,13 @@ class FillScreen(ModalScreen[Chosen | None]):
             with VerticalScroll(id="preview"):
                 yield Static("", id="body")
             with Horizontal(classes="buttons"):
-                # A task is for oo to run: the Claude app takes one prompt, not several.
                 if self.where and self.prompt.agents:
-                    yield Button(f"Run {self.prompt.count} agents", variant="primary", id=RUN)
+                    # A task can be run three ways. oo's own agents get a tab each, and oo
+                    # gathers what they say. Or one session of Claude Code is asked to run
+                    # them as its subagents: here, or in the Claude app.
+                    yield Button(f"Run {self.prompt.count} agents", variant="primary", id=AGENTS)
+                    yield Button("One Claude Code session", id=RUN)
+                    yield Button("Type into Claude app", id=DESKTOP)
                 elif self.where:
                     yield Button("Run in environment", variant="primary", id=RUN)
                     yield Button("Type into Claude app", id=DESKTOP)

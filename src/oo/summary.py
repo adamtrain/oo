@@ -17,15 +17,26 @@ from .github import BranchStatus
 MODEL_VAR = "OO_SUMMARY_MODEL"
 MODEL = "haiku"
 
+# Who Claude is for this, in place of Claude Code's own account of itself. That one describes
+# the folder it's running in, which here is a temporary one on this machine, and a summary
+# has been known to remark that it "is not a git repository".
+ROLE = (
+    "You write short summaries of code changes, for the engineer who made them. You are given "
+    "everything there is to go on: a branch's commits, its uncommitted files and its diff, "
+    "all gathered from another machine. You can't look at that machine or its repository, "
+    "and where you are running has nothing to do with it. Go only by what you are given, and "
+    "never mention what you couldn't see, check or look up."
+)
+
 ASK = """\
 Below is what a development environment has changed since its branch left main. Say what the
 changes are for, to the engineer who made them and is coming back after working on other things.
 
 Start with one sentence on what this branch is for. Then at most five short bullets on what
 changed, by area, naming the files or functions that matter. End with a line starting "Left
-to do:" if anything looks unfinished, such as uncommitted work, TODOs or code that can't work
-yet; leave that line out otherwise. Don't walk through the diff, don't use headings, and don't
-add anything before or after. Everything you need is below, so don't go looking for more."""
+to do:" only if the changes themselves show something unfinished, such as uncommitted files,
+TODOs or code that can't work yet; leave that line out otherwise. Don't walk through the diff,
+don't use headings, and don't add anything before or after."""
 
 
 class SummaryError(Exception):
@@ -42,10 +53,10 @@ def prompt(env: Env, changes: Changes, status: BranchStatus | None = None) -> st
         parts.append(f"Pull request: #{pr.number}, {pr.state}")
     if changes.commits:
         parts.append("Commits since main, newest first:\n" + "\n".join(changes.commits))
-    if changes.files:
-        parts.append("Uncommitted, from git status:\n" + "\n".join(changes.files))
-    if changes.unpushed:
-        parts.append(f"Commits not pushed yet: {changes.unpushed}")
+    # Said either way, so that there's nothing left to wonder about.
+    uncommitted = "\n" + "\n".join(changes.files) if changes.files else " nothing"
+    parts.append(f"Uncommitted, from git status:{uncommitted}")
+    parts.append(f"Commits not pushed yet: {changes.unpushed or 'none'}")
     if changes.stat:
         parts.append("Files changed:\n" + changes.stat)
     cut = " (cut short: the whole diff is longer)" if changes.cut else ""
@@ -70,6 +81,8 @@ def generate(text: str, timeout: float = 180) -> str:
                 os.environ.get(MODEL_VAR, "").strip() or MODEL,
                 # It only has to read what it's given, so it gets nothing to act with,
                 # nothing extra to load, and no session left behind.
+                "--system-prompt",
+                ROLE,
                 "--tools",
                 "",
                 "--strict-mcp-config",

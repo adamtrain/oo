@@ -7,6 +7,7 @@ import time
 from collections.abc import Awaitable, Callable
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
+from urllib.parse import parse_qs, urlsplit
 
 import pytest
 from conftest import raw_env
@@ -1723,8 +1724,10 @@ async def run_task(pilot: Pilot, world: World) -> DetailsScreen:
     await pilot.pause()
     fill = pilot.app.screen
     assert isinstance(fill, FillScreen)
-    assert [str(b.label) for b in fill.query(Button).results(Button)] == ["Run 3 agents", "Copy"]
-    fill.query_one("#run", Button).press()
+    assert [str(b.label) for b in fill.query(Button).results(Button)] == [
+        "Run 3 agents", "One Claude Code session", "Type into Claude app", "Copy",
+    ]  # fmt: skip
+    fill.query_one("#agents", Button).press()
     await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
     screen = pilot.app.screen
     assert isinstance(screen, DetailsScreen)
@@ -2015,6 +2018,50 @@ def test_what_a_tool_would_do_is_spelled_out():
         "Claude wants to use WebFetch\n  https://example.com"
     )
     assert '"depth": 2' in reads("Odd", {"depth": 2})
+
+
+async def pick_task(pilot: Pilot, button: str) -> None:
+    """Pick the task from the library, and send it where `button` says."""
+    await open_library(pilot)
+    await pilot.press(*"self", "enter")
+    await pilot.pause()
+    pilot.app.screen.query_one(button, Button).press()
+
+
+def test_a_task_can_go_to_one_session_of_claude_code_to_run_as_its_own_subagents(
+    library, world, tmp_path
+):
+    (tmp_path / "prompts" / "self-review.md").write_text(TASK + "\n## then\nMerge them.\n")
+
+    async def scenario(pilot: Pilot) -> None:
+        await pick_task(pilot, "#run")
+        await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
+        screen = pilot.app.screen
+        assert isinstance(screen, DetailsScreen)
+        tab = await kept_tab(pilot, screen, "oo-1")
+        assert tab.heading == "Self-review" and tab_names(screen) == ["Overview", "Self-review"]
+        # Claude Code itself is given the lot, to run as subagents. None are oo's own.
+        assert tab.prompt.startswith("Use subagents for this. Start all 3 of the agents below")
+        assert "## agent: tests 2\n\nReview sam/busy.\n\nLook for missing tests." in tab.prompt
+        assert tab.prompt.endswith("## once they have all finished\n\nMerge them.")
+        assert world.sessions == []
+
+    drive(scenario)
+
+
+def test_a_task_can_be_typed_into_the_claude_app_as_one_prompt(library, world, tmp_path):
+    (tmp_path / "prompts" / "self-review.md").write_text(TASK)
+
+    async def scenario(pilot: Pilot) -> None:
+        await pick_task(pilot, "#desktop")
+        await settle(pilot)
+        [link] = world.opened
+        asked = parse_qs(urlsplit(link).query)["q"][0]
+        assert asked.startswith("Use subagents for this.")
+        assert asked.endswith("Tell me what each agent said, under its name.")
+        assert world.sessions == [] and isinstance(pilot.app.screen, FleetScreen)
+
+    drive(scenario)
 
 
 def test_ssh_and_the_library_open_from_the_close_up_too(library, world):

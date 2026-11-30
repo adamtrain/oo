@@ -27,15 +27,19 @@ def test_the_prompt_lays_the_changes_out_under_the_ask():
         "Pull request: #12, open",
         "Commits since main, newest first:\n1a2b3c add two",
         "Uncommitted, from git status:\n M a.py",
+        "Commits not pushed yet: none",
         "Files changed:\n a.py | 2 ++",
         "The diff (cut short: the whole diff is longer):\n+two",
     ):
         assert part in text
 
 
-def test_the_prompt_leaves_out_what_there_isnt():
-    text = summary.prompt(ENV, Changes(diff="+x"))
-    assert "Pull request" not in text and "Commits" not in text and "Uncommitted" not in text
+def test_the_prompt_leaves_out_what_there_isnt_but_says_when_nothing_is_uncommitted():
+    text = summary.prompt(ENV, Changes(diff="+x", unpushed=2))
+    assert "Pull request" not in text and "Commits since main" not in text
+    # Left unsaid, Claude has gone looking, and reported on the folder it was run in.
+    assert "Uncommitted, from git status: nothing" in text
+    assert "Commits not pushed yet: 2" in text
     assert text.endswith("The diff:\n+x")
 
 
@@ -61,6 +65,8 @@ def test_generate_asks_claude_code_here_with_nothing_to_act_with(claude):
     [(args, kwargs)] = ran
     assert args[:4] == ["/bin/claude", "-p", "--model", "haiku"]
     assert args[args.index("--tools") + 1] == ""
+    # Its own account of itself is replaced, so that it isn't told about this machine's folders.
+    assert args[args.index("--system-prompt") + 1] == summary.ROLE
     assert "--no-session-persistence" in args
     # The prompt goes down stdin, and it doesn't run in whatever repo oo was started in.
     assert kwargs["input"] == "the prompt" and "the prompt" not in args

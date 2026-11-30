@@ -162,3 +162,16 @@ def test_a_task_needs_no_then_and_caps_runaway_copies():
     task = parse("## agent: a x500\nGo.\n\n## agent:\nUnnamed.\n\n## agent: empty\n")
     assert [(a.name, a.copies) for a in task.agents] == [("a", 20), ("agent 2", 1)]
     assert task.then == ""
+
+
+def test_a_task_as_one_prompt_asks_for_its_agents_as_subagents():
+    asked = parse(TASK).run({"branch": "sam/feat"}).orchestration
+    assert asked.startswith("Use subagents for this. Start all 3 of the agents below at once")
+    assert "## agent: correctness\n\nYou're reviewing sam/feat.\n\nLook for bugs." in asked
+    assert asked.endswith(
+        "## once they have all finished\n\nMerge the reviews into one list for sam/feat."
+    )
+    reported = parse("## agent: a\nGo.\n\n## agent: b\nStop.").run({}).orchestration
+    assert reported.endswith("Tell me what each agent said, under its name.")
+    # A plain prompt is itself.
+    assert parse("Review {{pr}}.").run({"pr": "#12"}).orchestration == "Review #12."
