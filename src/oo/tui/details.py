@@ -105,9 +105,13 @@ class DetailsScreen(Screen[None]):
 
     def follow(self, env: Env, status: BranchStatus | None) -> None:
         """Take in what the list has since learned about the environment."""
+        before = (self.env.phase, self.env.commit, self.env.changes, self.env.changed_count)
         self.env, self.status = env, status
         if self.is_mounted:
             self._facts()
+            # Ona has seen its work change, or seen it start: what git and Claude said is old.
+            if before != (env.phase, env.commit, env.changes, env.changed_count):
+                self.look()
 
     def _facts(self) -> None:
         env, status = self.env, self.status
@@ -133,7 +137,7 @@ class DetailsScreen(Screen[None]):
         self.query_one("#facts", Static).update(Text("\n").join(lines))
 
     def look(self, again: bool = False) -> None:
-        """Ask git what's changed and, the first time or when asked `again`, Claude what for."""
+        """Ask git what's changed, and Claude what for if that's new or it's asked `again`."""
         self._facts()
         if not self.env.running:
             self._stopped()
@@ -168,10 +172,12 @@ class DetailsScreen(Screen[None]):
                 self._on_ui(self._changes_failed, said)
                 return
             self._on_ui(self._show_changes, found)
-            if found.empty or (self.summary and not again):
+            if found.empty:
+                self.summary = self.summary_of = ""
+            if found.empty or (self.summary_of == found.fingerprint and not again):
                 self._on_ui(self._show_summary)
                 return
-            self._on_ui(self.query_one("#summary", Static).update, render.working("Asking Claude…"))
+            self._on_ui(self._show_summary, True)
             try:
                 wrote = summary.generate(summary.prompt(env, found, self.status))
             except summary.SummaryError as e:
@@ -216,18 +222,16 @@ class DetailsScreen(Screen[None]):
             lines.append(Text(found.stat, style=render.FAINT))
         self.query_one("#changes", Static).update(Text("\n").join(lines))
 
-    def _show_summary(self) -> None:
+    def _show_summary(self, rewriting: bool = False) -> None:
+        """Show what Claude wrote. While it's `rewriting`, the last one stays up to read."""
         box = self.query_one("#summary", Static)
-        if not self.summary:
-            box.update(Text("Nothing to say about nothing.", style=render.FAINT))
-        elif (
-            self.changes
-            and not self.changes.empty
-            and (self.changes.fingerprint != self.summary_of)
-        ):
-            # What's cached was written about how things were. It's still worth reading.
-            note = "*The changes have moved on since this was written. Press g to redo it.*"
+        if rewriting and self.summary:
+            note = "*The changes have moved on since this was written. Claude is writing it again…*"
             box.update(Markdown(f"{self.summary}\n\n{note}"))
+        elif rewriting:
+            box.update(render.working("Asking Claude…"))
+        elif not self.summary:
+            box.update(Text("Nothing to say about nothing.", style=render.FAINT))
         else:
             box.update(Markdown(self.summary))
 
@@ -322,6 +326,7 @@ class DetailsScreen(Screen[None]):
             if len(group.said) == len(group.run.agents):
                 group.finished = True
                 await self._finish(group)
+        self.look()  # it has probably changed something
         watching = self.is_current and self._active_pane() is pane
         if watching:
             # Last, and only if its tab is still the one showing: putting the cursor on a line

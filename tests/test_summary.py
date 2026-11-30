@@ -59,7 +59,7 @@ def test_generate_asks_claude_code_here_with_nothing_to_act_with(claude):
     ran, _ = claude
     assert summary.generate("the prompt") == "It adds two."
     [(args, kwargs)] = ran
-    assert args[:4] == ["/bin/claude", "-p", "--model", "sonnet"]
+    assert args[:4] == ["/bin/claude", "-p", "--model", "haiku"]
     assert args[args.index("--tools") + 1] == ""
     assert "--no-session-persistence" in args
     # The prompt goes down stdin, and it doesn't run in whatever repo oo was started in.

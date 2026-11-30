@@ -954,31 +954,62 @@ def test_enter_shows_an_environment_up_close(world):
     drive(scenario)
 
 
-def test_the_summary_is_kept_until_you_ask_for_it_again(world):
+def test_the_summary_is_kept_and_rewritten_whenever_the_changes_move_on(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
         assert await open_details(pilot) is screen
-        # Coming back asks git again, which is quick, but not Claude.
+        # Coming back asks git again, which is quick, but Claude only if something's different.
         assert len(world.asked_git) == 2 and len(world.summaries) == 1
         assert "(take 1)" in text_of(screen, "#summary")
-        assert "moved on" not in text_of(screen, "#summary")
 
         world.changes = Changes(commits=("9z9z9z9 more",), diff="+more")
         await pilot.press("escape")
         await pilot.pause()
         await open_details(pilot)
-        assert len(world.summaries) == 1
-        assert "The changes have moved on" in text_of(screen, "#summary")
+        assert len(world.summaries) == 2 and "+more" in world.summaries[1]
+        assert "(take 2)" in text_of(screen, "#summary")
 
+        # g asks again whether or not anything's different.
         await pilot.press("g")
-        await until(pilot, lambda: len(world.summaries) == 2, "the new summary")
+        await until(pilot, lambda: len(world.summaries) == 3, "the new summary")
         await until(pilot, lambda: not screen._looking, "it to finish")
         await pilot.pause()
-        assert "(take 2)" in text_of(screen, "#summary")
-        assert "moved on" not in text_of(screen, "#summary")
-        assert "+more" in world.summaries[1]
+        assert "(take 3)" in text_of(screen, "#summary")
+
+    drive(scenario)
+
+
+def test_the_last_summary_stays_up_while_the_next_is_written(world, monkeypatch):
+    waiting = threading.Event()
+
+    def generate(text, timeout=180):
+        world.summaries.append(text)
+        if len(world.summaries) > 1:
+            waiting.wait(5)
+        return f"Summary {len(world.summaries)}."
+
+    monkeypatch.setattr(summary, "generate", generate)
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        assert "Summary 1." in text_of(screen, "#summary")
+        # Ona notices a new commit while you're looking, and the list passes that on.
+        world.changes = Changes(commits=("9z9z9z9 more",), diff="+more")
+        world.envs[0] = Env.from_json(
+            raw_env("1111-busy", "sam/busy", "running", active=ago(minutes=1), commit="c" * 40)
+        )
+        fleet(pilot).reload()
+        await until(pilot, lambda: len(world.summaries) == 2, "Claude to be asked again")
+        await pilot.pause()
+        shown_now = text_of(screen, "#summary")
+        assert "Summary 1." in shown_now and "Claude is writing it again" in shown_now
+        waiting.set()
+        await until(pilot, lambda: not screen._looking, "it to finish")
+        await pilot.pause()
+        assert "Summary 2." in text_of(screen, "#summary")
+        assert "writing it again" not in text_of(screen, "#summary")
 
     drive(scenario)
 

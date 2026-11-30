@@ -227,10 +227,12 @@ not it had a token before, so set `OO_BK_TOKEN=0` if you'd rather it left them a
   environment last saw it. It doesn't fetch. A stopped environment shows what Ona last saw.
 - **What they're for:** a few lines from Claude on what the changes do, to remind you what
   each environment is up to. oo writes it the first time you open the environment and keeps
-  it while `oo ui` is open. If the changes move on, it says so, and `g` writes it again.
+  it while `oo ui` is open. Whenever the changes move on, oo has it written again, with the
+  last one left up to read meanwhile. `g` writes it again whether or not anything changed.
 
 The summary is written by Claude Code on your machine, from the diff, with no tools. It uses
-the `sonnet` model unless you set `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut short.
+the latest Haiku, for speed, unless you set `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut
+short.
 
 Every other tab is a Claude Code session in the environment, run by oo:
 
@@ -425,7 +427,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_PROMPTS` | The folder your library is in, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits` |
-| `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `sonnet` |
+| `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
 ## How it works
 

@@ -11,9 +11,11 @@ from .changes import Changes
 from .envs import Env
 from .github import BranchStatus
 
-# Which model writes summaries. A quick one does: it's reading a diff, not writing code.
+# Which model writes summaries. The quickest does: it's reading a diff, not writing code, and
+# it's asked again every time the changes move on. Claude Code takes this name to mean the
+# latest Haiku.
 MODEL_VAR = "OO_SUMMARY_MODEL"
-MODEL = "sonnet"
+MODEL = "haiku"
 
 ASK = """\
 Below is what a development environment has changed since its branch left main. Say what the
