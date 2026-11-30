@@ -202,6 +202,7 @@ narrow for that column leaves it out, and the reason shows under the list instea
 | **idle 3h** | It's running, and nothing has happened in it for an hour or more |
 | **merged** | Its pull request is merged, so it can probably go |
 | **unsaved work** | It's stopped, with uncommitted files or a commit GitHub doesn't have |
+| **Claude needs you** | One of oo's Claude Code sessions in it is waiting on your answer |
 | **2 Claude working** | That many of oo's Claude Code sessions in it are mid-turn |
 | **Claude answered** | Its sessions have all finished their turns |
 
@@ -240,7 +241,7 @@ Every other tab is a Claude Code session in the environment, run by oo:
 | --- | --- |
 | `n` | Open a new session, and type what you want |
 | `l` | Start one from the library, or a task's worth |
-| `i` | Put the cursor on the session's reply line |
+| `i` | Put the cursor where the session wants you: what it's asking, or its reply line |
 | `[` `]` | Go to the previous or next tab |
 | `x` | Close the tab, stopping its session |
 | `g` | Write the summary again |
@@ -255,9 +256,26 @@ Each session runs the Claude Code CLI in the environment's repo over SSH. oo sho
 Claude says and each tool it uses as they happen. It needs `claude` installed and logged in
 there.
 
-Nobody is there for Claude Code to ask, so it turns down any tool its settings in the
-environment don't already allow, and oo shows you what it turned down. To allow more, put the
-arguments in `OO_CLAUDE_ARGS`, and oo adds them to every `claude` it runs:
+When Claude Code wants your say-so to use a tool, the turn waits and oo asks you, above the
+line you type on, showing the command, or the file and the change to it:
+
+| Key | |
+| --- | --- |
+| `y` | Allow it, this once |
+| `a` | Allow it, and anything the same rule covers, for the rest of the session. The rule is the one Claude Code suggests, like `Bash(git push:*)` or edits to files, and oo shows it. |
+| `d` | Deny it. Claude is told you said no, and carries on from there. |
+
+When Claude asks you a question, its choices come up the same way. Enter picks the one the
+cursor is on. Where several can be picked, Enter ticks them and Done moves on. "Something
+else…" lets you type an answer of your own, and `Esc` leaves the question unanswered.
+
+A tab whose session is waiting on you shows `?`, the list flags its environment with "Claude
+needs you", and oo tells you if you're looking at something else. Several requests at once
+are asked one at a time.
+
+What you're asked about is up to Claude Code's settings in the environment: anything they
+already allow goes ahead unasked. To change that for every session oo runs, put the arguments
+in `OO_CLAUDE_ARGS`:
 
 ```sh
 export OO_CLAUDE_ARGS="--permission-mode acceptEdits"
@@ -497,12 +515,18 @@ summary, it pipes those to `claude -p` on your machine, with `--tools ""` so tha
 only read what it's given, and `--no-session-persistence` so that nothing is kept.
 
 A prompt goes to the Claude desktop app as `q` in the same `claude://code/new` link `oo claude`
-opens. To run Claude Code itself, oo runs one
-`claude -p --output-format stream-json --verbose` per turn over `ssh`, through a login `bash`
-so that `claude` is on the `PATH`. The prompt goes down stdin, never on a command line, and
-each line of JSON that comes back is something Claude said or did. Later turns add
-`--resume` with the session ID the first one reported. A task is that, once per agent, at the
-same time.
+opens. To run Claude Code itself, oo runs one `claude -p` per turn over `ssh`, through a
+login `bash` so that `claude` is on the `PATH`, with `--input-format stream-json` and
+`--output-format stream-json` so that it talks JSON both ways. The prompt goes down stdin,
+never on a command line, and each line that comes back is something Claude said or did. Later
+turns add `--resume` with the session ID the first one reported. A task is that, once per
+agent, at the same time.
+
+`--permission-prompt-tool stdio` has Claude Code send anything that needs your say-so down
+the same pipe, as a `control_request`, and wait for a `control_response` on stdin. Claude's
+questions arrive the same way, as a request to use its `AskUserQuestion` tool, and your
+answers go back inside the reply. Claude Code doesn't document these messages, though its own
+SDKs speak them, so a new version of it could change them.
 
 ## Development
 
@@ -537,6 +561,7 @@ src/oo/
     ├── new.py       # the form for a new environment
     ├── details.py   # one environment up close: its changes, and tabs of sessions
     ├── session.py   # a Claude Code session run by oo
+    ├── asking.py    # what a session puts to you: may it use this tool, which of these
     ├── terminal.py  # SSH in a terminal over the list
     ├── library.py   # picking a prompt or task and filling it in
     ├── modals.py    # the question before deleting

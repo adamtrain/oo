@@ -100,6 +100,8 @@ class DetailsScreen(Screen[None]):
     def on_screen_resume(self) -> None:
         if self.is_mounted:
             self.look()
+            if pane := self._active_pane():
+                pane.attend()
 
     # What the environment is, and what it has changed.
 
@@ -250,6 +252,11 @@ class DetailsScreen(Screen[None]):
         """How many sessions here are in the middle of a turn."""
         return sum(1 for pane in self.panes if pane.busy)
 
+    @property
+    def waiting(self) -> int:
+        """How many sessions here have put something to you and are waiting on the answer."""
+        return sum(1 for pane in self.panes if pane.waiting)
+
     def _active_pane(self) -> ClaudePane | None:
         """The session in the tab that's showing, if that tab is one."""
         active = self.query_one(TabbedContent).active_pane
@@ -305,7 +312,7 @@ class DetailsScreen(Screen[None]):
     def _relabel(self, event: ClaudePane.Changed) -> None:
         """Show on the session's tab whether it's working, and tell the list."""
         pane = event.pane
-        mark = "◐ " if pane.busy else "✗ " if pane.failed else ""
+        mark = "? " if pane.waiting else "◐ " if pane.busy else "✗ " if pane.failed else ""
         tab_pane = next(p for p in self.query(TabPane) if pane in p.query(ClaudePane))
         self.query_one(TabbedContent).get_tab(tab_pane).label = f"{mark}{pane.heading}"
         self._tell_list()
@@ -315,6 +322,29 @@ class DetailsScreen(Screen[None]):
         # There's no list left to tell once oo is closing.
         with contextlib.suppress(NoMatches):
             self.fleet.draw()
+
+    def _watching(self, pane: ClaudePane) -> bool:
+        """Whether `pane` is what you're looking at."""
+        return self.is_current and self._active_pane() is pane
+
+    @on(ClaudePane.Asked)
+    def _asked(self, event: ClaudePane.Asked) -> None:
+        """A session wants an answer: put the cursor there, or say so if you're elsewhere."""
+        pane = event.pane
+        if self._watching(pane):
+            pane.attend()
+        else:
+            self.app.notify(
+                f"{pane.heading} is waiting on you in {render.names([self.env])}.",
+                severity="warning",
+                markup=False,
+            )
+
+    @on(TabbedContent.TabActivated)
+    def _arrived(self) -> None:
+        """You've come to a tab: if its session is waiting on you, that's where the cursor goes."""
+        if (pane := self._active_pane()) and self.is_current:
+            pane.attend()
 
     @on(ClaudePane.Turned)
     async def _turned(self, event: ClaudePane.Turned) -> None:
@@ -380,10 +410,12 @@ class DetailsScreen(Screen[None]):
 
     def action_step(self, by: int) -> None:
         tabs = self.query_one(Tabs)
+        self.set_focus(tabs)  # or the cursor, left behind, would bring its tab straight back
         tabs.action_next_tab() if by > 0 else tabs.action_previous_tab()
 
     def action_reply(self) -> None:
-        if pane := self._active_pane():
+        """Put the cursor where the session wants you: its question, or the line you type on."""
+        if (pane := self._active_pane()) and not pane.attend():
             pane.focus_reply()
 
     def action_terminal(self) -> None:

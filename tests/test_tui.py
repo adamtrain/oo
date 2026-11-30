@@ -34,6 +34,7 @@ from oo.projects import EnvClass, Project
 from oo.tui import app as tui
 from oo.tui import clipboard, ops
 from oo.tui.app import EnvTable, FleetScreen, OoApp
+from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
 from oo.tui.library import FillScreen, LibraryScreen
 from oo.tui.modals import ConfirmScreen
@@ -60,7 +61,11 @@ SHELL = 'echo "in $0"; while read line; do [ "$line" = exit ] && exit 0; echo "g
 
 
 class FakeSession:
-    """Stands in for Claude Code in an environment: answers each prompt, when it's let."""
+    """Stands in for Claude Code in an environment: answers each prompt, when it's let.
+
+    A turn that puts something to you waits for the answer before it carries on, as the real
+    thing does: an event of kind `wait` in what it's given to say stands for that.
+    """
 
     def __init__(self, env_id: str, checkout: str = "", hold: bool = False):
         self.env_id = env_id
@@ -72,17 +77,35 @@ class FakeSession:
             self.go.set()
         # What the next turns say, instead of the usual answer.
         self.turns: list[list[headless.Event]] = []
+        self.answered: list[tuple] = []  # each answer oo gave, in order
 
     def send(self, prompt: str):
         self.sent.append(prompt)
         yield headless.Event("started", text="claude-fable-5-2", session="s-1")
         self.go.wait(5)
         if self.turns:
-            yield from self.turns.pop(0)
+            asked = 0
+            for event in self.turns.pop(0):
+                if event.kind == "wait":
+                    deadline = time.monotonic() + 5
+                    while len(self.answered) < asked and time.monotonic() < deadline:
+                        time.sleep(0.005)
+                    continue
+                asked += event.kind in ("ask", "question")
+                yield event
             return
         first = prompt.splitlines()[0]
         yield headless.Event("said", text=f"Looked into: {first}")
         yield headless.Event("done", text=f"Answer to: {first}", cost=0.01, seconds=2.0)
+
+    def allow(self, event) -> None:
+        self.answered.append(("allow", event.request))
+
+    def deny(self, event, why: str = "The user said no.") -> None:
+        self.answered.append(("deny", event.request, why))
+
+    def reply(self, event, answers) -> None:
+        self.answered.append(("reply", event.request, answers))
 
     def stop(self) -> None:
         self.stopped = True
@@ -222,7 +245,7 @@ def drive(scenario: Callable[[Pilot], Awaitable[None]], size: tuple[int, int] = 
 
 
 def rows(pilot: Pilot) -> list[list[str]]:
-    table = pilot.app.screen.query_one(EnvTable)
+    table = fleet(pilot).query_one(EnvTable)
     return [[str(cell) for cell in table.get_row_at(i)] for i in range(table.row_count)]
 
 
@@ -924,6 +947,11 @@ def text_of(screen, selector: str) -> str:
     return capture.get()
 
 
+def said_in(pane: ClaudePane) -> str:
+    """What's been said in a session so far."""
+    return said(pane, ".talk")
+
+
 def tab_names(screen: DetailsScreen) -> list[str]:
     return [str(tab.label) for tab in screen.query_one(Tabs).query(Tab).results(Tab)]
 
@@ -1298,6 +1326,233 @@ def test_a_task_can_hand_its_agents_answers_to_one_more_session(library, world, 
         assert world.sessions[3].sent[1] == "thanks"
 
     drive(scenario)
+
+
+def ask(request: str, command: str, rule: str = "") -> headless.Event:
+    """Claude Code wanting your say-so to run `command`, suggesting `rule` to stop it asking."""
+    always = (f'[["Bash", "{rule}"]]', f"Bash({rule})") if rule else None
+    about = {"input": {"command": command}, "tool_use_id": f"t-{request}", "always": always}
+    return headless.Event("ask", text=command, name="Bash", request=request, data=about)
+
+
+WAIT = headless.Event("wait")
+DONE = headless.Event("done", text="Pushed.", cost=0.01, seconds=3.0)
+COLOUR = {
+    "question": "Which colour?",
+    "header": "Colour",
+    "multiSelect": False,
+    "options": [{"label": "Red", "description": "warm"}, {"label": "Blue", "description": "cool"}],
+}
+FRUIT = {
+    "question": "Which fruits?",
+    "header": "Fruit",
+    "multiSelect": True,
+    "options": [{"label": "Apple"}, {"label": "Pear"}, {"label": "Plum"}],
+}
+
+
+async def session_asking(pilot: Pilot, world: World, *turn: headless.Event) -> ClaudePane:
+    """Open a session whose first turn says `turn`, and wait for it to put something to you."""
+    screen = await open_details(pilot)
+    await pilot.press("n")
+    await until(pilot, lambda: screen.panes, "the session")
+    world.sessions[0].turns = [list(turn)]
+    await pilot.press(*"Push it", "enter")
+    [pane] = screen.panes
+    await until(pilot, lambda: pane.waiting, "Claude to ask")
+    await pilot.pause()
+    return pane
+
+
+def asking(pane: ClaudePane) -> str:
+    """What the pane is putting to you, as it reads."""
+    console = Console(width=200, color_system=None)
+    with console.capture() as capture:
+        for static in pane.query(".asking Static").results(Static):
+            console.print(static.content)
+    return capture.get()
+
+
+def test_claude_asks_before_using_a_tool_and_y_lets_it(world):
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, ask("r-1", "git push origin HEAD"), WAIT, DONE)
+        screen = pilot.app.screen
+        assert isinstance(screen, DetailsScreen)
+        said = asking(pane)
+        assert "Claude wants to use Bash" in said and "git push origin HEAD" in said
+        assert "y allow" in said and "d deny" in said and "always" not in said
+        assert tab_names(screen) == ["Overview", "? Claude 1"]
+        assert screen.waiting == 1
+        # The cursor is on the question, so the answer is one key.
+        await pilot.press("y")
+        await answered(pilot, pane)
+        assert world.sessions[0].answered == [("allow", "r-1")]
+        assert "allowed Bash: git push origin HEAD" in said_in(pane)
+        assert not pane.waiting and asking(pane) == ""
+        assert tab_names(screen) == ["Overview", "Claude 1"]
+
+    drive(scenario)
+
+
+def test_d_turns_a_tool_down(world):
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, ask("r-1", "rm -rf build"), WAIT, DONE)
+        await pilot.press("d")
+        await answered(pilot, pane)
+        assert world.sessions[0].answered == [("deny", "r-1", "The user said no.")]
+        assert "denied Bash: rm -rf build" in said_in(pane)
+
+    drive(scenario)
+
+
+def test_a_allows_the_likes_of_it_for_the_rest_of_the_session(world):
+    turn = [
+        ask("r-1", "git push origin HEAD", "git push:*"),
+        WAIT,
+        ask("r-2", "git push --tags", "git push:*"),
+        ask("r-3", "rm -rf build", "rm:*"),
+        WAIT,
+        DONE,
+    ]
+
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, *turn)
+        assert "a always allow Bash(git push:*)" in asking(pane)
+        await pilot.press("a")
+        # The second push goes through unasked. The rm is another matter.
+        await until(pilot, lambda: len(world.sessions[0].answered) == 2, "the second push")
+        await until(pilot, lambda: "rm -rf build" in asking(pane), "the next question")
+        assert world.sessions[0].answered == [("allow", "r-1"), ("allow", "r-2")]
+        assert "allowed, as always: Bash(git push:*)" in said_in(pane)
+        await pilot.press("d")
+        await answered(pilot, pane)
+        assert world.sessions[0].answered[2] == ("deny", "r-3", "The user said no.")
+
+    drive(scenario)
+
+
+def test_requests_that_come_together_are_asked_one_at_a_time(world):
+    turn = [ask("r-1", "make lint"), ask("r-2", "make test"), WAIT, DONE]
+
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, *turn)
+        await until(pilot, lambda: len(pane.waiting) == 2, "both")
+        assert "make lint" in asking(pane) and "make test" not in asking(pane)
+        await pilot.press("y")
+        await until(pilot, lambda: "make test" in asking(pane), "the second")
+        await pilot.press("d")
+        await answered(pilot, pane)
+        assert world.sessions[0].answered == [
+            ("allow", "r-1"),
+            ("deny", "r-2", "The user said no."),
+        ]
+
+    drive(scenario)
+
+
+def test_claudes_questions_are_answered_from_their_choices(world):
+    question = headless.Event(
+        "question",
+        request="q-1",
+        data={"input": {"questions": [COLOUR, FRUIT]}, "tool_use_id": "t"},
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, question, WAIT, DONE)
+        screen = pilot.app.screen
+        assert isinstance(screen, DetailsScreen)
+        said = asking(pane)
+        assert "Colour" in said and "1 of 2" in said and "Which colour?" in said
+        choices = pane.query_one(".choices", OptionList)
+        assert pilot.app.focused is choices
+        assert "Red  warm" in str(choices.get_option_at_index(0).prompt)
+        # One choice: Enter on it answers, and the next question comes up.
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        assert "Which fruits?" in asking(pane) and "2 of 2" in asking(pane)
+        # Several: Enter ticks, something of your own can be added, and Done moves on.
+        await pilot.press("enter", "down", "down", "enter")
+        await pilot.pause()
+        assert str(choices.get_option_at_index(0).prompt).startswith("[x] Apple")
+        assert str(choices.get_option_at_index(1).prompt).startswith("[ ] Pear")
+        await pilot.press("down", "enter")  # Something else…
+        await pilot.pause()
+        await pilot.press(*"Fig", "enter")
+        await pilot.pause()
+        await pilot.press("end", "enter")  # Done
+        await answered(pilot, pane)
+        assert world.sessions[0].answered == [
+            ("reply", "q-1", {"Which colour?": "Blue", "Which fruits?": "Apple, Plum, Fig"})
+        ]
+        talk = said_in(pane)
+        assert "? Which colour?  Blue" in talk and "? Which fruits?  Apple, Plum, Fig" in talk
+
+    drive(scenario)
+
+
+def test_a_question_can_be_left_unanswered(world):
+    question = headless.Event(
+        "question", request="q-1", data={"input": {"questions": [COLOUR]}, "tool_use_id": "t"}
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        pane = await session_asking(pilot, world, question, WAIT, DONE)
+        await pilot.press("escape")
+        await answered(pilot, pane)
+        # Escape was the question's, so you're still looking at the session.
+        assert isinstance(pilot.app.screen, DetailsScreen)
+        assert world.sessions[0].answered == [("deny", "q-1", "The user chose not to answer.")]
+        assert "left Claude's question unanswered" in said_in(pane)
+
+    drive(scenario)
+
+
+def test_a_session_waiting_on_you_shows_in_the_list_and_takes_the_cursor_when_you_return(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.press("n")
+        await until(pilot, lambda: screen.panes, "the session")
+        world.hold = True
+        world.sessions[0].go.clear()
+        world.sessions[0].turns = [[ask("r-1", "git push"), WAIT, DONE]]
+        await pilot.press(*"Push it", "enter")
+        [pane] = screen.panes
+        await until(pilot, lambda: pane.busy, "it to start")
+        await pilot.press("escape", "escape")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
+        world.sessions[0].go.set()
+        await until(pilot, lambda: pane.waiting, "Claude to ask")
+        await pilot.pause()
+        assert rows(pilot)[0][0] == "▲" and rows(pilot)[0][-1] == "Claude needs you"
+        assert "to look at" in pilot.app.sub_title
+        # Back in the close-up, y is all it takes.
+        assert await open_details(pilot) is screen
+        await pilot.press("y")
+        await answered(pilot, pane)
+        assert world.sessions[0].answered == [("allow", "r-1")]
+        assert rows(pilot)[0][0] == ""
+
+    drive(scenario)
+
+
+def test_what_a_tool_would_do_is_spelled_out():
+    def reads(tool: str, asked: dict) -> str:
+        return describe(tool, asked).plain
+
+    assert reads("Bash", {"command": "git push\ngit status"}) == (
+        "Claude wants to use Bash\n  git push\n  git status"
+    )
+    edit = reads("Edit", {"file_path": "a.py", "old_string": "one", "new_string": "two\nthree"})
+    assert edit == "Claude wants to use Edit\n  a.py\n  - one\n  + two\n  + three"
+    written = reads(
+        "Write", {"file_path": "b.py", "content": "\n".join(f"l{i}" for i in range(12))}
+    )
+    assert written.startswith("Claude wants to use Write\n  b.py\n  + l0")
+    assert written.endswith("and 4 more lines")
+    assert reads("WebFetch", {"url": "https://example.com", "prompt": "x"}) == (
+        "Claude wants to use WebFetch\n  https://example.com"
+    )
+    assert '"depth": 2' in reads("Odd", {"depth": 2})
 
 
 def test_ssh_and_the_library_open_from_the_close_up_too(library, world):

@@ -343,7 +343,11 @@ class FleetScreen(Screen[None]):
         headings, rows = render.env_cells(self.envs, branch_prefix(), github=self.github)
         headings = ["flag", *headings, "Attention"]
         rows = [
-            [Text(FLAG if flags else "", style=render.AMBER), *row, self._attention(env, flags)]
+            [
+                Text(FLAG if flags or self._waiting(env) else "", style=render.AMBER),
+                *row,
+                self._attention(env, flags),
+            ]
             for env, flags, row in zip(self.envs, flagged, rows, strict=True)
         ]
         # Each column is as wide as its widest cell, with a space either side. In a pane too
@@ -375,7 +379,8 @@ class FleetScreen(Screen[None]):
             self._shown = ids
             if chosen and chosen.id in ids:
                 table.move_cursor(row=ids.index(chosen.id))
-        self._title(sum(1 for flags in flagged if flags))
+        wanted = zip(self.envs, flagged, strict=True)
+        self._title(sum(1 for env, flags in wanted if flags or self._waiting(env)))
         self.describe()
 
     def _attention(self, env: Env, flags: list[attention.Flag]) -> Text:
@@ -385,11 +390,18 @@ class FleetScreen(Screen[None]):
             parts.append(sessions)
         return Text(", ").join(parts)
 
+    def _waiting(self, env: Env) -> int:
+        """How many Claude Code sessions in `env` are waiting on an answer from you."""
+        details = self.oo.details.get(env.id)
+        return details.waiting if details else 0
+
     def _sessions(self, env: Env) -> Text | None:
         """What the Claude Code sessions oo is running in `env` are up to, if it has any."""
         details = self.oo.details.get(env.id)
         if details is None or not details.panes:
             return None
+        if details.waiting:
+            return Text("Claude needs you", style=render.AMBER)
         if working := details.working:
             return Text(f"{working} Claude working", style=render.ACCENT)
         if any(pane.turns for pane in details.panes):
