@@ -66,7 +66,8 @@ class LibraryScreen(ModalScreen[Chosen | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box wide"):
-            yield Label(f"Library in {_tilde(self.folder)}", classes="title", markup=False)
+            target = f" · for {self.where}" if self.where else ""
+            yield Label(f"Library{target}", classes="title", markup=False)
             if not self.found:
                 yield Static(
                     "Nothing there yet. Put .md or .txt files in that folder, one prompt in each. "
@@ -86,7 +87,11 @@ class LibraryScreen(ModalScreen[Chosen | None]):
                 yield OptionList(id="names")
                 with VerticalScroll(id="preview"):
                     yield Static("", id="body")
-            yield Static("↑↓ to choose · Enter to use it · Esc to close", classes="hint")
+            yield Static(
+                f"↑↓ to choose · Enter to use it · Esc to close · kept in {_tilde(self.folder)}",
+                classes="hint",
+                markup=False,
+            )
 
     def on_mount(self) -> None:
         if self.found:
@@ -109,7 +114,8 @@ class LibraryScreen(ModalScreen[Chosen | None]):
         if names.option_count:
             names.highlighted = 0
         else:
-            self.query_one("#body", Static).update("")
+            nothing = Text(f'Nothing in {_tilde(self.folder)} matches "{typed}".', render.FAINT)
+            self.query_one("#body", Static).update(nothing)
 
     def _highlighted(self) -> Prompt | None:
         option = self.query_one("#names", OptionList).highlighted_option

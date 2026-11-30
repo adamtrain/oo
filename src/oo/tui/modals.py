@@ -9,7 +9,7 @@ from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
-from textual.containers import Horizontal, Vertical
+from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
@@ -45,7 +45,7 @@ class ConfirmScreen(ModalScreen[bool]):
         return "Y" if self.caution else "y"
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="box"):
+        with Vertical(classes="box fit"):
             yield Label(self.question, classes="title", markup=False)
             if self.caution:
                 yield Label(self.caution, classes="caution", markup=False)
@@ -193,4 +193,25 @@ class NameScreen(ModalScreen[str | None]):
         self.dismiss(event.value.strip() or None)
 
     def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class LogScreen(ModalScreen[None]):
+    """Everything oo has said it did since it opened, oldest first. Any key puts it away."""
+
+    def __init__(self, history: list[str]):
+        super().__init__()
+        self.history = history
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(classes="box wide", can_focus=False):
+            yield Label("What oo has done", classes="title")
+            said = "\n".join(self.history) or "Nothing yet."
+            yield Static(Text(said), id="history")
+            yield Static("Any key closes this.", classes="hint")
+
+    def on_mount(self) -> None:
+        self.query_one(VerticalScroll).scroll_end(animate=False)
+
+    def on_key(self) -> None:
         self.dismiss(None)

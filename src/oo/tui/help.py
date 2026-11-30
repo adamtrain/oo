@@ -40,7 +40,12 @@ SECTIONS = {
         ),
         (
             "Everything else",
-            (("n", "Create an environment"), ("r", "Ask Ona and GitHub again now"), *ALWAYS),
+            (
+                ("n", "Create an environment"),
+                ("r", "Ask Ona and GitHub again now"),
+                ("L", "Everything oo has done since it opened"),
+                *ALWAYS,
+            ),
         ),
     ),
     "details": (

@@ -44,7 +44,7 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
 
     def compose(self) -> ComposeResult:
         prefix = branch_prefix()
-        with VerticalScroll(classes="box", can_focus=False):
+        with VerticalScroll(classes="box form", can_focus=False):
             yield Label("New environment", classes="title")
             with Horizontal(classes="row"):
                 yield Label("Project", classes="name")

@@ -199,11 +199,13 @@ And these don't need one:
 | --- | --- |
 | `n` | Create an environment, from a form with `oo new`'s options set to what you used last. You stay in the list while it's made. |
 | `r` | Ask Ona and GitHub again right now |
+| `L` | Show everything oo has done since it opened |
 | `,` | Open the [settings](#settings) |
 | `q` | Quit. Claude Code sessions carry on in their environments. |
 
-Under the list is more about the environment the cursor is on. Under that is a log of what oo
-has done, where most lines end with the command that does the same thing.
+Under the list is more about the environment the cursor is on, and under that the last thing
+oo did, or what it's doing now. `L` shows everything it has done since it opened, where most
+lines end with the command that does the same thing.
 
 **oo asks before anything is lost.** Deleting an environment, stopping one that has Claude
 Code sessions going, ending a session and quitting while agents are at work all ask first,

@@ -19,7 +19,8 @@ from textual.binding import Binding, BindingType
 from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
-from textual.widgets import DataTable, Header, RichLog, Static
+from textual.theme import Theme
+from textual.widgets import DataTable, Static
 
 from .. import attention, github, ona, prompts, render, tmux
 from ..buildkite import Keeper, Kept
@@ -32,7 +33,7 @@ from . import clipboard, ops, pr
 from .details import DetailsScreen
 from .help import HelpScreen
 from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
-from .modals import ConfirmScreen, GroupScreen, NameScreen, SettingsScreen
+from .modals import ConfirmScreen, GroupScreen, LogScreen, NameScreen, SettingsScreen
 from .new import NewScreen
 from .terminal import TerminalScreen
 
@@ -106,6 +107,7 @@ class FleetScreen(Screen[None]):
         Binding("g", "group", show=False),
         Binding("comma", "settings", show=False),
         Binding("question_mark", "help", show=False),
+        Binding("L", "log", show=False),
         Binding("r", "reload", show=False),
         Binding("q", "leave", show=False),
     ]
@@ -135,20 +137,26 @@ class FleetScreen(Screen[None]):
         self._headings: list[str] = []
         self._shown: list[str] = []  # the IDs in the table, top to bottom
         self._bk_warned: set[str] = set()
+        # Everything oo has said it did, a line each, oldest first. The last shows under the
+        # list, and L shows the lot.
+        self.history: list[str] = []
+        self._latest: Text | None = None
+        self._working: Text | None = None
         self._deleting: set[str] = set()  # the environments you've had oo delete, till they go
 
     def compose(self) -> ComposeResult:
-        yield Header(icon="")
+        yield Static("", id="strip")
         yield EnvTable(id="envs", cursor_type="row")
         yield Static("", id="detail")
-        yield Static("", id="working")
-        yield RichLog(id="log", wrap=True, markup=False, max_lines=500)
+        yield Static("", id="latest")
         yield Static(
             Text.assemble(
                 ("?", "bold"),
                 (" keys  ·  ", render.FAINT),
                 ("enter", "bold"),
-                (" details", render.FAINT),
+                (" details  ·  ", render.FAINT),
+                ("L", "bold"),
+                (" log", render.FAINT),
             ),
             id="hints",
         )
@@ -445,6 +453,9 @@ class FleetScreen(Screen[None]):
         flagged = {e.id: attention.flags(e, self._status(e), now) for e in envs}
         headings, cells = render.env_cells(envs, branch_prefix(), github=self.github)
         headings, cells = self._with_reviews(envs, headings, cells)
+        if "Changes" in headings:
+            at = headings.index("Changes")
+            cells = [[*row[:at], Text(row[at].plain), *row[at + 1 :]] for row in cells]
         headings = ["flag", *headings, "Attention"]
         by_id = {
             env.id: [
@@ -580,6 +591,12 @@ class FleetScreen(Screen[None]):
             "Ona isn't answering" if self._problem else "",
         ]
         self.app.sub_title = " · ".join(part for part in parts if part)
+        strip = Text.assemble((" oo", f"bold {render.ACCENT}"))
+        for part in (part for part in parts if part):
+            wants = "to look at" in part or "answering" in part
+            strip.append("  ·  " if strip.plain != " oo" else "   ", style=render.FAINT)
+            strip.append(f"{FLAG} {part}" if wants else part, style=render.AMBER if wants else "")
+        self.query_one("#strip", Static).update(strip)
 
     @on(DataTable.RowHighlighted)
     def describe(self) -> None:
@@ -614,15 +631,23 @@ class FleetScreen(Screen[None]):
         detail.update(Text("\n").join(lines))
 
     def show_working(self, message: str, seconds: float | None = None) -> None:
-        self.query_one("#working", Static).update(
-            render.working(message, seconds) if message else ""
-        )
+        """Say what's under way, in place of the last thing done, for as long as it is."""
+        self._working = render.working(message, seconds) if message else None
+        self._show_latest()
 
     def log_line(self, line: Text, detail: str | None = None) -> None:
-        log = self.query_one("#log", RichLog)
-        log.write(line)
+        """Add to what oo has done. The newest line is what shows under the list."""
+        self.history.append(line.plain)
         if detail:
-            log.write(Text(f"  {detail}", style=render.FAINT))
+            self.history.append(f"  {detail}")
+        self._latest = line
+        self._show_latest()
+
+    def _show_latest(self) -> None:
+        self.query_one("#latest", Static).update(self._working or self._latest or "")
+
+    def action_log(self) -> None:
+        self.app.push_screen(LogScreen(self.history))
 
     def toast(self, message: str, severity: SeverityLevel = "information", title: str = "") -> None:
         self.app.notify(message, title=title, severity=severity, markup=False)
@@ -928,25 +953,38 @@ class OoApp(App[None]):
     TITLE = "oo"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
+    #strip { height: 1; background: $panel; }
     #envs { height: 1fr; }
     #detail { height: auto; max-height: 7; padding: 0 1; border-top: solid $panel; }
-    #working { height: 1; padding: 0 1; }
-    #log { height: 7; padding: 0 1; border-top: solid $panel; }
+    #latest { height: 1; padding: 0 1; }
     #hints { height: 1; padding: 0 1; }
-    .keys { color: $text-muted; margin-top: 1; }
-    .note { color: $text-muted; }
-    .box.help { width: 84; }
-    .box.help .section { margin-top: 1; }
+
+    /* One family of lines: light rules and round corners, and nothing drawn in blocks. */
+    Button { border: none; height: 1; min-width: 0; padding: 0 2; background: $panel; }
+    Button.-primary { background: $primary; color: $background; }
+    Button:focus { text-style: bold reverse; }
+    OptionList, OptionList:focus { border: none; background: transparent; }
+    Checkbox > .toggle--button { color: $panel; background: $panel; }
+    Checkbox.-on > .toggle--button { color: $success; background: $panel; }
+    SettingsScreen Checkbox { margin-top: 1; }
 
     ModalScreen { align: center middle; }
     .box {
-        width: 72; max-width: 95%; height: auto; max-height: 95%;
+        width: 64; max-width: 95%; height: auto; max-height: 95%;
         padding: 1 2; border: round $primary; background: $surface;
     }
+    .box.fit { width: auto; min-width: 40; max-width: 76; }
+    .box.form { width: 78; }
     .box.wide { width: 110; height: 90%; }
+    .box.help { width: 84; }
+    .box.help .section { margin-top: 1; }
+    .box.terminal { width: 96%; height: 96%; padding: 0 1; }
+    .box.terminal #bar { height: 1; color: $text-muted; }
     .title { text-style: bold; margin-bottom: 1; }
     .caution { color: $warning; margin-bottom: 1; }
+    .note { color: $text-muted; }
     .hint { color: $text-muted; margin-top: 1; }
+    .keys { color: $text-muted; margin-top: 1; }
     .row { height: auto; margin-bottom: 1; }
     .row .name { width: 10; color: $text-muted; }
     .row Input, .row Select { width: 1fr; }
@@ -957,9 +995,6 @@ class OoApp(App[None]):
     #names { width: 2fr; height: 100%; }
     #preview { width: 3fr; height: 1fr; padding: 0 1; border-left: solid $panel; }
     FillScreen #preview { border-left: none; border-top: solid $panel; margin-top: 1; }
-
-    .box.terminal { width: 96%; height: 96%; padding: 0 1; }
-    .box.terminal #bar { height: 1; color: $text-muted; }
 
     DetailsScreen #head { height: 1; padding: 0 1; background: $panel; }
     DetailsScreen KeptTab Terminal { height: 1fr; }
@@ -974,6 +1009,20 @@ class OoApp(App[None]):
 
     def __init__(self) -> None:
         super().__init__()
+        # oo's own colours, for the frames and buttons as well as what's in them.
+        self.register_theme(
+            Theme(
+                name="oo",
+                primary=render.ACCENT,
+                secondary=render.PURPLE,
+                accent=render.ACCENT,
+                warning=render.AMBER,
+                error=render.ERROR,
+                success=render.GREEN,
+                dark=True,
+            )
+        )
+        self.theme = "oo"
         # The SSH session open on each environment, by its ID, hidden or not.
         self.terminals: dict[str, TerminalScreen] = {}
         # The close-up of each environment you've opened, with the sessions running in it.

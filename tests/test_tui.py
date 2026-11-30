@@ -308,7 +308,8 @@ def chosen(pilot: Pilot) -> str:
 
 
 def logged(pilot: Pilot) -> str:
-    return said(fleet(pilot), "#log")
+    """Everything oo has said it did, a line each."""
+    return "\n".join(fleet(pilot).history)
 
 
 def said(screen, log: str) -> str:
