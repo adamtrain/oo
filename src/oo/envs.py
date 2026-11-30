@@ -142,6 +142,25 @@ def sort_envs(envs: list[Env]) -> list[Env]:
     return sorted(envs, key=key)
 
 
+def by_branch(envs: list[Env]) -> list[Env]:
+    """In order of branch, A to Z, whatever each is doing: where to look for one stays put.
+
+    Numbers in a branch count as numbers, so `fde-9` comes before `fde-10`. Environments on
+    the same branch go oldest first.
+    """
+
+    def key(env: Env) -> tuple[list[tuple[int, int, str]], float, str]:
+        called = (env.branch or env.name or env.id).lower()
+        parts = [
+            (0, int(part), "") if part.isdigit() else (1, 0, part)
+            for part in re.split(r"(\d+)", called)
+            if part
+        ]
+        return parts, env.created.timestamp() if env.created else 0, env.id
+
+    return sorted(envs, key=key)
+
+
 class NoMatch(Exception):
     def __init__(self, query: str):
         super().__init__(query)

@@ -23,7 +23,7 @@ from textual.widgets import DataTable, Footer, Header, RichLog, Static
 from .. import attention, github, ona, prompts, render
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE, BK_TOKEN_VAR
-from ..envs import Env, branch_prefix, sort_envs
+from ..envs import Env, branch_prefix, by_branch
 from ..github import BranchStatus, GitHubError, NoGh
 from ..ona import OnaError
 from . import clipboard, ops
@@ -198,7 +198,7 @@ class FleetScreen(Screen[None]):
     def _load(self) -> None:
         try:
             try:
-                envs = sort_envs(ona.list_envs(timeout=30))
+                envs = by_branch(ona.list_envs(timeout=30))
             except OnaError as e:
                 self.on_ui(self._load_failed, *ops.problem(e))
                 return
@@ -668,6 +668,12 @@ class OoApp(App[None]):
         self.terminals: dict[str, TerminalScreen] = {}
         # The close-up of each environment you've opened, with the sessions running in it.
         self.details: dict[str, DetailsScreen] = {}
+        self.leaving = False  # set once oo has been told to quit
+
+    def exit(self, *args: Any, **kwargs: Any) -> None:
+        # Sessions cut short on the way out still report in. There's nothing to update by then.
+        self.leaving = True
+        super().exit(*args, **kwargs)
 
     def get_default_screen(self) -> Screen:
         return FleetScreen()

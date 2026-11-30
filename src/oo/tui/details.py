@@ -27,7 +27,7 @@ from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
 from ..prompts import Run
-from . import ops
+from . import clipboard, ops
 from .session import ClaudePane
 
 if TYPE_CHECKING:
@@ -55,6 +55,7 @@ class DetailsScreen(Screen[None]):
         Binding("l", "library", "Library"),
         Binding("t", "terminal", "SSH"),
         Binding("g", "regenerate", "Redo summary"),
+        Binding("c", "copy_summary", "Copy summary"),
         Binding("i", "reply", "Reply"),
         Binding("x", "close_tab", "Close tab"),
         Binding("right_square_bracket", "step(1)", "Next tab", key_display="]"),
@@ -256,6 +257,14 @@ class DetailsScreen(Screen[None]):
         else:
             box.update(Markdown(self.summary))
 
+    def action_copy_summary(self) -> None:
+        """Put what Claude wrote about the changes on your clipboard, as it wrote it."""
+        if self.summary:
+            clipboard.copy(self.app, self.summary)
+            self.app.notify("Copied the summary to your clipboard.", markup=False)
+        else:
+            self.app.notify("There's no summary to copy yet.", severity="warning", markup=False)
+
     def action_regenerate(self) -> None:
         self._show(OVERVIEW)
         self.look(again=True)
@@ -330,6 +339,8 @@ class DetailsScreen(Screen[None]):
     @on(ClaudePane.Changed)
     def _relabel(self, event: ClaudePane.Changed) -> None:
         """Show on the session's tab whether it's working, and tell the list."""
+        if getattr(self.app, "leaving", False):
+            return
         pane = event.pane
         mark = "? " if pane.waiting else "◐ " if pane.busy else "✗ " if pane.failed else ""
         tab_pane = next(p for p in self.query(TabPane) if pane in p.query(ClaudePane))

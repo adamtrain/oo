@@ -120,7 +120,7 @@ class World:
             Env.from_json(raw_env("1111-busy", "sam/busy", "running", active=ago(minutes=4))),
             Env.from_json(raw_env("2222-idle", "sam/idle", "running", active=ago(hours=3))),
             Env.from_json(raw_env("3333-work", "sam/work", active=ago(days=2), changed=["a.py"])),
-            Env.from_json(raw_env("4444-done", "sam/done", active=ago(days=9))),
+            Env.from_json(raw_env("4444-done", "sam/wrapped", active=ago(days=9))),
         ]
         self.github = {
             "1111-busy": BranchStatus(pr=PullRequest(7, "open", PR_URL), pushed=True),
@@ -279,9 +279,31 @@ def test_lists_environments_with_what_wants_a_look(world):
             ["", "sam/busy", "● running", "4m ago", "#7 open", "", ""],
             ["▲", "sam/idle", "● running", "3h ago", "", "", "idle 3h"],
             ["▲", "sam/work", "○ stopped", "2d ago", "", "1 uncommitted", "unsaved work"],
-            ["▲", "sam/done", "○ stopped", "9d ago", "#3 merged", "", "merged"],
+            ["▲", "sam/wrapped", "○ stopped", "9d ago", "#3 merged", "", "merged"],
         ]
         assert pilot.app.sub_title == "4 environments · 2 running · 3 to look at"
+
+    drive(scenario)
+
+
+def test_the_list_is_in_order_of_branch_whatever_each_is_doing(world):
+    world.envs = [
+        Env.from_json(raw_env("e-1", "sam/fde-10", "running", active=ago(minutes=1))),
+        Env.from_json(raw_env("e-2", "sam/Zebra", active=ago(days=30))),
+        Env.from_json(raw_env("e-3", "sam/fde-9", active=ago(days=2))),
+        Env.from_json(raw_env("e-4", "main", "running", active=ago(hours=5))),
+        Env.from_json(raw_env("e-5", "sam/apple", "running", active=ago(hours=1))),
+    ]
+
+    async def scenario(pilot: Pilot) -> None:
+        assert [row[1] for row in rows(pilot)] == [
+            "main", "sam/apple", "sam/fde-9", "sam/fde-10", "sam/Zebra",
+        ]  # fmt: skip
+        # One that stops stays where it was.
+        world.envs[0] = Env.from_json(raw_env("e-1", "sam/fde-10", active=ago(minutes=1)))
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert [row[1] for row in rows(pilot)][3] == "sam/fde-10"
 
     drive(scenario)
 
@@ -304,7 +326,10 @@ def test_the_cursor_follows_its_environment_when_the_list_changes(world):
         world.envs.insert(0, Env.from_json(raw_env("0000-new", "sam/new", "running", active=ago())))
         fleet(pilot).reload()
         await settle(pilot)
-        assert rows(pilot)[0][1] == "sam/new"
+        # The new one goes where its name puts it, running or not.
+        assert [row[1] for row in rows(pilot)] == [
+            "sam/busy", "sam/idle", "sam/new", "sam/work", "sam/wrapped",
+        ]  # fmt: skip
         assert chosen(pilot) == "3333-work"
 
     drive(scenario)
@@ -1091,6 +1116,34 @@ def test_says_when_the_environment_has_what_the_remote_doesnt(world):
     drive(scenario)
 
 
+def test_c_copies_what_claude_wrote_about_the_changes(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_details(pilot)
+        await pilot.press("c")
+        assert copied == ["It adds a **billing export**. (take 1)"]
+        # A stopped one has had nothing written about it, so there's nothing to copy.
+        await pilot.press("escape")
+        await pilot.pause()
+        await open_details(pilot, "down", "down")
+        await pilot.press("c")
+        assert len(copied) == 1
+
+    drive(scenario)
+
+
+def test_copying_goes_through_pbcopy_where_there_is_one(monkeypatch):
+    ran: list[tuple[list[str], bytes]] = []
+    monkeypatch.setattr(clipboard.shutil, "which", lambda name: f"/usr/bin/{name}")
+    monkeypatch.setattr(
+        clipboard.subprocess, "run", lambda args, **kwargs: ran.append((args, kwargs["input"]))
+    )
+    clipboard.copy(OoApp(), "It adds two.")
+    assert ran == [(["pbcopy"], b"It adds two.")]
+
+
 def test_a_stopped_environment_goes_by_what_ona_and_github_last_said(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot, "down", "down")
@@ -1263,8 +1316,30 @@ def test_quitting_asks_first_while_claude_is_working(world):
         await pilot.pause()
         assert isinstance(pilot.app.screen, FleetScreen)
         world.sessions[0].go.set()
+        await answered(pilot, *screen.panes)
 
     drive(scenario)
+
+
+def test_quitting_with_claude_mid_turn_leaves_quietly(world):
+    world.hold = True
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.press("n")
+        await until(pilot, lambda: screen.panes, "the session")
+        await pilot.press(*"Fix it", "enter")
+        await until(pilot, lambda: screen.working == 1, "it to start")
+        await pilot.press("escape", "escape")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
+        await pilot.press("q")
+        await pilot.pause()
+        await pilot.press("y")
+        await pilot.pause()
+        assert oo(pilot).leaving
+
+    drive(scenario)
+    assert world.sessions[0].stopped
 
 
 def test_the_close_up_of_a_deleted_environment_is_put_away(world):

@@ -174,7 +174,8 @@ were when it stopped.
 ### The full-screen list
 
 `oo ui` shows the same list, full screen, and keeps it up to date: it asks Ona again every 10
-seconds and GitHub every 60. Nothing in it takes the screen away: SSH, the library and each
+seconds and GitHub every 60. Here the environments are in order of branch, A to Z, so each
+stays where it is when it starts or stops. Nothing in it takes the screen away: SSH, the library and each
 environment's close-up all open over the list, which carries on underneath.
 
 | Key | |
@@ -250,6 +251,7 @@ Every other tab is a Claude Code session in the environment, run by oo:
 | `[` `]` | Go to the previous or next tab |
 | `x` | Close the tab, stopping its session |
 | `g` | Write the summary again |
+| `c` | Copy the summary to your clipboard, with `pbcopy` on a Mac |
 | `t` | SSH into the environment |
 | `Esc` | From a reply line, back to the tabs, where these keys work. From there, back to the list. |
 

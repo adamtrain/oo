@@ -5,7 +5,7 @@ from datetime import UTC, datetime
 import pytest
 from conftest import raw_env
 
-from oo.envs import Ambiguous, Env, NoMatch, branch_prefix, matches, pick, sort_envs
+from oo.envs import Ambiguous, Env, NoMatch, branch_prefix, by_branch, matches, pick, sort_envs
 
 
 def env(*args, **kwargs) -> Env:
@@ -138,3 +138,24 @@ def test_pick_wont_guess_between_environments_on_one_branch():
 def test_sort_puts_running_first_then_recent():
     shuffled = [ENVS[2], ENVS[1], ENVS[0], env("66", "starting-one", "starting")]
     assert ids(sort_envs(shuffled)) == ["11", "66", "22", "33"]
+
+
+def test_by_branch_is_a_to_z_with_numbers_as_numbers():
+    envs = [
+        Env.from_json(raw_env("1", "sam/fde-10", "running")),
+        Env.from_json(raw_env("2", "Sam/alpha")),
+        Env.from_json(raw_env("3", "sam/fde-9", "running")),
+        Env.from_json(raw_env("4", "main")),
+    ]
+    assert [e.branch for e in by_branch(envs)] == ["main", "Sam/alpha", "sam/fde-9", "sam/fde-10"]
+
+
+def test_by_branch_puts_twins_oldest_first_and_goes_by_name_without_a_branch():
+    newer = Env.from_json(raw_env("b", "sam/feat", created="2026-09-02T00:00:00Z"))
+    older = Env.from_json(raw_env("a", "sam/feat", created="2026-09-01T00:00:00Z"))
+    unnamed = Env.from_json(raw_env("c", "(detached)", name="scratch"))
+    assert [e.id for e in by_branch([newer, unnamed, older])] == ["a", "b", "c"]
+    assert [e.id for e in by_branch([unnamed, Env.from_json(raw_env("d", "sam/zed"))])] == [
+        "d",
+        "c",
+    ]
