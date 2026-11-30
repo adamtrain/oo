@@ -24,7 +24,7 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
     assert Settings.load() == Settings(keep_bk=False, follow=True)
     Settings(keep_bk=True, follow=False).save()
     kept = json.loads((folder / "settings.json").read_text())
-    assert kept == {"keep_bk": True, "follow": False}
+    assert kept == {"keep_bk": True, "follow": False, "threads_block": False}
     assert Settings.load() == Settings(keep_bk=True, follow=False)
 
 

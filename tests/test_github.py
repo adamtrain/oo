@@ -106,8 +106,22 @@ def test_no_gh_means_no_lookup(monkeypatch):
         github.lookup([])
 
 
-def counts(**by_state: int) -> list[dict]:
-    return [{"state": state, "count": count} for state, count in by_state.items()]
+def run(name: str, conclusion: str | None, run_id: int = 0, workflow: str = "ci") -> dict:
+    """One run of a check, as GitHub sends it. Later runs have higher IDs."""
+    return {
+        "__typename": "CheckRun",
+        "name": name,
+        "status": "COMPLETED" if conclusion else "IN_PROGRESS",
+        "conclusion": conclusion,
+        "databaseId": run_id,
+        "checkSuite": {"workflowRun": {"event": "pull_request", "workflow": {"name": workflow}}},
+    }
+
+
+def checked(*contexts: dict) -> dict:
+    """A pull request's latest commit, with these checks on it."""
+    rollup = {"state": "FAILURE", "contexts": {"nodes": list(contexts)}}
+    return {"commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}}
 
 
 MORE = {
@@ -128,21 +142,15 @@ MORE = {
         ]
     },
     "reviewThreads": {"nodes": [{"isResolved": True}, {"isResolved": False}]},
-    "commits": {
-        "nodes": [
-            {
-                "commit": {
-                    "statusCheckRollup": {
-                        "state": "FAILURE",
-                        "contexts": {
-                            "checkRunCountsByState": counts(SUCCESS=20, SKIPPED=17, CANCELLED=2),
-                            "statusContextCountsByState": counts(FAILURE=1, PENDING=3, SUCCESS=5),
-                        },
-                    }
-                }
-            }
-        ]
-    },
+    **checked(
+        run("unit", "SUCCESS"),
+        run("lint", None),
+        run("docs", "SKIPPED"),
+        # Run again after it was cancelled: only the later run says how things stand.
+        run("labels", "CANCELLED", 1),
+        run("labels", "SUCCESS", 2),
+        {"__typename": "StatusContext", "context": "buildkite/web", "state": "FAILURE"},
+    ),
 }
 
 
@@ -150,8 +158,8 @@ def test_a_pull_request_asked_about_in_full_comes_with_its_checks_and_reviews():
     pr = PullRequest.from_json(MORE)
     assert (pr.title, pr.conflicts, pr.comments) == ("Add the export", True, 4)
     assert pr.updated == datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
-    assert pr.checks == github.Checks("failing", passed=25, failed=3, running=3, skipped=17)
-    assert pr.checks.total == 31  # the skipped ones don't count
+    assert pr.checks == github.Checks("failing", passed=2, failed=1, running=1, skipped=1)
+    assert pr.checks.total == 4  # the skipped ones don't count
     assert pr.reviews == github.Reviews(
         approved=("sam",), changes=("alex",), commented=("someone",), waiting=3, threads=1
     )
@@ -182,12 +190,12 @@ def test_an_approval_goes_stale_once_work_is_pushed_after_it():
     first, work = commit("aaa", "2026-09-30T09:00:00Z"), commit("bbb", "2026-09-30T11:00:00Z")
     merge = commit("ccc", "2026-09-30T11:30:00Z", generated=True)
     current = approved_at("aaa", first)
-    assert current.state == "approved" and current.reviews.approved == ("sam",)
+    assert current.state == "approved" and current.reviews == github.Reviews(approved=("sam",))
     # GitHub bringing the branch up to date isn't work, and leaves the approval standing.
     assert approved_at("aaa", first, merge).state == "approved"
     stale = approved_at("aaa", first, merge, work)
     assert stale.state == "stale approval" and stale.open and not stale.ready
-    assert stale.reviews.approved == () and stale.reviews.stale == ("sam",)
+    assert stale.reviews == github.Reviews(stale=("sam",))
 
 
 def test_an_approval_of_a_commit_thats_gone_goes_by_when_it_was_given():
@@ -211,15 +219,61 @@ def test_a_pull_request_asked_about_briefly_has_neither():
 
 
 def test_ready_means_approved_passing_and_clear():
-    contexts = {"checkRunCountsByState": counts(SUCCESS=3)}
-    rollup = {"state": "SUCCESS", "contexts": contexts}
-    passing = {"commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}}
+    passing = checked(run("unit", "SUCCESS"))
     approved = {"number": 1, "state": "OPEN", "reviewDecision": "APPROVED", "latestReviews": {}}
     assert PullRequest.from_json({**approved, **passing}).ready
     assert not PullRequest.from_json({**approved, **passing, "mergeable": "CONFLICTING"}).ready
     assert not PullRequest.from_json({**approved}).ready  # nothing known about its checks
+    # A thread nobody has resolved doesn't stop GitHub merging it.
     open_thread = {"reviewThreads": {"nodes": [{"isResolved": False}]}}
-    assert not PullRequest.from_json({**approved, **passing, **open_thread}).ready
+    assert PullRequest.from_json({**approved, **passing, **open_thread}).ready
+
+
+def test_only_the_latest_run_of_each_check_counts():
+    def checks(*contexts: dict) -> github.Checks | None:
+        return PullRequest.from_json({"number": 1, "state": "OPEN", **checked(*contexts)}).checks
+
+    # GitHub calls this failing, for the cancelled runs. The runs that replaced them passed.
+    rerun = [run("tag", "CANCELLED", 1), run("tag", "CANCELLED", 3), run("tag", "SUCCESS", 5)]
+    assert checks(*rerun) == github.Checks("passing", passed=1)
+    assert checks(*reversed(rerun)) == github.Checks("passing", passed=1)
+    assert checks(run("tag", "SUCCESS", 1), run("tag", "FAILURE", 2)) == (
+        github.Checks("failing", failed=1)
+    )
+    # The same name in another workflow is another check.
+    assert checks(run("gate", "SUCCESS", 1, "ci"), run("gate", "FAILURE", 2, "e2e")) == (
+        github.Checks("failing", passed=1, failed=1)
+    )
+    assert checks() == github.Checks()
+
+
+def test_checks_past_the_first_hundred_are_fetched_too(gh):
+    first = checked(run("unit", "FAILURE", 1))
+    rollup = first["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+    rollup["contexts"]["pageInfo"] = {"hasNextPage": True, "endCursor": "abc"}
+    pr = {"number": 12, "state": "OPEN", **first}
+    gh.answer = {"data": {"repository": {"pullRequest": checked(run("unit", "SUCCESS", 2))}}}
+    github._rest_of_checks(("acme", "widgets"), pr)
+    assert gh.calls[0][-8:] == [
+        "-f", "owner=acme", "-f", "name=widgets", "-F", "number=12", "-f", "after=abc",
+    ]  # fmt: skip
+    assert PullRequest.from_json(pr).checks == github.Checks("passing", passed=1)
+
+
+def test_an_ignored_thread_isnt_counted_until_more_is_said_in_it():
+    threads = [
+        {"id": "T1", "isResolved": False, "comments": {"totalCount": 2}},
+        {"id": "T2", "isResolved": False, "comments": {"totalCount": 1}},
+    ]
+    pr = {"number": 1, "state": "OPEN", "latestReviews": {}, "reviewThreads": {"nodes": threads}}
+
+    def unresolved(ignored: dict[str, int]) -> int:
+        reviews = PullRequest.from_json(pr, ignored).reviews
+        return reviews.threads if reviews else -1
+
+    assert unresolved({}) == 2
+    assert unresolved({"T1": 2}) == 1
+    assert unresolved({"T1": 1}) == 2  # someone has replied since it was ignored
 
 
 def test_lookup_asks_for_more_only_when_told_to(gh):
@@ -229,7 +283,7 @@ def test_lookup_asks_for_more_only_when_told_to(gh):
     assert brief is not None and brief.checks is not None  # it reads whatever comes back
     assert "statusCheckRollup" not in " ".join(gh.calls[0])
     github.lookup([env], more=True)
-    assert "checkRunCountsByState" in " ".join(gh.calls[1])
+    assert "databaseId" in " ".join(gh.calls[1])
 
 
 DETAIL = {

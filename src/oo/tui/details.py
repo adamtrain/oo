@@ -26,16 +26,16 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import Static, TabbedContent, TabPane, Tabs
 
-from .. import attention, changes, github, render, ssh, summary, tmux
+from .. import attention, changes, github, render, ssh, store, summary, tmux
 from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
 from ..prompts import Run
-from . import clipboard, footer, ops, pr
+from . import clipboard, footer, links, ops, pr
 from .asking import Permission, Question
 from .help import HelpScreen
 from .kept import KeptTab
-from .modals import ConfirmScreen
+from .modals import ConfirmScreen, ThreadsScreen
 from .session import ClaudePane
 from .terminal import Terminal
 
@@ -73,7 +73,8 @@ class DetailsScreen(Screen[None]):
         Binding("escape", "back", show=False),
         Binding("question_mark", "help", show=False),
         Binding("n", "new_session", show=False),
-        Binding("enter,i", "into", show=False),
+        Binding("enter", "into", show=False),
+        Binding("i", "ignore", show=False),
         Binding("x", "close_tab", show=False),
         Binding("right_square_bracket", "step(1)", show=False),
         Binding("left_square_bracket", "step(-1)", show=False),
@@ -225,6 +226,7 @@ class DetailsScreen(Screen[None]):
                 ("p", "open on GitHub"),
                 ("a", "have Claude address threads") if found and pr.address(found) else None,
                 ("f", "have Claude fix checks") if found and pr.fix(found) else None,
+                ("i", "ignore threads") if found and self._ignorable(found) else None,
                 ("u", "copy link"),
                 ("r", "refresh"),
                 *around,
@@ -279,7 +281,7 @@ class DetailsScreen(Screen[None]):
         """
         env, status = self.env, self.status
         tabs = self.query_one(TabbedContent)
-        acting = any(not flag.good for flag in attention.flags(env, status))
+        acting = any(not flag.good for flag in self.fleet.wants(env, status))
         name = env.branch or env.name or env.id
         tabs.get_tab(OVERVIEW).label = f"{WANTS_YOU if acting else ''}{name} · {env.phase}"
         pull = status.pr if status else None
@@ -298,7 +300,7 @@ class DetailsScreen(Screen[None]):
         self._head()
         flags = [
             Text.assemble(("✓ ", render.GREEN) if flag.good else ("▲ ", render.AMBER), flag.detail)
-            for flag in attention.flags(env, status)
+            for flag in self.fleet.wants(env, status)
         ]
         box = self.query_one("#flags", Static)
         box.display = bool(flags)
@@ -321,7 +323,8 @@ class DetailsScreen(Screen[None]):
         self.query_one("#facts", Static).update(
             Text("\n").join(
                 Text.assemble(
-                    (f"{name:<{across}}", render.FAINT), (value, f"link {link}" if link else "")
+                    (f"{name:<{across}}", render.FAINT),
+                    (value, links.to(link, "underline") if link else ""),
                 )
                 for name, value, link in facts
             )
@@ -444,12 +447,22 @@ class DetailsScreen(Screen[None]):
             self.query_one("#pull-page", Static).update(render.working("Asking GitHub…"))
         if not self._asking_github:
             self._asking_github = True
-            asked = (self.env.repo_url, pull.number)
+            asked = (self.env.repo_url, pull.number, dict(self._ignored))
             threading.Thread(target=self._ask_github, args=asked, daemon=True).start()
 
-    def _ask_github(self, repo_url: str, number: int) -> None:
+    @property
+    def _ignored(self) -> dict[str, int]:
+        """The review threads you've said to ignore, which oo keeps between runs."""
+        return getattr(self.app, "ignored", {})
+
+    @staticmethod
+    def _ignorable(found: github.Detail) -> list[github.Remark]:
+        """Its review threads that could be ignored, or are: the ones that aren't resolved."""
+        return [r for r in found.remarks if r.kind == "thread" and not r.resolved and r.id]
+
+    def _ask_github(self, repo_url: str, number: int, ignored: dict[str, int]) -> None:
         try:
-            found = github.detail(repo_url, number)
+            found = github.detail(repo_url, number, ignored)
         except github.GitHubError as e:
             self._on_ui(self.query_one("#pull-page", Static).update, render.error_line(str(e)))
             return
@@ -459,8 +472,16 @@ class DetailsScreen(Screen[None]):
 
     def _show_pull(self, found: github.Detail) -> None:
         self.pull = found
-        self.query_one("#pull-page", Static).update(pr.page(found, datetime.now(UTC)))
+        blocking = self.fleet.settings.threads_block
+        self.query_one("#pull-page", Static).update(pr.page(found, datetime.now(UTC), blocking))
         self._keys()
+        # A thread that's been resolved, or had more said in it, is no longer one to ignore.
+        current = {thread.id for thread in self._ignorable(found) if thread.ignored}
+        gone = {r.id for r in found.remarks if r.kind == "thread" and r.id} - current
+        if gone & self._ignored.keys():
+            for thread in gone:
+                self._ignored.pop(thread, None)
+            store.save_ignored(self._ignored)
 
     # Sessions: Claude Code itself, a tab each, kept running in the environment.
 
@@ -892,6 +913,30 @@ class DetailsScreen(Screen[None]):
             return
         title = f"{'Threads' if what == 'address' else 'Checks'} on #{self.pull.number}"
         self.start(Run(title, ((title, asked),)))
+
+    def action_ignore(self) -> None:
+        """Choose which of the pull request's unresolved threads to ignore."""
+        threads = self._ignorable(self.pull) if self.pull else []
+        if self.query_one(TabbedContent).active != PULL or self.pull is None:
+            self.app.bell()
+        elif not threads:
+            self.app.notify(f"#{self.pull.number} has no unresolved threads.", severity="warning")
+        else:
+            self.app.push_screen(ThreadsScreen(threads), partial(self._ignore, threads))
+
+    def _ignore(self, threads: list[github.Remark], chosen: set[str] | None) -> None:
+        """Ignore the threads `chosen`, as they stand, and stop ignoring the rest."""
+        if chosen is None or chosen == {thread.id for thread in threads if thread.ignored}:
+            return
+        for thread in threads:
+            if thread.id in chosen:
+                self._ignored[thread.id] = thread.replies + 1  # how much has been said in it
+            else:
+                self._ignored.pop(thread.id, None)
+        store.save_ignored(self._ignored)
+        # Its page and the list both count threads, and both want counting again.
+        self.look_at_pull()
+        self.fleet.action_reload()
 
     def action_settings(self) -> None:
         self.fleet.action_settings()

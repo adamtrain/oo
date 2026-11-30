@@ -70,6 +70,7 @@ SECTIONS = {
             (
                 ("a", "Have Claude Code address the unresolved review threads"),
                 ("f", "Have Claude Code fix the failed checks"),
+                ("i", "Ignore a review thread until more is said in it"),
             ),
         ),
         (

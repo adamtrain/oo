@@ -29,7 +29,7 @@ from ..envs import Env, branch_prefix, by_branch
 from ..github import BranchStatus, GitHubError, NoGh
 from ..ona import OnaError
 from ..store import Groups, Settings
-from . import clipboard, footer, ops, pr
+from . import clipboard, footer, links, ops, pr
 from .details import DetailsScreen
 from .help import HelpScreen
 from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
@@ -269,7 +269,7 @@ class FleetScreen(Screen[None]):
             return
         self._github_asked, self._github_about = time.monotonic(), about
         try:
-            found = github.lookup(envs, more=True)
+            found = github.lookup(envs, more=True, ignored=dict(self.oo.ignored))
         except NoGh:
             self._no_gh = True
             return
@@ -457,7 +457,7 @@ class FleetScreen(Screen[None]):
         now = datetime.now(UTC)
         sections = self.groups.sections(self.envs)
         envs = [env for _, members in sections for env in members]
-        flagged = {e.id: attention.flags(e, self._status(e), now) for e in envs}
+        flagged = {e.id: self.wants(e, self._status(e), now) for e in envs}
         headings, cells = render.env_cells(envs, branch_prefix(), github=self.github)
         headings, cells = self._with_reviews(envs, headings, cells)
         if "Changes" in headings:
@@ -549,9 +549,16 @@ class FleetScreen(Screen[None]):
                 rows.append([*row[: at + 1], Text(""), Text(""), *row[at + 1 :]])
                 continue
             unread = self.oo.unread(env.id, pull)
-            shown = [pr.number(pull, unread), pr.checks(pull), pr.reviews(pull)]
+            blocking = self.settings.threads_block
+            shown = [pr.number(pull, unread), pr.checks(pull), pr.reviews(pull, blocking)]
             rows.append([*row[:at], *shown, *row[at + 1 :]])
         return headings, rows
+
+    def wants(
+        self, env: Env, status: BranchStatus | None, now: datetime | None = None
+    ) -> list[attention.Flag]:
+        """What's worth a look about `env`, going by your settings."""
+        return attention.flags(env, status, now, self.settings.threads_block)
 
     def _wants_you(self, env: Env, flags: list[attention.Flag]) -> bool:
         """Whether `env` gets the flag: there's something for you to do about it."""
@@ -632,7 +639,7 @@ class FleetScreen(Screen[None]):
             )
         ]
         status = self._status(env)
-        for flag in attention.flags(env, status):
+        for flag in self.wants(env, status):
             mark, look = ("✓ ", render.GREEN) if flag.good else (f"{FLAG} ", render.AMBER)
             lines.append(Text.assemble((mark, look), flag.detail))
         if env.changes:
@@ -641,12 +648,15 @@ class FleetScreen(Screen[None]):
             lines.append(Text(f"Uncommitted: {listed}", style=render.FAINT))
         pull = status.pr if status else None
         if pull is not None and pull.title:
-            lines.append(Text.assemble((f"#{pull.number} ", render.FAINT), pull.title))
-            stands = [cell for cell in (pr.checks(pull), pr.reviews(pull)) if cell.plain]
+            number = (f"#{pull.number}", links.to(pull.url, render.FAINT) if pull.url else "")
+            lines.append(Text.assemble(number, " ", pull.title))
+            reviews = pr.reviews(pull, self.settings.threads_block)
+            stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
             if stands:
                 lines.append(Text("  ").join(stands))
         if env.ticket:
-            lines.append(Text(f"Ticket {env.ticket}", style=render.FAINT))
+            ticket = links.to(env.ticket_url, render.FAINT) if env.ticket_url else render.FAINT
+            lines.append(Text.assemble(("Ticket ", render.FAINT), (env.ticket, ticket)))
         detail.update(Text("\n").join(lines))
 
     def _keys(self) -> None:
@@ -885,7 +895,7 @@ class FleetScreen(Screen[None]):
         if not env.ticket:
             self.toast(f"{render.names([env])} isn't named for a ticket.", "warning")
         elif not env.ticket_url:
-            self.toast(f"It's for {env.ticket}. Set $OO_TICKET_URL to have j open tickets.")
+            self.toast(f"It's for {env.ticket}. Set $OO_TICKET_URL to open tickets from oo.")
         else:
             self.app.open_url(env.ticket_url)
             self.log_line(render.success_line(f"Opened {env.ticket}"))
@@ -912,6 +922,8 @@ class FleetScreen(Screen[None]):
                 return
             was, self.settings = self.settings, settings
             settings.save()
+            if self._answered:
+                self.draw()  # what counts as wanting you may have changed
             if settings.keep_bk == was.keep_bk:
                 return
             if settings.keep_bk:
@@ -1091,11 +1103,17 @@ class OoApp(App[None]):
         self.leaving = False  # set once oo has been told to quit
         # When each environment's pull request had last changed, the last time you looked.
         self.pr_seen: dict[str, datetime | None] = store.load_seen()
+        # The review threads you've said to ignore, and how many comments each had then.
+        self.ignored: dict[str, int] = store.load_ignored()
 
     def unread(self, env_id: str, pull: github.PullRequest) -> bool:
         """Whether something has happened on a pull request since you last looked at it."""
         seen = self.pr_seen.get(env_id)
         return pull.open and pull.updated is not None and seen is not None and pull.updated > seen
+
+    def action_visit(self, url: str) -> None:
+        """Open an address that was clicked on."""
+        self.open_url(url)
 
     def exit(self, *args: Any, **kwargs: Any) -> None:
         # Sessions cut short on the way out still report in. There's nothing to update by then.

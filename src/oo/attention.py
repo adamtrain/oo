@@ -38,8 +38,16 @@ def unpushed(env: Env, status: BranchStatus | None) -> str:
     return " and ".join(parts)
 
 
-def flags(env: Env, status: BranchStatus | None, now: datetime | None = None) -> list[Flag]:
-    """What's worth knowing about `env` that its row in the list doesn't already shout."""
+def flags(
+    env: Env,
+    status: BranchStatus | None,
+    now: datetime | None = None,
+    threads_block: bool = False,
+) -> list[Flag]:
+    """What's worth knowing about `env` that its row in the list doesn't already shout.
+
+    Unresolved review threads on its pull request only come into it with `threads_block`.
+    """
     found = []
     work = unpushed(env, status)
     quiet = (now or datetime.now(UTC)) - env.last_active if env.last_active else None
@@ -71,11 +79,14 @@ def flags(env: Env, status: BranchStatus | None, now: datetime | None = None) ->
         )
     elif env.phase == "stopped" and work:
         found.append(Flag("unpushed", "not pushed", f"Stopped with {work}, not yet pushed."))
-    return found + (review(pr) if pr is not None else [])
+    return found + (review(pr, threads_block) if pr is not None else [])
 
 
-def review(pr: PullRequest) -> list[Flag]:
+def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
     """What an open pull request wants of you, going by its checks and reviews.
+
+    Unresolved review threads don't stop GitHub merging it, so they aren't flagged, and
+    don't keep it from being ready, unless `threads_block` says to treat them as if they did.
 
     A draft's failing checks aren't flagged: it's a draft because it isn't finished. Nor are
     those of one in the merge queue, which has its checks in hand.
@@ -106,7 +117,8 @@ def review(pr: PullRequest) -> list[Flag]:
                 "approval no longer counts.",
             )
         )
-    if reviews and reviews.threads:
+    held = threads_block and reviews is not None and reviews.threads > 0
+    if reviews and held:
         count = reviews.threads
         threads = "1 review thread is" if count == 1 else f"{count} review threads are"
         found.append(
@@ -128,7 +140,7 @@ def review(pr: PullRequest) -> list[Flag]:
                 good=True,
             )
         )
-    if pr.ready:
+    if pr.ready and not held:
         found.append(
             Flag(
                 "ready",

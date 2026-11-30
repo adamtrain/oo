@@ -179,7 +179,9 @@ seconds and GitHub every 60. Here the environments are in order of branch, A to 
 stays where it is when it starts or stops. Nothing in it takes the screen away: SSH, the
 library and each environment's details all open over the list, which carries on underneath.
 
-`?` shows every key that works where you are. These act on the environment the cursor is on:
+The bottom line names the keys that do something where you are, most useful first, and `?`
+shows them all. Keys are only ever named there: what's on the screen above says how things
+stand. These act on the environment the cursor is on:
 
 | Key | |
 | --- | --- |
@@ -206,9 +208,11 @@ And these don't need one:
 
 Under the list is more about the environment the cursor is on: what it wants of you, its
 uncommitted files, its pull request's title with how its checks and reviews stand, and its
-ticket. On a screen 165 columns wide or more, that goes beside the list instead, with the
-full height to itself. Under that is the last thing oo did, or what it's doing now. `L` shows everything it has done since it opened, where most
-lines end with the command that does the same thing.
+ticket. Under that is the last thing oo did, or what it's doing now. `L` shows everything it
+has done since it opened, where most lines end with the command that does the same thing.
+
+Anything oo shows that has an address opens it when clicked: a pull request's number or
+link, a check's name, a ticket, and links in what people wrote.
 
 **oo asks before anything is lost.** Deleting an environment, stopping one that has Claude
 Code sessions going, ending a session and quitting while agents are at work all ask first,
@@ -236,15 +240,30 @@ open in a browser to know:
 | Column | |
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. A `•` in front means something has happened on it since you last opened the environment's details, which oo remembers from one run to the next. |
-| **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. |
-| **Review** | `changes: alex`, `approved 2`, `waiting on 4` or `1 commented`, then `2 open` if review threads are unresolved |
+| **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3 of 22` instead: where it is in the queue, and nothing about its checks. |
+| **Review** | `changes: alex`, `approved 2`, `stale approval`, `waiting on 4` or `1 commented`, then `2 open` if review threads are unresolved |
 
-These add to what gets a `▲`: **CI failing** (not on a draft), **changes asked**, **2
-threads** unresolved, and **conflicts** with its base. **ready to merge**, in green, is an
+A check counts as its latest run. One that's run again leaves its earlier runs on the commit,
+often cancelled, and those say nothing about how things stand now.
+
+An approval is **stale** once work has been pushed after it, and isn't counted as an
+approval: `approved 1 · 1 stale` has one that still stands. Commits GitHub makes itself to
+bring the branch up to date with its base don't make an approval stale.
+
+These add to what gets a `▲`: **CI failing** (not on a draft, or in the merge queue),
+**changes asked**, a **stale approval** with no other approval standing, and **conflicts**
+with its base. In green, and not flagged, are **in merge queue** and **ready to merge**: an
 approved pull request that's passing and clear.
 
+Unresolved review threads are counted but don't hold a pull request up, since GitHub merges
+with them open. A [setting](#settings) has them flagged as **2 threads** and kept out of
+**ready to merge**. Either way, a thread that wants no answer can be
+[ignored](#an-environments-details) until more is said in it.
+
 When GitHub next answers, a minute later at most, oo tells you what's new: checks that have
-finished, an approval or a request for changes, and new comments or review threads.
+finished, an approval, one gone stale, a request for changes, going into or coming out of
+the merge queue, and new comments or review threads. While a pull request is in the merge
+queue, GitHub is asked every 30 seconds.
 
 A narrow pane drops columns in this order, so that the list still fits: Attention, Review,
 Active, CI, Changes.
@@ -269,7 +288,8 @@ environments on that project. Ona knows nothing about them.
 
 They're kept in `groups.json` in the same folder as your [library](#the-library), by
 environment ID, so an environment stays in its group when its branch changes. `seen.json`
-beside it holds which pull requests you've looked at.
+beside it holds which pull requests you've looked at, and `ignored.json` the review threads
+you've said to ignore.
 
 #### Settings
 
@@ -283,6 +303,9 @@ beside it holds which pull requests you've looked at.
   all with it. Without `bk` on your machine it does nothing, and the settings say so.
 - **Go to what I start from the library.** On to begin with. On, starting a prompt or task
   takes you to it. Off, you stay where you were, and the list shows it running.
+- **Treat unresolved review threads as blocking.** Off to begin with. Off, a pull request's
+  unresolved threads are only shown. On, they flag it as wanting you, and it isn't called
+  ready to merge until they're resolved.
 
 ### An environment's details
 
@@ -303,30 +326,39 @@ something of you, and is its overview:
   it while `oo ui` is open. Whenever the changes move on, oo has it written again, with the
   last one left up to read meanwhile.
 
+- **Environment:** its repository, branch, folder, ticket, pull request, when it was created
+  and last active, and its ID, a line each.
+
+While you're looking at an environment's details, oo asks again about all of it every
+minute, and every 30 seconds while its pull request is in the merge queue.
+
 An environment with a pull request has a tab for it next, named like `#1234 open ✕` with how
-its checks stand, and holding what its page on GitHub would tell you:
+its checks stand, or `#1234 queued 3 of 22` in the merge queue. It holds what its page on
+GitHub would tell you:
 
 - **Whether it can merge**, and if not, everything that's in the way: a draft, conflicts,
-  failed or running checks, changes asked for, reviews still needed and from whom, unresolved
-  threads, a base that has moved on.
+  failed or running checks, changes asked for, an approval gone stale, reviews still needed
+  and from whom, a base that has moved on. In the merge queue, it says where in the queue.
 - **Checks:** how many failed, are running, passed and were skipped, with the failed and
   running ones named and linked. Passed ones are only counted, since there can be dozens.
+  They're left out altogether once it's in the merge queue.
 - **Reviewers:** each person and team, and whether they've approved, asked for changes,
-  commented or are still being asked.
+  commented or are still being asked. A `stale approval` is one from before the latest work.
 - **Unresolved threads**, each with its file and line and the start of what was said.
 - **Conversation:** every comment, review and thread, oldest first. What a bot wrote is
   only mentioned.
 
-`u` on that tab copies the pull request's link, `p` opens it, and `r` asks GitHub again. Two
-more keys there hand its loose ends to Claude Code, in a new session in the environment:
+`u` on that tab copies the pull request's link, `p` opens it, and `r` asks GitHub again.
+Three more keys there deal with its loose ends:
 
 | Key | |
 | --- | --- |
-| `a` | Have Claude address the unresolved review threads: each one's file, line and what was said go in the prompt |
-| `f` | Have Claude fix the failed checks, starting from their names and links |
+| `a` | Have Claude Code address the unresolved review threads, in a new session in the environment: each one's file, line and what was said go in the prompt |
+| `f` | Have Claude Code fix the failed checks, starting from their names and links |
+| `i` | Choose review threads to ignore. An ignored thread isn't counted, listed as unresolved or handed to Claude, here or in the list, until someone says more in it. It's for the ones that want no answer and shouldn't be resolved either. |
 
-Both tell Claude not to push, and to say what it did. oo itself only reads pull requests: it
-doesn't reply, resolve, approve or merge.
+`a` and `f` tell Claude not to push, and to say what it did. oo itself only reads pull
+requests: it doesn't reply, resolve, approve or merge.
 
 The summary is written by Claude Code on your machine, from the diff git gave in the
 environment, with no tools. It uses the latest Haiku, for speed, unless you set
@@ -572,9 +604,10 @@ Pull requests and push status come from a single GitHub GraphQL query per reposi
 through `gh api`. It asks for each branch's newest pull request and whether each environment's
 latest commit exists on GitHub. If `gh` isn't installed, oo skips that column. If the query
 fails, oo says so and lists everything else. For `oo ui` the same query also asks for each
-pull request's counts of checks by state, its latest reviews and its review threads, which
-stays a small question however many checks there are. The Pull request tab asks once more,
-for the one pull request in full.
+pull request's checks, its latest reviews with the commit each was of, its recent commits,
+its review threads and its place in the merge queue. A pull request with more than a hundred
+check runs is asked about again for the rest. The Pull request tab asks once more, for the
+one pull request in full.
 
 `oo cp` hands the copy to `scp`, using the `<id>.ona.environment` host names that
 `ona environment ssh-config` sets up. It uses scp's original protocol (`-O`) rather than SFTP,

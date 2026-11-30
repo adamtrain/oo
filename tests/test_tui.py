@@ -36,12 +36,19 @@ from oo.ona import OnaError
 from oo.projects import EnvClass, Project
 from oo.tui import app as tui
 from oo.tui import asking, clipboard, ops
+from oo.tui import details as details_module
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
 from oo.tui.kept import KeptTab
 from oo.tui.library import FillScreen, LibraryScreen
-from oo.tui.modals import ConfirmScreen, GroupScreen, NameScreen, SettingsScreen
+from oo.tui.modals import (
+    ConfirmScreen,
+    GroupScreen,
+    NameScreen,
+    SettingsScreen,
+    ThreadsScreen,
+)
 from oo.tui.new import NewScreen
 from oo.tui.session import ClaudePane
 from oo.tui.terminal import Terminal, TerminalScreen, typed
@@ -166,7 +173,7 @@ class World:
         self.asked_github: list[int] = []
         self.ended: list[tuple[str, str]] = []
 
-    def detail(self, repo_url, number):
+    def detail(self, repo_url, number, ignored=None):
         self.asked_github.append(number)
         return self.pull
 
@@ -212,7 +219,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(ona, "list_projects", lambda: [WIDGETS, GADGETS])
     monkeypatch.setattr(ona, "list_classes", lambda: [TOKYO, FRANKFURT])
     monkeypatch.setattr(ona, "quietly", world.quietly)
-    monkeypatch.setattr(github, "lookup", lambda envs, more=False: dict(world.github))
+    monkeypatch.setattr(github, "lookup", lambda envs, more=False, ignored=None: dict(world.github))
     monkeypatch.setattr(github, "detail", world.detail)
     monkeypatch.setattr(ssh, "configured", lambda env_id: True)
     monkeypatch.setattr(
@@ -566,7 +573,7 @@ def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
         ]  # fmt: skip
         busy, idle, work, wrapped = rows(pilot)
         assert busy[4:7] == ["#7", "✕ 1 of 27", "waiting on 4 · 2 open"]
-        assert busy[0] == "▲" and busy[-1] == "CI failing, 2 threads"
+        assert busy[0] == "▲" and busy[-1] == "CI failing"
         # Good news isn't something to act on, so it gets no flag of its own.
         assert idle[4:7] == ["#8", "✓ 27", "approved 1"]
         assert idle[-1] == "idle 3h, ready to merge"
@@ -675,6 +682,91 @@ def test_an_environments_details_have_its_pull_request_in_full(world, monkeypatc
         asked = len(world.asked_github)
         await pilot.press("r")
         await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
+
+    drive(scenario)
+
+
+def test_unresolved_threads_only_flag_a_pull_request_once_you_say_they_block(world):
+    reviewed(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert rows(pilot)[0][-1] == "CI failing"
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        settings.query_one("#threads-block", Checkbox).value = True
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        assert rows(pilot)[0][-1] == "CI failing, 2 threads"
+
+    drive(scenario, size=(140, 40))
+
+
+def test_a_thread_can_be_ignored_until_more_is_said_in_it(world, tmp_path):
+    def pull(*, ignored: bool = False, replies: int = 0) -> github.Detail:
+        thread = github.Remark(
+            "thread", "kim", "FYI only.", where="b.py:2", id="T1", ignored=ignored, replies=replies
+        )
+        return github.Detail(7, "Add the export", PR_URL, "open", remarks=(thread,))
+
+    world.pull = pull()
+    kept = tmp_path / "prompts" / "ignored.json"
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.press("right_square_bracket")
+        assert "Unresolved threads  1" in text_of(screen, "#pull-page")
+        assert "i ignore threads" in keys(screen)
+        await pilot.press("i")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, ThreadsScreen)
+        world.pull = pull(ignored=True)  # what GitHub's answer comes to, once it's ignored
+        asked = len(world.asked_github)
+        await pilot.press("enter", "escape")
+        await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
+        await until(pilot, lambda: screen.pull is world.pull, "its answer")
+        assert json.loads(kept.read_text()) == {"T1": 1}
+        page = text_of(screen, "#pull-page")
+        assert "Unresolved threads" not in page and "b.py:2 · ignored" in page
+        # Someone replies, so it's a thread to answer again, and no longer one to ignore.
+        world.pull = pull(replies=1)
+        await pilot.press("r")
+        await until(pilot, lambda: screen.pull is world.pull, "GitHub's next answer")
+        assert json.loads(kept.read_text()) == {}
+        assert "Unresolved threads  1" in text_of(screen, "#pull-page")
+
+    drive(scenario)
+
+
+def test_in_the_merge_queue_a_pull_request_shows_its_place_not_its_checks(world):
+    failing = github.Checks("failing", passed=26, failed=1)
+    queued = PullRequest(7, "approved", PR_URL, checks=failing, queued=3, queue=22)
+    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        busy = rows(pilot)[0]
+        assert busy[5] == "queued 3 of 22" and busy[0] == "" and busy[-1] == "in merge queue"
+        screen = await open_details(pilot)
+        assert top(screen) == "sam/busy · running  #7 queued 3 of 22"
+
+    drive(scenario, size=(140, 40))
+
+
+def test_an_environments_details_keep_themselves_up_to_date(world, monkeypatch):
+    world.pull = github.Detail(7, "Add the export", PR_URL, "open")
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        asked, looked = len(world.asked_github), len(world.asked_git)
+        await pilot.pause(1.2)
+        assert (len(world.asked_github), len(world.asked_git)) == (asked, looked)
+        # Its time comes round: it asks again without being told to.
+        monkeypatch.setattr(details_module, "EVERY", 0.0)
+        await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
+        await until(pilot, lambda: len(world.asked_git) > looked, "git to be asked again")
 
     drive(scenario)
 
@@ -1212,6 +1304,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
         assert json.loads((tmp_path / "prompts" / "settings.json").read_text()) == {
             "keep_bk": True,
             "follow": True,
+            "threads_block": False,
         }
         # And off again: nothing more is copied anywhere.
         await pilot.press("comma")

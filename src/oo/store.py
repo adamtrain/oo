@@ -19,6 +19,7 @@ from .envs import Env, by_branch
 SETTINGS = "settings.json"
 GROUPS = "groups.json"
 SEEN = "seen.json"
+IGNORED = "ignored.json"
 
 
 def _read(name: str) -> dict[str, Any]:
@@ -56,14 +57,38 @@ class Settings:
     # Whether starting something from the library takes you to it, rather than leaving you
     # where you were while it gets going.
     follow: bool = True
+    # Whether a pull request with unresolved review threads counts as held up by them.
+    # GitHub merges with threads open, so they're only shown unless you say otherwise.
+    threads_block: bool = False
 
     @classmethod
     def load(cls) -> Settings:
         kept = _read(SETTINGS)
-        return cls(keep_bk=kept.get("keep_bk") is True, follow=kept.get("follow") is not False)
+        return cls(
+            keep_bk=kept.get("keep_bk") is True,
+            follow=kept.get("follow") is not False,
+            threads_block=kept.get("threads_block") is True,
+        )
 
     def save(self) -> None:
-        _write(SETTINGS, {"keep_bk": self.keep_bk, "follow": self.follow})
+        kept = {"keep_bk": self.keep_bk, "follow": self.follow}
+        _write(SETTINGS, {**kept, "threads_block": self.threads_block})
+
+
+def load_ignored() -> dict[str, int]:
+    """The review threads you've said to ignore: how many comments each had then, by its ID.
+
+    One with more in it since is no longer ignored.
+    """
+    return {
+        thread: count
+        for thread, count in _read(IGNORED).items()
+        if isinstance(count, int) and not isinstance(count, bool)
+    }
+
+
+def save_ignored(ignored: dict[str, int]) -> None:
+    _write(IGNORED, dict(ignored))
 
 
 def load_seen() -> dict[str, datetime | None]:

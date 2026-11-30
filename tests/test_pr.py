@@ -65,11 +65,13 @@ def test_merging_says_whats_in_the_way():
         reviewers=(Reviewer("alex", "changes requested"), Reviewer("platform", "asked")),
         remarks=(Remark("thread", "alex", "why?", where="a.py:1"),),
     )
-    assert pr.merging(blocked).plain == (
+    assert pr.merging(blocked, threads_block=True).plain == (
         "Not ready to merge: it's a draft; it conflicts with its base; 1 check failed; "
         "1 check is still running; alex asked for changes; a review is needed from platform; "
         "1 thread is unresolved; its base has moved on."
     )
+    # Unless you've said otherwise, an unresolved thread isn't in the way.
+    assert "thread" not in pr.merging(blocked).plain
     assert pr.merging(detail(blocked=True)).plain == (
         "Not ready to merge: GitHub won't merge it yet."
     )
@@ -89,6 +91,19 @@ def test_the_page_leaves_checks_to_the_merge_queue():
     assert "In the merge queue: 2 of 9." in page
     assert "Checks" not in page and "bk" not in page
     assert pr.fix(queued) == ""
+
+
+def test_an_ignored_thread_is_neither_unresolved_nor_handed_to_claude():
+    found = detail(
+        remarks=(
+            Remark("thread", "alex", "Why not reuse?", NOW, "a.py:1", id="T1"),
+            Remark("thread", "kim", "FYI, no action.", NOW, "b.py:2", id="T2", ignored=True),
+        )
+    )
+    page = pr.page(found, NOW).plain
+    assert "Unresolved threads  1\n  alex · just now · a.py:1 · unresolved" in page
+    assert "Conversation  1 said, oldest first\n  kim · just now · b.py:2 · ignored" in page
+    assert "FYI" not in pr.address(found) and "1 unresolved review thread" in pr.address(found)
 
 
 def test_merging_says_when_nothing_is():
@@ -143,7 +158,7 @@ def test_the_page_puts_what_wants_you_first_and_folds_away_the_rest():
         "#12 Add the export\n"
         "open · into main · +335 -53 in 4 files · updated 2h ago\n\n"
         "Not ready to merge: 1 check failed; 1 check is still running; "
-        "a review is needed from platform; 1 thread is unresolved.\n"
+        "a review is needed from platform.\n"
     )
     # Only the checks worth a look are named: the rest are counted.
     assert (

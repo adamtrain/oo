@@ -89,13 +89,23 @@ def test_failing_checks_want_you_unless_its_a_draft():
     assert shorts(pull(checks=Checks("running", running=3))) == []
 
 
-def test_changes_asked_for_open_threads_and_conflicts_each_want_you():
+def test_changes_asked_for_and_conflicts_each_want_you():
     asked = Reviews(changes=("alex", "sam"), threads=2)
     flags = attention.review(pull("changes requested", reviews=asked, conflicts=True))
-    assert [f.short for f in flags] == ["changes asked", "2 threads", "conflicts"]
+    assert [f.short for f in flags] == ["changes asked", "conflicts"]
     assert flags[0].detail == "alex and sam asked for changes on #12."
-    assert flags[1].detail == "2 review threads are unresolved on #12."
-    assert shorts(pull(reviews=Reviews(threads=1))) == ["1 thread"]
+
+
+def test_unresolved_threads_only_hold_it_up_if_you_say_they_do():
+    passing, approved = Checks("passing", passed=3), Reviews(approved=("s",), threads=2)
+    ready = pull("approved", checks=passing, reviews=approved)
+    # GitHub merges with threads open, so they're neither flagged nor in the way.
+    assert shorts(ready) == ["ready to merge"]
+    [flag] = attention.review(ready, threads_block=True)
+    assert (flag.kind, flag.short, flag.good) == ("threads", "2 threads", False)
+    assert flag.detail == "2 review threads are unresolved on #12."
+    [one] = attention.review(pull(reviews=Reviews(threads=1)), threads_block=True)
+    assert one.short == "1 thread"
 
 
 def test_a_pull_request_thats_ready_is_good_news():

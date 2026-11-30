@@ -15,6 +15,7 @@ from textual.widgets import Button, Checkbox, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .. import render
+from ..github import Remark
 from ..store import Settings
 from . import footer
 
@@ -103,6 +104,18 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 classes="hint",
                 markup=False,
             )
+            yield Checkbox(
+                "Treat unresolved review threads as blocking",
+                value=self.settings.threads_block,
+                id="threads-block",
+                compact=True,
+            )
+            yield Static(
+                "Off, a pull request's unresolved threads are only shown. On, they flag it "
+                "as wanting you, and it isn't called ready to merge until they're resolved.",
+                classes="hint",
+                markup=False,
+            )
             with Horizontal(classes="buttons"):
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
@@ -113,12 +126,74 @@ class SettingsScreen(ModalScreen[Settings | None]):
             Settings(
                 keep_bk=self.query_one("#keep-bk", Checkbox).value,
                 follow=self.query_one("#follow", Checkbox).value,
+                threads_block=self.query_one("#threads-block", Checkbox).value,
             )
         )
 
     @on(Button.Pressed, "#cancel")
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+class ThreadsScreen(ModalScreen[set[str] | None]):
+    """A pull request's unresolved review threads, for you to say which to ignore.
+
+    An ignored thread is treated as if it weren't there, until someone says more in it.
+    It's for the ones that want no answer and shouldn't be resolved either. Gives back the
+    IDs of the ones to ignore.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "done", "Done")]
+
+    def __init__(self, threads: list[Remark]):
+        super().__init__()
+        self.threads = threads
+        self.chosen = {thread.id for thread in threads if thread.ignored}
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box wide threads"):
+            yield Label("Review threads to ignore", classes="title")
+            yield Static(
+                "An ignored thread isn't counted or listed as unresolved, until more is "
+                "said in it.",
+                classes="note",
+                markup=False,
+            )
+            yield OptionList(id="threads")
+            yield Static(
+                footer.line([("enter", "ignore it, or stop ignoring it"), ("esc", "done")]),
+                classes="keys",
+            )
+
+    def on_mount(self) -> None:
+        self._put()
+
+    def _put(self, cursor: int = 0) -> None:
+        listed = self.query_one(OptionList)
+        listed.clear_options()
+        for i, thread in enumerate(self.threads):
+            first = next(iter(thread.body.strip().splitlines()), "")
+            listed.add_option(
+                Option(
+                    Text.assemble(
+                        ("ignored  " if thread.id in self.chosen else "         ", render.AMBER),
+                        (thread.where or "general", "bold"),
+                        (f"  {thread.author}  ", render.FAINT),
+                        first[:120],
+                    ),
+                    id=f"thread-{i}",
+                )
+            )
+        listed.highlighted = min(cursor, max(listed.option_count - 1, 0))
+
+    @on(OptionList.OptionSelected)
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        thread = self.threads[event.option_index]
+        self.chosen ^= {thread.id}
+        self._put(event.option_index)
+
+    def action_done(self) -> None:
+        self.dismiss(self.chosen)
 
 
 # What choosing no group at all is called in the list of them.
