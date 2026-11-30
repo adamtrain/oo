@@ -1,0 +1,89 @@
+"""A few lines on what an environment's changes are for, written by Claude Code on this machine."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+import tempfile
+
+from .changes import Changes
+from .envs import Env
+from .github import BranchStatus
+
+# Which model writes summaries. A quick one does: it's reading a diff, not writing code.
+MODEL_VAR = "OO_SUMMARY_MODEL"
+MODEL = "sonnet"
+
+ASK = """\
+Below is what a development environment has changed since its branch left main. Say what the
+changes are for, to the engineer who made them and is coming back after working on other things.
+
+Start with one sentence on what this branch is for. Then at most five short bullets on what
+changed, by area, naming the files or functions that matter. End with a line starting "Left
+to do:" if anything looks unfinished, such as uncommitted work, TODOs or code that can't work
+yet; leave that line out otherwise. Don't walk through the diff, don't use headings, and don't
+add anything before or after. Everything you need is below, so don't go looking for more."""
+
+
+class SummaryError(Exception):
+    def __init__(self, message: str, hint: str | None = None):
+        super().__init__(message)
+        self.hint = hint
+
+
+def prompt(env: Env, changes: Changes, status: BranchStatus | None = None) -> str:
+    """What to ask Claude, with the changes laid out under it."""
+    pr = status.pr if status else None
+    parts = [ASK, f"Branch: {env.branch or env.name or env.id}"]
+    if pr:
+        parts.append(f"Pull request: #{pr.number}, {pr.state}")
+    if changes.commits:
+        parts.append("Commits since main, newest first:\n" + "\n".join(changes.commits))
+    if changes.files:
+        parts.append("Uncommitted, from git status:\n" + "\n".join(changes.files))
+    if changes.stat:
+        parts.append("Files changed:\n" + changes.stat)
+    cut = " (cut short: the whole diff is longer)" if changes.cut else ""
+    parts.append(f"The diff{cut}:\n{changes.diff}")
+    return "\n\n".join(parts)
+
+
+def generate(text: str, timeout: float = 180) -> str:
+    """Have Claude Code answer `text`, with no tools and nothing kept. Raises SummaryError."""
+    claude = shutil.which("claude")
+    if not claude:
+        raise SummaryError(
+            "Claude Code isn't installed on this machine.",
+            hint="Install it and run claude once to log in.",
+        )
+    try:
+        done = subprocess.run(
+            [
+                claude,
+                "-p",
+                "--model",
+                os.environ.get(MODEL_VAR, "").strip() or MODEL,
+                # It only has to read what it's given, so it gets nothing to act with,
+                # nothing extra to load, and no session left behind.
+                "--tools",
+                "",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--no-session-persistence",
+            ],
+            input=text,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            cwd=tempfile.gettempdir(),
+        )
+    except subprocess.TimeoutExpired:
+        raise SummaryError("Claude Code took too long to write a summary.") from None
+    said = done.stdout.strip()
+    if done.returncode or not said:
+        errors = done.stderr.strip().splitlines()
+        raise SummaryError(
+            "Claude Code couldn't write a summary.", hint=said or (errors[-1] if errors else None)
+        )
+    return said

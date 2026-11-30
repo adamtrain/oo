@@ -1,4 +1,7 @@
-"""Your prompt library: a folder of .md and .txt files, some with blanks to fill in each time."""
+"""Your library: a folder of .md and .txt files, each a prompt, or a task for several agents.
+
+Either can have blanks to fill in each time it's used.
+"""
 
 from __future__ import annotations
 
@@ -19,6 +22,12 @@ BLANK = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=\s*([^{}]*?)\s*)?\}\
 # A file can open with a few `key: value` lines between two lines of dashes.
 FRONT_MATTER = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
 HEADING = re.compile(r"^#\s+(.+?)\s*#*\s*$", re.MULTILINE)
+# What makes a file a task: a `## agent: name` heading over each agent's prompt, with `x3` after
+# the name for three of them, and perhaps a `## then` over what to do with their answers.
+SECTION = re.compile(r"^##[ \t]+(?:agent[ \t]*:[ \t]*(.*?)|(then))[ \t]*$", re.I | re.MULTILINE)
+COPIES = re.compile(r"^(.*?)\s+x\s*(\d+)$", re.I)
+# More agents than this from one heading is surely a slip of the keyboard.
+MAX_COPIES = 20
 
 
 def folder() -> Path:
@@ -36,12 +45,48 @@ class Blank:
 
 
 @dataclass(frozen=True, slots=True)
+class Agent:
+    """One agent in a task: what to call it, what to ask it, and how many of it to run."""
+
+    name: str
+    body: str
+    copies: int = 1
+
+
+@dataclass(frozen=True, slots=True)
+class Run:
+    """A prompt or task with its blanks filled in: who to start, and what to do afterwards."""
+
+    title: str
+    agents: tuple[tuple[str, str], ...]  # each one's name, and its prompt
+    then: str = ""  # what to ask of one more session, given what they all said
+
+    @property
+    def text(self) -> str:
+        """It all as one piece of text, to copy."""
+        if len(self.agents) == 1 and not self.then:
+            return self.agents[0][1]
+        parts = [f"## agent: {name}\n\n{asked}" for name, asked in self.agents]
+        return "\n\n".join([*parts, *([f"## then\n\n{self.then}"] if self.then else [])])
+
+
+@dataclass(frozen=True, slots=True)
 class Prompt:
     name: str  # its path in the library without the suffix, e.g. `review/pr`
     title: str
     description: str
     body: str
     path: Path
+    # A task's agents, the text above them that each one's prompt starts with, and what
+    # follows `## then`. A plain prompt has none of these.
+    agents: tuple[Agent, ...] = ()
+    preamble: str = ""
+    then: str = ""
+
+    @property
+    def count(self) -> int:
+        """How many agents it starts."""
+        return sum(agent.copies for agent in self.agents) or 1
 
     @property
     def blanks(self) -> list[Blank]:
@@ -56,10 +101,26 @@ class Prompt:
                 found[name] = default
         return [Blank(name, default) for name, default in found.items()]
 
-    def fill(self, values: dict[str, str]) -> str:
-        """The body with its blanks filled in from `values`, or with what they start as."""
+    def fill(self, values: dict[str, str], text: str | None = None) -> str:
+        """The body with its blanks filled in from `values`, or with what they start as.
+
+        Give `text` to fill in some part of the body instead.
+        """
         defaults = {blank.name: blank.default for blank in self.blanks}
-        return BLANK.sub(lambda m: values.get(m[1]) or defaults[m[1]], self.body)
+        asked = self.body if text is None else text
+        return BLANK.sub(lambda m: values.get(m[1]) or defaults[m[1]], asked)
+
+    def run(self, values: dict[str, str]) -> Run:
+        """What to start, with the blanks filled in: one agent for a prompt, or a task's lot."""
+        if not self.agents:
+            return Run(self.title, ((self.title, self.fill(values)),))
+        agents = []
+        for agent in self.agents:
+            asked = "\n\n".join(part for part in (self.preamble, agent.body) if part)
+            for i in range(agent.copies):
+                name = agent.name if agent.copies == 1 else f"{agent.name} {i + 1}"
+                agents.append((name, self.fill(values, asked)))
+        return Run(self.title, tuple(agents), self.fill(values, self.then))
 
 
 def parse(text: str, name: str, path: Path) -> Prompt:
@@ -74,13 +135,38 @@ def parse(text: str, name: str, path: Path) -> Prompt:
     body = text.strip()
     heading = HEADING.search(body) if path.suffix == ".md" else None
     title = settings.get("title") or (heading[1] if heading else "") or name
+    agents, preamble, then = _sections(body)
     return Prompt(
         name=name,
         title=title,
         description=settings.get("description", ""),
         body=body,
         path=path,
+        agents=agents,
+        preamble=preamble,
+        then=then,
     )
+
+
+def _sections(body: str) -> tuple[tuple[Agent, ...], str, str]:
+    """A task's agents, what comes above them, and what follows `## then`.
+
+    A body with no `## agent:` heading isn't a task, and has none of them.
+    """
+    found = list(SECTION.finditer(body))
+    if all(match[2] for match in found):
+        return (), "", ""
+    agents, then = [], ""
+    for match, after in zip(found, [*found[1:], None], strict=True):
+        text = body[match.end() : after.start() if after else len(body)].strip()
+        if match[2]:
+            then = text
+        elif text:
+            name, copies = match[1].strip(), 1
+            if counted := COPIES.match(name):
+                name, copies = counted[1].strip(), max(1, min(int(counted[2]), MAX_COPIES))
+            agents.append(Agent(name or f"agent {len(agents) + 1}", text, copies))
+    return tuple(agents), body[: found[0].start()].strip(), then
 
 
 def library(root: Path | None = None) -> list[Prompt]:

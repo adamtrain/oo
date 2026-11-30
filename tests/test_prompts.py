@@ -101,3 +101,64 @@ def test_about_fills_in_what_oo_knows():
         "pr_url": "https://github.com/acme/widgets/pull/12",
     }
     assert prompts.about(env, None)["pr"] == ""
+
+
+TASK = """\
+---
+title: Self-review
+---
+You're reviewing {{branch}}.
+
+## agent: correctness
+Look for bugs.
+
+## Agent: tests x2
+Look for missing tests in {{area=the diff}}.
+
+## then
+Merge the reviews into one list for {{branch}}.
+"""
+
+
+def test_a_file_with_agent_headings_is_a_task():
+    task = parse(TASK)
+    assert [(a.name, a.copies, a.body) for a in task.agents] == [
+        ("correctness", 1, "Look for bugs."),
+        ("tests", 2, "Look for missing tests in {{area=the diff}}."),
+    ]
+    assert task.preamble == "You're reviewing {{branch}}."
+    assert task.then == "Merge the reviews into one list for {{branch}}."
+    assert task.count == 3
+    assert [b.name for b in task.blanks] == ["branch", "area"]
+
+
+def test_a_task_runs_each_agent_with_what_comes_above_them_and_blanks_filled():
+    run = parse(TASK).run({"branch": "sam/feat"})
+    assert run.title == "Self-review"
+    assert run.agents == (
+        ("correctness", "You're reviewing sam/feat.\n\nLook for bugs."),
+        ("tests 1", "You're reviewing sam/feat.\n\nLook for missing tests in the diff."),
+        ("tests 2", "You're reviewing sam/feat.\n\nLook for missing tests in the diff."),
+    )
+    assert run.then == "Merge the reviews into one list for sam/feat."
+    assert run.text.startswith("## agent: correctness\n\nYou're reviewing sam/feat.")
+    assert run.text.endswith("## then\n\nMerge the reviews into one list for sam/feat.")
+
+
+def test_a_plain_prompt_runs_as_one_agent():
+    prompt = parse("Review {{pr}}.")
+    assert prompt.agents == () and prompt.count == 1
+    run = prompt.run({"pr": "#12"})
+    assert run.agents == (("review", "Review #12."),) and run.then == ""
+    assert run.text == "Review #12."
+
+
+def test_other_headings_dont_make_a_task():
+    prompt = parse("## Background\n\nSome.\n\n## then\n\nDo it.")
+    assert prompt.agents == () and prompt.then == ""
+
+
+def test_a_task_needs_no_then_and_caps_runaway_copies():
+    task = parse("## agent: a x500\nGo.\n\n## agent:\nUnnamed.\n\n## agent: empty\n")
+    assert [(a.name, a.copies) for a in task.agents] == [("a", 20), ("agent 2", 1)]
+    assert task.then == ""

@@ -1,18 +1,17 @@
-"""A conversation with Claude Code in an environment, run by oo and shown here."""
+"""A conversation with Claude Code in an environment, run by oo and shown in a pane of its own."""
 
 from __future__ import annotations
 
 import contextlib
 import threading
-from typing import ClassVar
 
 from rich.markdown import Markdown
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
-from textual.binding import Binding, BindingType
-from textual.screen import Screen
-from textual.widgets import Footer, Input, RichLog, Static
+from textual.containers import Vertical
+from textual.message import Message
+from textual.widgets import Input, RichLog, Static
 
 from .. import headless, render
 from ..envs import Env
@@ -24,41 +23,74 @@ DENIED_HINT = (
 )
 
 
-class ClaudeScreen(Screen[None]):
-    """One session: what Claude says and does as it goes, and a line to answer on."""
+class ClaudePane(Vertical):
+    """One session: what Claude says and does as it goes, and a line to answer on.
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "leave", "Back to the list")]
+    Give it a `prompt` to start on straight away, or none to wait for you to type one.
+    """
 
-    def __init__(self, env: Env, prompt: str, session: headless.Session | None = None):
+    DEFAULT_CSS = """
+    ClaudePane { height: 1fr; }
+    ClaudePane .talk { height: 1fr; padding: 0 1; }
+    ClaudePane .state { height: 1; padding: 0 1; }
+    """
+
+    class Changed(Message):
+        """It has started working, or stopped."""
+
+        def __init__(self, pane: ClaudePane):
+            super().__init__()
+            self.pane = pane
+
+    class Turned(Message):
+        """A turn is over: Claude has answered, or couldn't."""
+
+        def __init__(self, pane: ClaudePane, ok: bool, text: str):
+            super().__init__()
+            self.pane = pane
+            self.ok = ok
+            self.text = text
+
+    def __init__(self, env: Env, heading: str, prompt: str = ""):
         super().__init__()
         self.env = env
+        self.heading = heading  # what its tab is called
         self.first = prompt
-        self.session = session or headless.Session(env.id, env.checkout)
+        self.session = headless.Session(env.id, env.checkout)
         self.busy = False
+        self.turns = 0  # how many it has finished
+        self.failed = False  # whether the last one ended badly
+        self.result = ""  # what Claude said at the end of the last one
         self._hinted = False
         self._home = threading.get_ident()
 
     def compose(self) -> ComposeResult:
-        yield Static(
-            Text.assemble(("Claude Code", "bold"), (f" in {render.names([self.env])}", "")),
-            id="head",
+        yield RichLog(classes="talk", wrap=True, markup=False)
+        yield Static("", classes="state")
+        yield Input(
+            placeholder=f"Ask Claude Code something, in {render.names([self.env])}",
+            classes="reply",
         )
-        yield RichLog(id="talk", wrap=True, markup=False)
-        yield Static("", id="state")
-        yield Input(placeholder="Answer Claude here once it's done", id="reply")
-        yield Footer()
 
     def on_mount(self) -> None:
-        self.turn(self.first)
+        if self.first:
+            self.turn(self.first)
+
+    def on_unmount(self) -> None:
+        self.stop()
+
+    def focus_reply(self) -> None:
+        self.query_one(Input).focus()
 
     def turn(self, prompt: str) -> None:
         """Send `prompt` as the next thing you say, and show what comes of it."""
-        self.busy = True
-        self.query_one("#reply", Input).disabled = True
-        self.query_one("#talk", RichLog).write(
+        self.busy, self.failed = True, False
+        self.query_one(Input).disabled = True
+        self.query_one(RichLog).write(
             Text.assemble(("> ", f"bold {render.ACCENT}"), (prompt, "bold"))
         )
         self.doing("Reaching the environment…")
+        self.post_message(self.Changed(self))
         threading.Thread(target=self._run, args=(prompt,), daemon=True).start()
 
     def _run(self, prompt: str) -> None:
@@ -76,7 +108,7 @@ class ClaudeScreen(Screen[None]):
             self._on_ui(self._turn_over)
 
     def _on_ui(self, callback, *args) -> None:
-        # It fails once this screen, or oo, has gone.
+        # It fails once this pane, or oo, has gone.
         with contextlib.suppress(Exception):
             self.app.call_from_thread(callback, *args)
 
@@ -99,13 +131,13 @@ class ClaudeScreen(Screen[None]):
 
     def _state(self, message: str, seconds: float | None = None) -> None:
         if self.is_attached:
-            self.query_one("#state", Static).update(
+            self.query_one(".state", Static).update(
                 render.working(message, seconds) if message else ""
             )
 
     def _write(self, line) -> None:
         if self.is_attached:
-            self.query_one("#talk", RichLog).write(line)
+            self.query_one(RichLog).write(line)
 
     def show(self, event: headless.Event) -> None:
         """Add one thing that happened to the conversation."""
@@ -131,25 +163,28 @@ class ClaudeScreen(Screen[None]):
                 f"${event.cost:.2f}" if event.cost is not None else "",
             ]
             self._write(render.success_line("Done", " · ".join(n for n in notes if n)))
+            self.result = event.text
         elif event.kind == "failed":
             self._write(render.error_line(event.text or "It stopped before finishing."))
+            self.failed, self.result = True, event.text or "It stopped before finishing."
 
     def _turn_over(self) -> None:
         self.busy = False
+        self.turns += 1
         if self.is_attached:
             self._state("")
-            reply = self.query_one("#reply", Input)
-            reply.disabled = False
-            reply.focus()
+            self.query_one(Input).disabled = False
+        self.post_message(self.Changed(self))
+        self.post_message(self.Turned(self, not self.failed, self.result))
 
-    @on(Input.Submitted, "#reply")
+    @on(Input.Submitted)
     def _reply(self, event: Input.Submitted) -> None:
+        event.stop()
         said = event.value.strip()
         if said and not self.busy:
             event.input.value = ""
             self.turn(said)
 
-    def action_leave(self) -> None:
-        """Go back to the list, cutting short a turn that's still running."""
+    def stop(self) -> None:
+        """Cut short a turn that's still running."""
         self.session.stop()
-        self.dismiss(None)

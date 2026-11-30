@@ -27,10 +27,10 @@ from ..envs import Env, branch_prefix, sort_envs
 from ..github import BranchStatus, GitHubError, NoGh
 from ..ona import OnaError
 from . import clipboard, ops
+from .details import DetailsScreen
 from .library import COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import ConfirmScreen
 from .new import NewScreen
-from .session import ClaudeScreen
 from .terminal import TerminalScreen
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
@@ -52,7 +52,7 @@ def ssh_command(env: Env) -> list[str]:
 class EnvTable(DataTable):
     """The list itself. Enter is its own key, so this is where the footer learns what it does."""
 
-    BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "select_cursor", "SSH")]
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "select_cursor", "Details")]
 
 
 class Tended(Message):
@@ -85,16 +85,16 @@ class _Say:
 
 class FleetScreen(Screen[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("c", "claude", "Claude"),
+        Binding("t", "connect", "SSH"),
+        Binding("l", "library", "Library"),
+        Binding("c", "claude", "Claude app"),
         Binding("o", "open", "Editor"),
         Binding("p", "pull_request", "PR"),
-        Binding("t", "connect", "SSH"),
         Binding("s", "start_stop", "Start/stop"),
         Binding("d", "delete", "Delete"),
         Binding("n", "new", "New"),
-        Binding("l", "library", "Prompts"),
         Binding("r", "reload", "Refresh", show=False),
-        Binding("q", "app.quit", "Quit"),
+        Binding("q", "leave", "Quit"),
     ]
 
     def __init__(self) -> None:
@@ -233,9 +233,19 @@ class FleetScreen(Screen[None]):
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
         self.draw()
+        self._tidy()
         # Something may have started running, so the keeper looks now rather than in a while.
         self._listed = time.monotonic()
         self._nudge.set()
+
+    def _tidy(self) -> None:
+        """Put away the close-ups of environments that no longer exist, and their sessions."""
+        here = {e.id for e in self.envs}
+        for env_id, details in list(self.oo.details.items()):
+            if env_id not in here and details not in self.app.screen_stack:
+                details.stop()
+                del self.oo.details[env_id]
+                self.app.uninstall_screen(details)
 
     def _load_failed(self, message: str, detail: str | None) -> None:
         if not self._answered:
@@ -333,12 +343,8 @@ class FleetScreen(Screen[None]):
         headings, rows = render.env_cells(self.envs, branch_prefix(), github=self.github)
         headings = ["flag", *headings, "Attention"]
         rows = [
-            [
-                Text(FLAG if flags else "", style=render.AMBER),
-                *row,
-                Text(", ".join(f.short for f in flags), style=render.AMBER),
-            ]
-            for flags, row in zip(flagged, rows, strict=True)
+            [Text(FLAG if flags else "", style=render.AMBER), *row, self._attention(env, flags)]
+            for env, flags, row in zip(self.envs, flagged, rows, strict=True)
         ]
         # Each column is as wide as its widest cell, with a space either side. In a pane too
         # narrow for them all, the reasons go: the flag still shows, and the detail explains it.
@@ -350,6 +356,9 @@ class FleetScreen(Screen[None]):
             headings, rows = headings[:-1], [row[:-1] for row in rows]
         ids = [e.id for e in self.envs]
         chosen = self.selected
+        for env in self.envs:
+            if details := self.oo.details.get(env.id):
+                details.follow(env, self._status(env))
         if headings != self._headings:
             table.clear(columns=True)
             for heading in headings:
@@ -368,6 +377,24 @@ class FleetScreen(Screen[None]):
                 table.move_cursor(row=ids.index(chosen.id))
         self._title(sum(1 for flags in flagged if flags))
         self.describe()
+
+    def _attention(self, env: Env, flags: list[attention.Flag]) -> Text:
+        """Why `env` wants a look, and what Claude is up to in it."""
+        parts = [Text(flag.short, style=render.AMBER) for flag in flags]
+        if sessions := self._sessions(env):
+            parts.append(sessions)
+        return Text(", ").join(parts)
+
+    def _sessions(self, env: Env) -> Text | None:
+        """What the Claude Code sessions oo is running in `env` are up to, if it has any."""
+        details = self.oo.details.get(env.id)
+        if details is None or not details.panes:
+            return None
+        if working := details.working:
+            return Text(f"{working} Claude working", style=render.ACCENT)
+        if any(pane.turns for pane in details.panes):
+            return Text("Claude answered", style=render.GREEN)
+        return None
 
     def on_resize(self) -> None:
         if self._answered:
@@ -432,14 +459,35 @@ class FleetScreen(Screen[None]):
             self.app.bell()
         return env
 
+    @property
+    def oo(self) -> OoApp:
+        assert isinstance(self.app, OoApp)
+        return self.app
+
     @on(DataTable.RowSelected)
+    def action_details(self) -> None:
+        if env := self._chosen():
+            self.open_details(env)
+
+    def open_details(self, env: Env) -> DetailsScreen:
+        """Show `env` up close: the screen made for it the first time, with all it has going."""
+        screen = self.oo.details.get(env.id)
+        if screen is None:
+            screen = self.oo.details[env.id] = DetailsScreen(env, self._status(env), self)
+            self.app.install_screen(screen, f"details-{env.id}")
+        else:
+            screen.follow(env, self._status(env))
+        if screen not in self.app.screen_stack:
+            self.app.push_screen(screen)
+        return screen
+
     def action_connect(self) -> None:
         if env := self._chosen():
             self.connect(env)
 
     def connect(self, env: Env) -> None:
-        """Open an SSH session in `env` over the list, or come back to the one left running."""
-        terminals = self.app.terminals  # ty: ignore[unresolved-attribute]
+        """Open an SSH session in `env` over what's showing, or come back to one left running."""
+        terminals = self.oo.terminals
         screen = terminals.get(env.id)
         if screen is None:
             screen = TerminalScreen(ssh_command(env), f"SSH in {render.names([env])}")
@@ -514,7 +562,10 @@ class FleetScreen(Screen[None]):
             self.job(partial(ops.open_in_claude, env, [*others, env], self.say))
 
     def action_library(self) -> None:
-        env = self.selected
+        self.open_library(self.selected)
+
+    def open_library(self, env: Env | None) -> None:
+        """Pick something from the library, to use on `env` if there is one."""
         about = prompts.about(env, self._status(env)) if env else {}
         where = render.names([env]) if env else ""
         self.app.push_screen(
@@ -523,13 +574,13 @@ class FleetScreen(Screen[None]):
         )
 
     def _use(self, env: Env | None, chosen: Chosen | None) -> None:
-        """Send a filled-in prompt where the library said to."""
+        """Send a filled-in prompt or task where the library said to."""
         if chosen is None:
             return
-        prompt, where = chosen
+        prompt, where = chosen.run.text, chosen.where
         if where == COPY or env is None:
             clipboard.copy(self.app, prompt)
-            self.toast("Copied the prompt to your clipboard.")
+            self.toast("Copied it to your clipboard.")
         elif where == DESKTOP:
 
             def opened(typed: bool) -> None:
@@ -539,7 +590,24 @@ class FleetScreen(Screen[None]):
 
             self.job(partial(ops.open_in_claude, env, list(self.envs), self.say, prompt), opened)
         elif where == RUN:
-            self.app.push_screen(ClaudeScreen(env, prompt))
+            self.open_details(env).start(chosen.run)
+
+    def action_leave(self) -> None:
+        """Quit, once you've agreed to cut short any Claude Code sessions still working."""
+        working = sum(details.working for details in self.oo.details.values())
+        if not working:
+            self.app.exit()
+            return
+
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.app.exit()
+
+        what = "1 Claude session is" if working == 1 else f"{working} Claude sessions are"
+        self.app.push_screen(
+            ConfirmScreen(f"{what} still working.", "Quitting cuts them short.", yes="Quit"),
+            answered,
+        )
 
 
 class OoApp(App[None]):
@@ -574,15 +642,20 @@ class OoApp(App[None]):
     .box.terminal { width: 96%; height: 96%; padding: 0 1; }
     .box.terminal #bar { height: 1; color: $text-muted; }
 
-    ClaudeScreen #head { height: 1; padding: 0 1; background: $panel; }
-    ClaudeScreen #talk { height: 1fr; padding: 0 1; }
-    ClaudeScreen #state { height: 1; padding: 0 1; }
+    DetailsScreen #head { height: 1; padding: 0 1; background: $panel; }
+    DetailsScreen TabbedContent, DetailsScreen ContentSwitcher { height: 1fr; }
+    DetailsScreen TabPane { height: 1fr; padding: 0; }
+    DetailsScreen #page, DetailsScreen .report { padding: 0 1; }
+    DetailsScreen .section { text-style: bold; color: $primary; margin-top: 1; }
+    DetailsScreen #facts, DetailsScreen #changes, DetailsScreen #summary { height: auto; }
     """
 
     def __init__(self) -> None:
         super().__init__()
         # The SSH session open on each environment, by its ID, hidden or not.
         self.terminals: dict[str, TerminalScreen] = {}
+        # The close-up of each environment you've opened, with the sessions running in it.
+        self.details: dict[str, DetailsScreen] = {}
 
     def get_default_screen(self) -> Screen:
         return FleetScreen()
@@ -599,3 +672,5 @@ class OoApp(App[None]):
     def on_unmount(self) -> None:
         for screen in self.terminals.values():
             screen.terminal.stop()
+        for details in self.details.values():
+            details.stop()

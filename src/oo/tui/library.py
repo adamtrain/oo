@@ -1,7 +1,8 @@
-"""Your prompt library: pick a prompt, fill in its blanks, and send it somewhere."""
+"""Your library: pick a prompt or a task, fill in its blanks, and send it somewhere."""
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from pathlib import Path
 from typing import ClassVar
 
@@ -15,13 +16,19 @@ from textual.widgets import Button, Input, Label, OptionList, Static
 from textual.widgets.option_list import Option
 
 from .. import render
-from ..prompts import BLANK, PROMPTS_VAR, Prompt
+from ..prompts import BLANK, PROMPTS_VAR, Prompt, Run
 
 # What a filled-in prompt can be sent to: your clipboard, a new session in the Claude desktop
 # app, or Claude Code run by oo in the environment.
 COPY, DESKTOP, RUN = "copy", "desktop", "run"
 
-Chosen = tuple[str, str]  # the prompt as filled in, and where to send it
+
+@dataclass(frozen=True, slots=True)
+class Chosen:
+    """What you picked, with its blanks filled in, and where to send it."""
+
+    run: Run
+    where: str
 
 
 def _tilde(path: Path) -> str:
@@ -40,7 +47,7 @@ def marked(body: str) -> Text:
 
 
 class LibraryScreen(ModalScreen[Chosen | None]):
-    """The prompts in your folder, narrowed down as you type."""
+    """The prompts and tasks in your folder, narrowed down as you type."""
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Close"),
@@ -59,12 +66,16 @@ class LibraryScreen(ModalScreen[Chosen | None]):
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box wide"):
-            yield Label(f"Prompts in {_tilde(self.folder)}", classes="title", markup=False)
+            yield Label(f"Library in {_tilde(self.folder)}", classes="title", markup=False)
             if not self.found:
                 yield Static(
                     "Nothing there yet. Put .md or .txt files in that folder, one prompt in each. "
                     "Write {{name}} wherever you'd fill something in each time, or "
                     "{{name=usual value}} to start it off.\n\n"
+                    "A file with a '## agent: name' heading over each of several prompts is a "
+                    "task: every agent gets a Claude Code session of its own, all at once. End "
+                    "it with '## then' and what to make of their answers, to have one more "
+                    "session do that.\n\n"
                     f"Set ${PROMPTS_VAR} to keep them somewhere else.",
                     id="empty",
                     markup=False,
@@ -90,6 +101,8 @@ class LibraryScreen(ModalScreen[Chosen | None]):
             about = f"{prompt.name} {prompt.title} {prompt.description}".lower()
             if all(word in about for word in words):
                 label = Text(prompt.title)
+                if prompt.agents:
+                    label.append(f"  {prompt.count} agents", style=render.ACCENT)
                 if prompt.description:
                     label.append(f"  {prompt.description}", style=render.FAINT)
                 names.add_option(Option(label, id=prompt.name))
@@ -131,7 +144,7 @@ class LibraryScreen(ModalScreen[Chosen | None]):
 
 
 class FillScreen(ModalScreen[Chosen | None]):
-    """One prompt: its blanks to fill in, how it reads, and where to send it."""
+    """One prompt or task: its blanks to fill in, how it reads, and where to send it."""
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Back")]
     AUTO_FOCUS = ".blank"
@@ -157,9 +170,12 @@ class FillScreen(ModalScreen[Chosen | None]):
             with VerticalScroll(id="preview"):
                 yield Static("", id="body")
             with Horizontal(classes="buttons"):
-                if self.where:
-                    yield Button("Type into Claude app", variant="primary", id=DESKTOP)
-                    yield Button("Run in environment", id=RUN)
+                # A task is for oo to run: the Claude app takes one prompt, not several.
+                if self.where and self.prompt.agents:
+                    yield Button(f"Run {self.prompt.count} agents", variant="primary", id=RUN)
+                elif self.where:
+                    yield Button("Run in environment", variant="primary", id=RUN)
+                    yield Button("Type into Claude app", id=DESKTOP)
                 yield Button("Copy", id=COPY, variant="default" if self.where else "primary")
             sent = f"For {self.where} · " if self.where else ""
             yield Static(f"{sent}Tab between fields · Esc to go back", classes="hint", markup=False)
@@ -169,14 +185,14 @@ class FillScreen(ModalScreen[Chosen | None]):
         if not self.prompt.blanks:
             self.query(Button).first().focus()
 
-    def filled(self) -> str:
+    def filled(self) -> Run:
         blanks = self.prompt.blanks
         fields = self.query(".blank").results(Input)
-        return self.prompt.fill({b.name: f.value for b, f in zip(blanks, fields, strict=True)})
+        return self.prompt.run({b.name: f.value for b, f in zip(blanks, fields, strict=True)})
 
     @on(Input.Changed)
     def _show(self) -> None:
-        self.query_one("#body", Static).update(Text(self.filled()))
+        self.query_one("#body", Static).update(Text(self.filled().text))
 
     @on(Input.Submitted)
     def _next(self) -> None:
@@ -184,7 +200,7 @@ class FillScreen(ModalScreen[Chosen | None]):
 
     @on(Button.Pressed)
     def _send(self, event: Button.Pressed) -> None:
-        self.dismiss((self.filled(), event.button.id or COPY))
+        self.dismiss(Chosen(self.filled(), event.button.id or COPY))
 
     def action_cancel(self) -> None:
         self.dismiss(None)
