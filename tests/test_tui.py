@@ -372,7 +372,8 @@ def test_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
         await pilot.press("down", "down")
         await group(pilot, *"Inventory")
         assert branches(pilot) == [
-            "Inventory  1", "sam/work", "No group  3", "sam/busy", "sam/idle", "sam/wrapped",
+            "Inventory  1", "└─ sam/work",
+            "No group  3", "├─ sam/busy", "├─ sam/idle", "└─ sam/wrapped",
         ]  # fmt: skip
         assert chosen(pilot) == "3333-work"  # the cursor went with it
         # Another joins it from the list of groups there are, and a second group is made.
@@ -386,8 +387,9 @@ def test_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
         assert chosen(pilot) == "4444-done"
         await group(pilot, *"billing")
         assert branches(pilot) == [
-            "billing  1", "sam/wrapped", "Inventory  2", "sam/busy", "sam/work",
-            "No group  1", "sam/idle",
+            "billing  1", "└─ sam/wrapped",
+            "Inventory  2", "├─ sam/busy", "└─ sam/work",
+            "No group  1", "└─ sam/idle",
         ]  # fmt: skip
         kept = json.loads((tmp_path / "prompts" / "groups.json").read_text())
         assert kept == {
@@ -408,7 +410,8 @@ def test_groups_are_there_the_next_time_and_an_environment_can_leave_one(world, 
     )
 
     async def scenario(pilot: Pilot) -> None:
-        assert branches(pilot)[:2] == ["Inventory  1", "sam/idle"]
+        # Each environment is joined by a line to the heading of the group it's under.
+        assert branches(pilot)[:2] == ["Inventory  1", "└─ sam/idle"]
         assert chosen(pilot) == "2222-idle"  # it starts on an environment, not a heading
         await pilot.press("g")
         await pilot.pause()
@@ -418,7 +421,8 @@ def test_groups_are_there_the_next_time_and_an_environment_can_leave_one(world, 
         await pilot.pause()
         # The group stays, empty, until it's deleted.
         assert branches(pilot) == [
-            "Inventory  0", "No group  4", "sam/busy", "sam/idle", "sam/work", "sam/wrapped",
+            "Inventory  0",
+            "No group  4", "├─ sam/busy", "├─ sam/idle", "├─ sam/work", "└─ sam/wrapped",
         ]  # fmt: skip
 
     drive(scenario)

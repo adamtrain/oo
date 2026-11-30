@@ -224,6 +224,7 @@ environments on that project. Ona knows nothing about them.
 - `g` on an environment puts it in a group: pick one you have, type the name of a new one, or
   choose no group. An environment is in one group at a time.
 - With any groups, the list has a heading for each, A to Z, and "No group" for the rest.
+  The environments in a group are set in under its heading, each joined to it by a line.
 - `g` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
 - Deleting an environment takes it out of its group.
 

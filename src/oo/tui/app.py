@@ -46,6 +46,8 @@ STALE_AFTER = 2 * REFRESH
 FLAG = "▲"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
+# What joins an environment to the heading of the group it's under: all but the last, and the last.
+BRANCH, LAST = "├─ ", "└─ "
 
 
 def ssh_command(env: Env) -> list[str]:
@@ -410,9 +412,14 @@ class FleetScreen(Screen[None]):
                     (f"  {len(members)}", render.FAINT),
                 )
                 rows.append([Text(""), heading, *(Text("") for _ in headings[2:])])
-            for env in members:
+            for i, env in enumerate(members):
                 keys.append(env.id)
-                rows.append(by_id[env.id])
+                row = by_id[env.id]
+                if self.groups.names:
+                    # A line from each environment back up to its group's heading.
+                    branch = Text(LAST if i == len(members) - 1 else BRANCH, style=render.FAINT)
+                    row = [row[0], branch.append_text(row[1]), *row[2:]]
+                rows.append(row)
         # Each column is as wide as its widest cell, with a space either side. In a pane too
         # narrow for them all, the reasons go: the flag still shows, and the detail explains it.
         needs = [
