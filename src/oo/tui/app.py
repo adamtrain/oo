@@ -130,6 +130,7 @@ class FleetScreen(Screen[None]):
         self._headings: list[str] = []
         self._shown: list[str] = []  # the IDs in the table, top to bottom
         self._bk_warned: set[str] = set()
+        self._deleting: set[str] = set()  # the environments you've had oo delete, till they go
 
     def compose(self) -> ComposeResult:
         yield Header(icon="")
@@ -278,6 +279,13 @@ class FleetScreen(Screen[None]):
     def _tidy(self) -> None:
         """Put away the close-ups of environments that no longer exist, and their sessions."""
         here = {e.id for e in self.envs}
+        # Only ones deleted from here leave their groups. Ona not listing one could just mean
+        # you're signed in somewhere else for now.
+        if gone := self._deleting - here:
+            self._deleting -= gone
+            for env_id in gone:
+                self.groups.forget(env_id)
+            self.groups.save()
         for env_id, details in list(self.oo.details.items()):
             if env_id not in here and details not in self.app.screen_stack:
                 details.stop()
@@ -417,8 +425,9 @@ class FleetScreen(Screen[None]):
                 row = by_id[env.id]
                 if self.groups.names:
                     # A line from each environment back up to its group's heading.
-                    branch = Text(LAST if i == len(members) - 1 else BRANCH, style=render.FAINT)
-                    row = [row[0], branch.append_text(row[1]), *row[2:]]
+                    # Only the line is dim: the name keeps the look it has anywhere else.
+                    line = LAST if i == len(members) - 1 else BRANCH
+                    row = [row[0], Text.assemble((line, render.FAINT), row[1]), *row[2:]]
                 rows.append(row)
         # Each column is as wide as its widest cell, with a space either side. In a pane too
         # narrow for them all, the reasons go: the flag still shows, and the detail explains it.
@@ -623,8 +632,8 @@ class FleetScreen(Screen[None]):
 
             def answered(yes: bool | None) -> None:
                 if yes:
-                    self.groups.forget(env.id)
-                    self.groups.save()
+                    # It keeps its place in its group until Ona has finished deleting it.
+                    self._deleting.add(env.id)
                     self.job(partial(ops.delete, env, self.say))
 
             self.app.push_screen(

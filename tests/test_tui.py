@@ -27,7 +27,7 @@ from textual.widgets import (
 )
 from typer.testing import CliRunner
 
-from oo import buildkite, changes, claude, cli, github, headless, ona, ssh, summary, tmux
+from oo import buildkite, changes, claude, cli, github, headless, ona, render, ssh, summary, tmux
 from oo.buildkite import Login
 from oo.changes import Changes
 from oo.envs import Env
@@ -463,11 +463,15 @@ def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world, tmp
     drive(scenario)
 
 
-def test_deleting_an_environment_takes_it_out_of_its_group(world, tmp_path):
+def test_an_environment_stays_in_its_group_until_it_has_been_deleted(world, tmp_path):
     (tmp_path / "prompts").mkdir(exist_ok=True)
     (tmp_path / "prompts" / "groups.json").write_text(
         json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
     )
+
+    def kept() -> list[str]:
+        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        return saved["groups"][0]["environments"]
 
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("d")
@@ -475,8 +479,52 @@ def test_deleting_an_environment_takes_it_out_of_its_group(world, tmp_path):
         await pilot.press("y")
         await settle(pilot)
         assert world.calls == [("environment", "delete", "2222-idle", "--dont-wait")]
-        kept = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        assert kept == {"groups": [{"name": "Inventory", "environments": []}]}
+        # Ona takes a while over it, and meanwhile it's still listed, under its group.
+        world.envs[1] = Env.from_json(
+            raw_env("2222-idle", "sam/idle", "running", active=ago(hours=3), desired="deleted")
+        )
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert branches(pilot)[:2] == ["Inventory  1", "└─ sam/idle"]
+        assert rows(pilot)[1][2] == "✕ deleting" and kept() == ["2222-idle"]
+        # Once it's gone, it's gone from the group too.
+        del world.envs[1]
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert branches(pilot)[0] == "Inventory  0" and kept() == []
+
+    drive(scenario)
+
+
+def test_an_environment_ona_just_isnt_listing_keeps_its_group(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        del world.envs[1]  # as when you're signed in to Ona somewhere else for a while
+        fleet(pilot).reload()
+        await settle(pilot)
+        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        assert saved["groups"][0]["environments"] == ["2222-idle"]
+
+    drive(scenario)
+
+
+def test_a_grouped_environments_name_reads_as_it_does_anywhere_else(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        cell = fleet(pilot).query_one(EnvTable).get_row_at(1)[1]
+        assert cell.plain == "└─ sam/idle"
+        # Only the line is dim. The cell as a whole isn't, and the part you'd type is bold.
+        assert str(cell.style) == ""
+        looks = {cell.plain[span.start : span.end]: str(span.style) for span in cell.spans}
+        assert looks == {"└─ ": render.FAINT, "sam/": render.FAINT, "idle": "bold"}
 
     drive(scenario)
 

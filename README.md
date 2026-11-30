@@ -226,7 +226,8 @@ environments on that project. Ona knows nothing about them.
 - With any groups, the list has a heading for each, A to Z, and "No group" for the rest.
   The environments in a group are set in under its heading, each joined to it by a line.
 - `g` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
-- Deleting an environment takes it out of its group.
+- An environment you delete stays under its group while Ona is deleting it, and leaves the
+  group once it's gone.
 
 They're kept in `groups.json` in the same folder as your [library](#the-library), by
 environment ID, so an environment stays in its group when its branch changes.
