@@ -6,7 +6,7 @@ from conftest import raw_env
 
 from oo import attention
 from oo.envs import Env
-from oo.github import BranchStatus, PullRequest
+from oo.github import BranchStatus, Checks, PullRequest, Reviews
 
 NOW = datetime(2026, 9, 30, 15, 0, tzinfo=UTC)
 MERGED = BranchStatus(pr=PullRequest(12, "merged", "https://github.com/acme/widgets/pull/12"))
@@ -70,3 +70,47 @@ def test_span_reads_like_the_list():
     assert attention.span(timedelta(minutes=59)) == "59m"
     assert attention.span(timedelta(hours=47)) == "47h"
     assert attention.span(timedelta(days=3)) == "3d"
+
+
+def pull(state: str = "open", **kwargs) -> PullRequest:
+    return PullRequest(12, state, "", **kwargs)
+
+
+def shorts(pr: PullRequest) -> list[str]:
+    return [flag.short for flag in attention.review(pr)]
+
+
+def test_failing_checks_want_you_unless_its_a_draft():
+    failing = Checks("failing", passed=20, failed=2)
+    [flag] = attention.review(pull(checks=failing))
+    assert (flag.kind, flag.short) == ("ci", "CI failing")
+    assert flag.detail == "2 of 22 checks on #12 failed. p opens it."
+    assert shorts(pull("draft", checks=failing)) == []
+    assert shorts(pull(checks=Checks("running", running=3))) == []
+
+
+def test_changes_asked_for_open_threads_and_conflicts_each_want_you():
+    asked = Reviews(changes=("alex", "sam"), threads=2)
+    flags = attention.review(pull("changes requested", reviews=asked, conflicts=True))
+    assert [f.short for f in flags] == ["changes asked", "2 threads", "conflicts"]
+    assert flags[0].detail == "alex and sam asked for changes on #12."
+    assert flags[1].detail == "2 review threads are unresolved on #12."
+    assert shorts(pull(reviews=Reviews(threads=1))) == ["1 thread"]
+
+
+def test_a_pull_request_thats_ready_is_good_news():
+    ready = pull("approved", checks=Checks("passing", passed=3), reviews=Reviews(approved=("s",)))
+    [flag] = attention.review(ready)
+    assert (flag.kind, flag.short, flag.good) == ("ready", "ready to merge", True)
+
+
+def test_a_pull_request_thats_done_with_wants_nothing_more():
+    failing = Checks("failing", failed=1)
+    assert shorts(pull("merged", checks=failing, conflicts=True)) == []
+    assert shorts(pull("closed", checks=failing)) == []
+
+
+def test_the_pull_requests_flags_come_after_the_environments_own():
+    failing = BranchStatus(pr=pull(checks=Checks("failing", failed=1, passed=1)), pushed=True)
+    idle = env("running", active="2026-09-30T12:00:00Z")
+    assert kinds(idle, failing) == ["idle", "ci"]

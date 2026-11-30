@@ -161,7 +161,14 @@ class World:
         self.script: list[list[headless.Event]] = []  # what the next agent started says
         # The Claude Code sessions running in each environment, and the ones oo has ended.
         self.kept: dict[str, list[tmux.Kept]] = {}
+        # The pull request GitHub describes in full when asked, and the numbers asked about.
+        self.pull = github.Detail(7, "Add the export", PR_URL, "open", base="main")
+        self.asked_github: list[int] = []
         self.ended: list[tuple[str, str]] = []
+
+    def detail(self, repo_url, number):
+        self.asked_github.append(number)
+        return self.pull
 
     def listing(self, env_id, timeout=30):
         return list(self.kept.get(env_id, []))
@@ -205,7 +212,8 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(ona, "list_projects", lambda: [WIDGETS, GADGETS])
     monkeypatch.setattr(ona, "list_classes", lambda: [TOKYO, FRANKFURT])
     monkeypatch.setattr(ona, "quietly", world.quietly)
-    monkeypatch.setattr(github, "lookup", lambda envs: dict(world.github))
+    monkeypatch.setattr(github, "lookup", lambda envs, more=False: dict(world.github))
+    monkeypatch.setattr(github, "detail", world.detail)
     monkeypatch.setattr(ssh, "configured", lambda env_id: True)
     monkeypatch.setattr(
         buildkite, "login", lambda: Login("tok-1", "acme", NOW + timedelta(minutes=50))
@@ -528,6 +536,154 @@ def test_a_grouped_environments_name_reads_as_it_does_anywhere_else(world, tmp_p
         assert str(cell.style) == ""
         looks = {cell.plain[span.start : span.end]: str(span.style) for span in cell.spans}
         assert looks == {"└─ ": render.FAINT, "sam/": render.FAINT, "idle": "bold"}
+
+    drive(scenario)
+
+
+def reviewed(world: World) -> None:
+    """Have GitHub say how each pull request's checks and reviews stand."""
+    failing = github.Checks("failing", passed=26, failed=1)
+    waiting = github.Reviews(waiting=4, commented=("alex",), threads=2)
+    world.github["1111-busy"] = BranchStatus(
+        pr=PullRequest(7, "open", PR_URL, checks=failing, reviews=waiting, updated=NOW),
+        pushed=True,
+    )
+    passing = github.Checks("passing", passed=27)
+    world.github["2222-idle"] = BranchStatus(
+        pr=PullRequest(8, "approved", "", checks=passing, reviews=github.Reviews(approved=("s",))),
+        pushed=True,
+    )
+
+
+def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
+    reviewed(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        table = fleet(pilot).query_one(EnvTable)
+        assert [str(c.label) for c in table.columns.values()] == [
+            "", "Branch", "Status", "Active", "PR", "CI", "Review", "Changes", "Attention",
+        ]  # fmt: skip
+        busy, idle, work, wrapped = rows(pilot)
+        assert busy[4:7] == ["#7", "✕ 1 of 27", "waiting on 4 · 2 open"]
+        assert busy[0] == "▲" and busy[-1] == "CI failing, 2 threads"
+        # Good news isn't something to act on, so it gets no flag of its own.
+        assert idle[4:7] == ["#8", "✓ 27", "approved 1"]
+        assert idle[-1] == "idle 3h, ready to merge"
+        assert work[4:7] == ["", "", ""] and wrapped[4:7] == ["#3 merged", "", ""]
+
+    drive(scenario, size=(140, 40))
+
+
+def test_a_narrow_pane_drops_the_columns_that_say_least_first(world):
+    reviewed(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        table = fleet(pilot).query_one(EnvTable)
+        assert [str(c.label) for c in table.columns.values()] == [
+            "", "Branch", "Status", "Active", "PR", "CI", "Changes",
+        ]  # fmt: skip
+        assert rows(pilot)[0][0] == "▲"  # the flag still shows, and the detail says why
+        assert "1 of 27 checks on #7 failed" in shown(fleet(pilot).query_one("#detail", Static))
+
+    drive(scenario, size=(80, 24))
+
+
+def test_what_happens_on_a_pull_request_is_news(world):
+    reviewed(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "Pull request" not in logged(pilot)  # how things stood at the start isn't news
+        was = world.github["1111-busy"].pr
+        assert was is not None
+        world.github["1111-busy"] = BranchStatus(
+            pr=PullRequest(
+                7,
+                "approved",
+                PR_URL,
+                checks=github.Checks("passing", passed=27),
+                reviews=github.Reviews(approved=("sam",), threads=3),
+                comments=2,
+                updated=NOW + timedelta(minutes=5),
+            ),
+            pushed=True,
+        )
+        fleet(pilot).action_reload()
+        await settle(pilot)
+        line = "✓ #7 on sam/busy: its checks are passing, it's approved, 1 new review thread, "
+        assert line + "2 new comments" in " ".join(logged(pilot).split())
+        # And it's marked as having changed since you looked, until you open it.
+        assert rows(pilot)[0][4] == "• #7"
+        await open_details(pilot)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert rows(pilot)[0][4] == "#7"
+
+    drive(scenario, size=(140, 40))
+
+
+def test_bad_news_on_a_pull_request_is_a_warning(world):
+    reviewed(world)
+    world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, "open", PR_URL), pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        world.github["1111-busy"] = BranchStatus(
+            pr=PullRequest(
+                7, "changes requested", PR_URL, checks=github.Checks("failing", failed=1)
+            ),
+            pushed=True,
+        )
+        fleet(pilot).action_reload()
+        await settle(pilot)
+        assert "! #7 on sam/busy: its checks are failing, it's changes asked for" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_an_environments_details_have_its_pull_request_in_full(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+    world.pull = github.Detail(
+        7,
+        "Add the export",
+        PR_URL,
+        "open",
+        base="main",
+        additions=335,
+        deletions=53,
+        files=4,
+        checks=(github.Check("buildkite/web", "failed"), github.Check("unit", "passed")),
+        reviewers=(github.Reviewer("platform", "asked"),),
+        remarks=(github.Remark("thread", "alex", "Why not reuse?", where="src/a.py:12"),),
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: 7 in world.asked_github, "GitHub to be asked")
+        await until(pilot, lambda: screen.pull is not None, "its answer")
+        tabs = screen.query_one(TabbedContent)
+        await pilot.press("right_square_bracket")
+        assert tabs.active == "pull"
+        page = text_of(screen, "#pull-page")
+        assert "#7 Add the export" in page and "+335 -53 in 4 files" in page
+        assert "Not ready to merge: 1 check failed; a review is needed from platform" in page
+        assert "✕ buildkite/web" in page and "platform  asked" in page
+        assert "alex" in page and "src/a.py:12 · unresolved" in page and "Why not reuse?" in page
+        # u copies its link, and r asks GitHub again.
+        await pilot.press("u")
+        assert copied == [PR_URL]
+        asked = len(world.asked_github)
+        await pilot.press("r")
+        await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
+
+    drive(scenario)
+
+
+def test_an_environment_without_a_pull_request_has_no_tab_for_one(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot, "down")
+        assert world.asked_github == []
+        tab = screen.query_one(TabbedContent).get_tab("pull")
+        assert not tab.display
 
     drive(scenario)
 
@@ -1256,7 +1412,9 @@ def said_in(pane: ClaudePane) -> str:
 
 
 def tab_names(screen: DetailsScreen) -> list[str]:
-    return [str(tab.label) for tab in screen.query_one(Tabs).query(Tab).results(Tab)]
+    # Its pull request's tab is always there when it has one, and is left out of these.
+    tabs = screen.query_one(Tabs).query(Tab).results(Tab)
+    return [str(tab.label) for tab in tabs if not (tab.id or "").endswith("-pull")]
 
 
 def pane_of(screen: DetailsScreen, heading: str) -> ClaudePane:
@@ -1603,7 +1761,7 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
         assert tab_names(screen) == ["Overview", "Self-review", "oo-5"]
         assert all(tab.terminal is None for tab in screen.kept)
-        await pilot.press("right_square_bracket")
+        await pilot.press("right_square_bracket", "right_square_bracket")  # past its pull request
         tab = await kept_tab(pilot, screen, "oo-3")
         assert screen.kept[1].terminal is None
         # A new one takes the next number up from what's there.

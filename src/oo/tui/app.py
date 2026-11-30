@@ -28,7 +28,7 @@ from ..envs import Env, branch_prefix, by_branch
 from ..github import BranchStatus, GitHubError, NoGh
 from ..ona import OnaError
 from ..store import Groups, Settings
-from . import clipboard, ops
+from . import clipboard, ops, pr
 from .details import DetailsScreen
 from .help import HelpScreen
 from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
@@ -47,6 +47,8 @@ STALE_AFTER = 2 * REFRESH
 FLAG = "▲"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
+# The columns a narrow pane does without, in the order they go.
+SPARE = ("Attention", "Review", "Active", "CI", "Changes")
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
 BRANCH, LAST = "├─ ", "└─ "
 
@@ -263,7 +265,7 @@ class FleetScreen(Screen[None]):
             return
         self._github_asked, self._github_about = time.monotonic(), about
         try:
-            found = github.lookup(envs)
+            found = github.lookup(envs, more=True)
         except NoGh:
             self._no_gh = True
             return
@@ -312,8 +314,39 @@ class FleetScreen(Screen[None]):
         self._title()
 
     def _github_answered(self, found: dict[str, BranchStatus]) -> None:
-        self.github, self._github_problem = found, ""
+        before, self.github, self._github_problem = self.github, found, ""
+        if before is None:
+            # The first answer is how things stand, not news.
+            for env_id, status in found.items():
+                self.oo.pr_seen[env_id] = status.pr.updated if status.pr else None
+        else:
+            self._news(before, found)
         self.draw()
+
+    def _news(self, before: dict[str, BranchStatus], now: dict[str, BranchStatus]) -> None:
+        """Say what's happened on your pull requests since GitHub was last asked."""
+        names = {env.id: render.names([env]) for env in self.envs}
+        for env_id, status in now.items():
+            new, old = status.pr, before[env_id].pr if env_id in before else None
+            if new is None or old is None or new.number != old.number or env_id not in names:
+                continue
+            said = []
+            was = old.checks.state if old.checks else ""
+            if new.checks and new.checks.state != was and new.checks.state != "running":
+                said.append(f"its checks are {new.checks.state}")
+            if new.state != old.state and new.state in ("approved", "changes requested", "merged"):
+                said.append("it's " + new.state.replace("requested", "asked for"))
+            if new.reviews and old.reviews and new.reviews.threads > old.reviews.threads:
+                more = new.reviews.threads - old.reviews.threads
+                said.append(f"{more} new review thread{'' if more == 1 else 's'}")
+            if new.comments > old.comments:
+                more = new.comments - old.comments
+                said.append(f"{more} new comment{'' if more == 1 else 's'}")
+            if said:
+                bad = "failing" in said[0] or "changes" in " ".join(said)
+                line = f"#{new.number} on {names[env_id]}: {', '.join(said)}"
+                self.log_line(render.warning_line(line) if bad else render.success_line(line))
+                self.toast(line, "warning" if bad else "information", title="Pull request")
 
     def _github_failed(self, why: str) -> None:
         if why != self._github_problem:
@@ -411,10 +444,11 @@ class FleetScreen(Screen[None]):
         envs = [env for _, members in sections for env in members]
         flagged = {e.id: attention.flags(e, self._status(e), now) for e in envs}
         headings, cells = render.env_cells(envs, branch_prefix(), github=self.github)
+        headings, cells = self._with_reviews(envs, headings, cells)
         headings = ["flag", *headings, "Attention"]
         by_id = {
             env.id: [
-                Text(FLAG if flagged[env.id] or self._waiting(env) else "", style=render.AMBER),
+                Text(FLAG if self._wants_you(env, flagged[env.id]) else "", style=render.AMBER),
                 *row,
                 self._attention(env, flagged[env.id]),
             ]
@@ -441,13 +475,19 @@ class FleetScreen(Screen[None]):
                     row = [row[0], Text.assemble((line, render.FAINT), row[1]), *row[2:]]
                 rows.append(row)
         # Each column is as wide as its widest cell, with a space either side. In a pane too
-        # narrow for them all, the reasons go: the flag still shows, and the detail explains it.
-        needs = [
-            max(len(heading) * (heading != "flag"), *(row[i].cell_len for row in rows), 1) + 2
-            for i, heading in enumerate(headings)
-        ]
-        if sum(needs) > self.size.width:
-            headings, rows = headings[:-1], [row[:-1] for row in rows]
+        # narrow for them all, the ones that say least go first: the flag still shows, and
+        # what's under the list explains it.
+        for extra in SPARE:
+            needs = [
+                max(len(heading) * (heading != "flag"), *(row[i].cell_len for row in rows), 1) + 2
+                for i, heading in enumerate(headings)
+            ]
+            if sum(needs) <= self.size.width:
+                break
+            if extra in headings:
+                gone = headings.index(extra)
+                headings = [h for i, h in enumerate(headings) if i != gone]
+                rows = [[cell for i, cell in enumerate(row) if i != gone] for row in rows]
         chosen, was_at = self._under_cursor(), table.cursor_row
         for env in self.envs:
             if details := self.oo.details.get(env.id):
@@ -473,12 +513,37 @@ class FleetScreen(Screen[None]):
             elif chosen and keys:
                 # What the cursor was on has gone. It stays where it was, not back at the top.
                 table.move_cursor(row=min(was_at, len(keys) - 1))
-        self._title(sum(1 for env in envs if flagged[env.id] or self._waiting(env)))
+        self._title(sum(1 for env in envs if self._wants_you(env, flagged[env.id])))
         self.describe()
+
+    def _with_reviews(
+        self, envs: list[Env], headings: list[str], cells: list[list[Text]]
+    ) -> tuple[list[str], list[list[Text]]]:
+        """Give the list a CI and a Review column beside PR, once GitHub has said how they stand."""
+        pulls = [status.pr if (status := self._status(env)) else None for env in envs]
+        if "PR" not in headings or not any(p and (p.checks or p.reviews) for p in pulls):
+            return headings, cells
+        at = headings.index("PR")
+        headings = [*headings[: at + 1], "CI", "Review", *headings[at + 1 :]]
+        rows = []
+        for env, pull, row in zip(envs, pulls, cells, strict=True):
+            if pull is None:
+                rows.append([*row[: at + 1], Text(""), Text(""), *row[at + 1 :]])
+                continue
+            unread = self.oo.unread(env.id, pull)
+            shown = [pr.number(pull, unread), pr.checks(pull), pr.reviews(pull)]
+            rows.append([*row[:at], *shown, *row[at + 1 :]])
+        return headings, rows
+
+    def _wants_you(self, env: Env, flags: list[attention.Flag]) -> bool:
+        """Whether `env` gets the flag: there's something for you to do about it."""
+        return any(not flag.good for flag in flags) or bool(self._waiting(env))
 
     def _attention(self, env: Env, flags: list[attention.Flag]) -> Text:
         """Why `env` wants a look, and what Claude is up to in it."""
-        parts = [Text(flag.short, style=render.AMBER) for flag in flags]
+        parts = [
+            Text(flag.short, style=render.GREEN if flag.good else render.AMBER) for flag in flags
+        ]
         if sessions := self._sessions(env):
             parts.append(sessions)
         return Text(", ").join(parts)
@@ -590,6 +655,9 @@ class FleetScreen(Screen[None]):
             screen.follow(env, self._status(env))
         if screen not in self.app.screen_stack:
             self.app.push_screen(screen)
+        # Opening it counts as having looked at its pull request.
+        status = self._status(env)
+        self.oo.pr_seen[env.id] = status.pr.updated if status and status.pr else None
         return screen
 
     def action_connect(self) -> None:
@@ -897,7 +965,7 @@ class OoApp(App[None]):
     DetailsScreen KeptTab Terminal { height: 1fr; }
     DetailsScreen TabbedContent, DetailsScreen ContentSwitcher { height: 1fr; }
     DetailsScreen TabPane { height: 1fr; padding: 0; }
-    DetailsScreen #page, DetailsScreen .report { padding: 0 1; }
+    DetailsScreen #page, DetailsScreen .report, DetailsScreen #pull-scroll { padding: 0 1; }
     DetailsScreen .section { text-style: bold; color: $primary; margin-top: 1; }
     DetailsScreen #facts, DetailsScreen #changes, DetailsScreen #summary { height: auto; }
     DetailsScreen #flags { height: auto; margin-top: 1; }
@@ -913,6 +981,13 @@ class OoApp(App[None]):
         # The Claude Code sessions found running in each environment, when oo last looked.
         self.found: dict[str, list[tmux.Kept]] = {}
         self.leaving = False  # set once oo has been told to quit
+        # When each environment's pull request had last changed, the last time you looked.
+        self.pr_seen: dict[str, datetime | None] = {}
+
+    def unread(self, env_id: str, pull: github.PullRequest) -> bool:
+        """Whether something has happened on a pull request since you last looked at it."""
+        seen = self.pr_seen.get(env_id)
+        return pull.open and pull.updated is not None and seen is not None and pull.updated > seen
 
     def exit(self, *args: Any, **kwargs: Any) -> None:
         # Sessions cut short on the way out still report in. There's nothing to update by then.

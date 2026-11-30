@@ -223,6 +223,27 @@ A pane too narrow for that column leaves it out, and the reason shows under the 
 The same column says what Claude Code is up to there, without a `▲`: **2 working**, **2
 sessions** when they're going but quiet, and **agents done**.
 
+#### Pull requests
+
+Beside each pull request's number, the list says how it stands, so that it needn't be kept
+open in a browser to know:
+
+| Column | |
+| --- | --- |
+| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. A `•` in front means something has happened on it since you last opened the environment's details. |
+| **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. |
+| **Review** | `changes: alex`, `approved 2`, `waiting on 4` or `1 commented`, then `2 open` if review threads are unresolved |
+
+These add to what gets a `▲`: **CI failing** (not on a draft), **changes asked**, **2
+threads** unresolved, and **conflicts** with its base. **ready to merge**, in green, is an
+approved pull request that's passing and clear.
+
+When GitHub next answers, a minute later at most, oo tells you what's new: checks that have
+finished, an approval or a request for changes, and new comments or review threads.
+
+A narrow pane drops columns in this order, so that the list still fits: Attention, Review,
+Active, CI, Changes.
+
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
 and `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
 It's `xterm-256color` to what runs in it, and full-screen programs like `vim` get a page of
@@ -275,6 +296,23 @@ The first tab is the overview:
   it while `oo ui` is open. Whenever the changes move on, oo has it written again, with the
   last one left up to read meanwhile.
 
+An environment with a pull request has a **Pull request** tab next, with what its page on
+GitHub would tell you:
+
+- **Whether it can merge**, and if not, everything that's in the way: a draft, conflicts,
+  failed or running checks, changes asked for, reviews still needed and from whom, unresolved
+  threads, a base that has moved on.
+- **Checks:** how many failed, are running, passed and were skipped, with the failed and
+  running ones named and linked. Passed ones are only counted, since there can be dozens.
+- **Reviewers:** each person and team, and whether they've approved, asked for changes,
+  commented or are still being asked.
+- **Unresolved threads**, each with its file and line and the start of what was said.
+- **Conversation:** every comment, review and thread, oldest first. What a bot wrote is
+  only mentioned.
+
+`u` on that tab copies the pull request's link, `p` opens it, and `r` asks GitHub again. oo
+only reads pull requests: it doesn't reply, resolve, approve or merge.
+
 The summary is written by Claude Code on your machine, from the diff git gave in the
 environment, with no tools. It uses the latest Haiku, for speed, unless you set
 `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut short.
@@ -290,7 +328,7 @@ its own prompts, slash commands and `/login`.
 | `ctrl+\` | Come back out of a session, to oo's keys |
 | `[` `]` | Go to the previous or next tab |
 | `x` | End the session or agent in the tab, once you've said yes |
-| `u` | Copy what the tab is for: the summary, the last link on a session's screen (such as the one `/login` gives you), or what an agent said |
+| `u` | Copy what the tab is for: the summary, the pull request's link, the last link on a session's screen (such as the one `/login` gives you), or what an agent said |
 | `r` | Check the changes again and rewrite the summary |
 | `Esc` | Back to the list |
 
@@ -517,7 +555,10 @@ with the ona process, so SSH gets your terminal to itself.
 Pull requests and push status come from a single GitHub GraphQL query per repository, made
 through `gh api`. It asks for each branch's newest pull request and whether each environment's
 latest commit exists on GitHub. If `gh` isn't installed, oo skips that column. If the query
-fails, oo says so and lists everything else.
+fails, oo says so and lists everything else. For `oo ui` the same query also asks for each
+pull request's counts of checks by state, its latest reviews and its review threads, which
+stays a small question however many checks there are. The Pull request tab asks once more,
+for the one pull request in full.
 
 `oo cp` hands the copy to `scp`, using the `<id>.ona.environment` host names that
 `ona environment ssh-config` sets up. It uses scp's original protocol (`-O`) rather than SFTP,
@@ -630,6 +671,7 @@ src/oo/
     ├── new.py       # the form for a new environment
     ├── details.py   # one environment's details: its changes, sessions and agents
     ├── help.py      # the keys, on ?
+    ├── pr.py        # a pull request, as a few words in the list and as a page
     ├── kept.py      # Claude Code itself in a tab
     ├── session.py   # one of a task's agents in a tab
     ├── asking.py    # what an agent puts to you: may it use this tool, which of these

@@ -8,6 +8,7 @@ import shutil
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from .envs import Env
@@ -24,11 +25,142 @@ class NoGh(GitHubError):
     pass
 
 
+# What GitHub calls the states of a check, sorted into how it turned out.
+PASSED = {"SUCCESS", "NEUTRAL", "COMPLETED"}
+FAILED = {"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"}
+RUNNING = {"IN_PROGRESS", "PENDING", "QUEUED", "WAITING", "EXPECTED"}
+SKIPPED = {"SKIPPED", "STALE"}
+
+
+def _nodes(data: Any, *path: str) -> list[dict[str, Any]]:
+    """The list of things at the end of `path` in what GitHub sent, or none if it isn't there."""
+    for key in path:
+        data = data.get(key) if isinstance(data, dict) else None
+    found = data.get("nodes") if isinstance(data, dict) else data
+    return [node for node in found if isinstance(node, dict)] if isinstance(found, list) else []
+
+
+def _when(value: Any) -> datetime | None:
+    try:
+        return datetime.fromisoformat(value) if isinstance(value, str) else None
+    except ValueError:
+        return None
+
+
+def _who(author: Any) -> str:
+    """Someone's login, or their team's name. GitHub has no author for accounts since deleted."""
+    author = author if isinstance(author, dict) else {}
+    return author.get("login") or author.get("name") or "someone"
+
+
+def _rollup(pr: dict[str, Any]) -> dict[str, Any]:
+    """What GitHub makes of the checks on the pull request's latest commit, all told."""
+    commits = _nodes(pr, "commits")
+    rollup = (commits[-1].get("commit") or {}).get("statusCheckRollup") if commits else None
+    return rollup if isinstance(rollup, dict) else {}
+
+
+@dataclass(frozen=True, slots=True)
+class Checks:
+    """How a pull request's checks stand: all told, and how many of each."""
+
+    state: str = ""  # failing, running or passing, or nothing if it has no checks
+    passed: int = 0
+    failed: int = 0
+    running: int = 0
+    skipped: int = 0
+
+    @property
+    def total(self) -> int:
+        """How many there are that count: skipped ones don't."""
+        return self.passed + self.failed + self.running
+
+    @classmethod
+    def count(cls, rollup: dict[str, Any], states: list[str]) -> Checks:
+        """Checks from GitHub's own verdict on them, and the state each one is in."""
+        verdict = rollup.get("state")
+        return cls(
+            state="failing"
+            if verdict in ("FAILURE", "ERROR")
+            else "running"
+            if verdict in ("PENDING", "EXPECTED")
+            else "passing"
+            if verdict == "SUCCESS"
+            else "",
+            passed=sum(state in PASSED for state in states),
+            failed=sum(state in FAILED for state in states),
+            running=sum(state in RUNNING for state in states),
+            skipped=sum(state in SKIPPED for state in states),
+        )
+
+    @classmethod
+    def from_json(cls, pr: dict[str, Any]) -> Checks | None:
+        """Checks from a pull request that came with counts of them. None if it didn't."""
+        rollup = _rollup(pr)
+        contexts = rollup.get("contexts")
+        if not isinstance(contexts, dict):
+            return None
+        states: list[str] = []
+        for key in ("checkRunCountsByState", "statusContextCountsByState"):
+            for counted in contexts.get(key) or []:
+                states += [counted.get("state") or ""] * (counted.get("count") or 0)
+        return cls.count(rollup, states)
+
+
+@dataclass(frozen=True, slots=True)
+class Reviews:
+    """Where a pull request's reviews have got to."""
+
+    approved: tuple[str, ...] = ()  # who has, by login
+    changes: tuple[str, ...] = ()  # who has asked for changes
+    commented: tuple[str, ...] = ()  # who has only commented
+    waiting: int = 0  # how many people and teams have been asked and haven't answered
+    threads: int = 0  # how many review threads aren't resolved
+
+    @classmethod
+    def from_json(cls, pr: dict[str, Any]) -> Reviews | None:
+        """Reviews from a pull request that came with them. None if it didn't."""
+        if "latestReviews" not in pr:
+            return None
+        by_state: dict[str, list[str]] = {}
+        for review in _nodes(pr, "latestReviews"):
+            by_state.setdefault(review.get("state") or "", []).append(_who(review.get("author")))
+        return cls(
+            approved=tuple(by_state.get("APPROVED", [])),
+            changes=tuple(by_state.get("CHANGES_REQUESTED", [])),
+            commented=tuple(by_state.get("COMMENTED", [])),
+            waiting=(pr.get("reviewRequests") or {}).get("totalCount") or 0,
+            threads=sum(not thread.get("isResolved") for thread in _nodes(pr, "reviewThreads")),
+        )
+
+
 @dataclass(frozen=True, slots=True)
 class PullRequest:
     number: int
     state: str  # draft, open, approved, changes requested, merged or closed
     url: str
+    # The rest only comes when it's asked for, as the full-screen list does.
+    title: str = ""
+    checks: Checks | None = None
+    reviews: Reviews | None = None
+    conflicts: bool = False  # whether it can't be merged into its base as things stand
+    comments: int = 0
+    updated: datetime | None = None
+
+    @property
+    def open(self) -> bool:
+        return self.state in ("draft", "open", "approved", "changes requested")
+
+    @property
+    def ready(self) -> bool:
+        """Whether it's approved, passing and clear to merge."""
+        return (
+            self.state == "approved"
+            and self.checks is not None
+            and self.checks.state == "passing"
+            and not self.conflicts
+            and not (self.reviews and self.reviews.threads)
+        )
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> PullRequest:
@@ -40,7 +172,17 @@ class PullRequest:
                 state = "approved"
             elif data.get("reviewDecision") == "CHANGES_REQUESTED":
                 state = "changes requested"
-        return cls(number=data.get("number", 0), state=state, url=data.get("url", ""))
+        return cls(
+            number=data.get("number", 0),
+            state=state,
+            url=data.get("url", ""),
+            title=data.get("title") or "",
+            checks=Checks.from_json(data),
+            reviews=Reviews.from_json(data),
+            conflicts=data.get("mergeable") == "CONFLICTING",
+            comments=(data.get("comments") or {}).get("totalCount") or 0,
+            updated=_when(data.get("updatedAt")),
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -54,7 +196,19 @@ def _repo(url: str) -> tuple[str, str] | None:
     return (match[1], match[2]) if match else None
 
 
-def _ask(repo: tuple[str, str], envs: list[Env]) -> dict[str, BranchStatus]:
+# What more to ask about each pull request for the full-screen list: how its checks and
+# reviews stand, in counts, so that asking about every one of them stays a small question.
+MORE = (
+    " title mergeable updatedAt comments { totalCount } reviewRequests { totalCount }"
+    " latestReviews(first: 30) { nodes { state author { login } } }"
+    " reviewThreads(first: 100) { nodes { isResolved } }"
+    " commits(last: 1) { nodes { commit { statusCheckRollup { state contexts {"
+    " checkRunCountsByState { state count } statusContextCountsByState { state count }"
+    " } } } } }"
+)
+
+
+def _ask(repo: tuple[str, str], envs: list[Env], more: bool = False) -> dict[str, BranchStatus]:
     """One GraphQL query per repository, covering every environment in it."""
     owner, name = repo
     params = ["$owner: String!", "$name: String!"]
@@ -66,7 +220,7 @@ def _ask(repo: tuple[str, str], envs: list[Env]) -> dict[str, BranchStatus]:
         fields.append(
             f"p{i}: pullRequests(headRefName: $b{i}, first: 1, "
             "orderBy: {field: CREATED_AT, direction: DESC}) "
-            "{ nodes { number state isDraft reviewDecision url } }"
+            f"{{ nodes {{ number state isDraft reviewDecision url{MORE if more else ''} }} }}"
         )
         if SHA.fullmatch(env.commit):
             params.append(f"$c{i}: GitObjectID!")
@@ -103,10 +257,11 @@ def _ask(repo: tuple[str, str], envs: list[Env]) -> dict[str, BranchStatus]:
     return statuses
 
 
-def lookup(envs: list[Env]) -> dict[str, BranchStatus]:
+def lookup(envs: list[Env], more: bool = False) -> dict[str, BranchStatus]:
     """Each environment's pull request and push status, keyed by environment ID.
 
-    Environments on main are left out: it has no pull request of its own to show.
+    Environments on main are left out: it has no pull request of its own to show. With
+    `more`, each pull request comes with how its checks and reviews stand.
     """
     if not shutil.which("gh"):
         raise NoGh("gh isn't installed.")
@@ -116,6 +271,233 @@ def lookup(envs: list[Env]) -> dict[str, BranchStatus]:
             by_repo.setdefault(repo, []).append(env)
     statuses: dict[str, BranchStatus] = {}
     with ThreadPoolExecutor() as pool:
-        for found in pool.map(_ask, by_repo, by_repo.values()):
+        for found in pool.map(lambda repo: _ask(repo, by_repo[repo], more), by_repo):
             statuses.update(found)
     return statuses
+
+
+@dataclass(frozen=True, slots=True)
+class Check:
+    name: str
+    state: str  # failed, running, passed or skipped
+    url: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class Reviewer:
+    name: str
+    state: str  # approved, changes requested, commented, dismissed or asked
+    when: datetime | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class Remark:
+    """Something said on a pull request: a comment, a review, or a thread on a line of code."""
+
+    kind: str  # comment, review or thread
+    author: str
+    body: str
+    when: datetime | None = None
+    where: str = ""  # for a thread, the file and line it's on
+    resolved: bool = False
+    replies: int = 0  # for a thread, how many more comments follow the first
+    bot: bool = False  # whether a program said it, not a person
+    said: str = ""  # for a review, what it came to: approved, changes requested or commented
+
+
+@dataclass(frozen=True, slots=True)
+class Detail:
+    """A pull request in full: what its page on GitHub would tell you."""
+
+    number: int
+    title: str
+    url: str
+    state: str
+    base: str = ""
+    additions: int = 0
+    deletions: int = 0
+    files: int = 0
+    conflicts: bool = False
+    behind: bool = False  # whether its base has moved on since it branched
+    blocked: bool = False  # whether GitHub won't let it merge yet
+    auto_merge: bool = False
+    queued: int | None = None  # its place in the merge queue, if it's in one
+    updated: datetime | None = None
+    checks: tuple[Check, ...] = ()
+    reviewers: tuple[Reviewer, ...] = ()
+    remarks: tuple[Remark, ...] = ()  # oldest first
+
+    @property
+    def tally(self) -> Checks:
+        states = {
+            "failed": "FAILURE",
+            "running": "PENDING",
+            "passed": "SUCCESS",
+            "skipped": "SKIPPED",
+        }
+        counted = [states[check.state] for check in self.checks]
+        verdict = (
+            "FAILURE" if "FAILURE" in counted else "PENDING" if "PENDING" in counted else "SUCCESS"
+        )
+        return Checks.count({"state": verdict if counted else ""}, counted)
+
+
+DETAIL = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) { pullRequest(number: $number) {
+    number title url state isDraft reviewDecision baseRefName additions deletions changedFiles
+    mergeable mergeStateStatus updatedAt
+    autoMergeRequest { enabledAt } mergeQueueEntry { position }
+    commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
+      __typename
+      ... on CheckRun { name status conclusion detailsUrl }
+      ... on StatusContext { context state targetUrl }
+    } } } } } }
+    reviewRequests(first: 30) { nodes { requestedReviewer {
+      ... on User { login } ... on Team { name } ... on Bot { login } ... on Mannequin { login }
+    } } }
+    latestReviews(first: 30) { nodes { state submittedAt author { login } } }
+    reviews(last: 30) { nodes { state submittedAt body author { __typename login } } }
+    comments(last: 40) { nodes { createdAt body author { __typename login } } }
+    reviewThreads(last: 50) { nodes { isResolved path line
+      comments(first: 1) { totalCount nodes { createdAt body author { __typename login } } }
+    } }
+  } }
+}
+"""
+
+
+def _sorted_state(state: str) -> str:
+    if state in FAILED:
+        return "failed"
+    if state in RUNNING:
+        return "running"
+    return "skipped" if state in SKIPPED else "passed"
+
+
+def parse_detail(pr: dict[str, Any]) -> Detail:
+    """A pull request in full, from what GitHub sent about it."""
+    checks = []
+    for context in _nodes(_rollup(pr), "contexts"):
+        if context.get("__typename") == "StatusContext":
+            name, state, url = (
+                context.get("context"),
+                context.get("state"),
+                context.get("targetUrl"),
+            )
+        else:
+            # One that's still going has no conclusion yet, only a status.
+            state = context.get("conclusion") or context.get("status")
+            name, url = context.get("name"), context.get("detailsUrl")
+        checks.append(Check(name or "a check", _sorted_state(state or ""), url or ""))
+    order = {"failed": 0, "running": 1, "passed": 2, "skipped": 3}
+    checks.sort(key=lambda check: (order[check.state], check.name.lower()))
+
+    said = {
+        "APPROVED": "approved",
+        "CHANGES_REQUESTED": "changes requested",
+        "COMMENTED": "commented",
+        "DISMISSED": "dismissed",
+    }
+    reviewers = [
+        Reviewer(
+            _who(r.get("author")),
+            said.get(r.get("state") or "", "commented"),
+            _when(r.get("submittedAt")),
+        )
+        for r in _nodes(pr, "latestReviews")
+    ]
+    answered = {reviewer.name for reviewer in reviewers}
+    for request in _nodes(pr, "reviewRequests"):
+        name = _who(request.get("requestedReviewer"))
+        if name not in answered:
+            reviewers.append(Reviewer(name, "asked"))
+
+    def bot(author: Any) -> bool:
+        return isinstance(author, dict) and author.get("__typename") == "Bot"
+
+    remarks = [
+        Remark(
+            "comment",
+            _who(c.get("author")),
+            c.get("body") or "",
+            _when(c.get("createdAt")),
+            bot=bot(c.get("author")),
+        )
+        for c in _nodes(pr, "comments")
+    ]
+    for review in _nodes(pr, "reviews"):
+        # A review with nothing written in it is only its verdict, which the reviewers show.
+        if (review.get("body") or "").strip():
+            remarks.append(
+                Remark(
+                    "review",
+                    _who(review.get("author")),
+                    review["body"],
+                    _when(review.get("submittedAt")),
+                    said=said.get(review.get("state") or "", "commented"),
+                    bot=bot(review.get("author")),
+                )
+            )
+    for thread in _nodes(pr, "reviewThreads"):
+        comments = thread.get("comments") or {}
+        first = (_nodes(comments) or [{}])[0]
+        line = f":{thread['line']}" if thread.get("line") else ""
+        remarks.append(
+            Remark(
+                "thread",
+                _who(first.get("author")),
+                first.get("body") or "",
+                _when(first.get("createdAt")),
+                where=f"{thread.get('path') or ''}{line}",
+                resolved=bool(thread.get("isResolved")),
+                replies=max((comments.get("totalCount") or 1) - 1, 0),
+                bot=bot(first.get("author")),
+            )
+        )
+    remarks.sort(key=lambda remark: remark.when.timestamp() if remark.when else 0)
+
+    summary = PullRequest.from_json(pr)
+    queue = pr.get("mergeQueueEntry") or {}
+    return Detail(
+        number=summary.number,
+        title=summary.title,
+        url=summary.url,
+        state=summary.state,
+        base=pr.get("baseRefName") or "",
+        additions=pr.get("additions") or 0,
+        deletions=pr.get("deletions") or 0,
+        files=pr.get("changedFiles") or 0,
+        conflicts=summary.conflicts,
+        behind=pr.get("mergeStateStatus") == "BEHIND",
+        blocked=pr.get("mergeStateStatus") == "BLOCKED",
+        auto_merge=bool(pr.get("autoMergeRequest")),
+        queued=queue.get("position") if isinstance(queue.get("position"), int) else None,
+        updated=summary.updated,
+        checks=tuple(checks),
+        reviewers=tuple(reviewers),
+        remarks=tuple(remarks),
+    )
+
+
+def detail(repo_url: str, number: int) -> Detail:
+    """Everything about one pull request. Raises GitHubError if GitHub won't say."""
+    if not shutil.which("gh"):
+        raise NoGh("gh isn't installed.")
+    repo = _repo(repo_url)
+    if repo is None:
+        raise GitHubError("That repository isn't on GitHub.")
+    args = ["gh", "api", "graphql", "-f", f"query={DETAIL}", "-f", f"owner={repo[0]}"]
+    args += ["-f", f"name={repo[1]}", "-F", f"number={number}"]
+    try:
+        done = subprocess.run(args, capture_output=True, text=True, timeout=30)
+        data = json.loads(done.stdout or "{}")
+    except subprocess.TimeoutExpired as e:
+        raise GitHubError("GitHub took too long to answer.") from e
+    except json.JSONDecodeError:
+        data = {}
+    pr = ((data.get("data") or {}).get("repository") or {}).get("pullRequest")
+    if not isinstance(pr, dict):
+        errors = [e.get("message", "") for e in data.get("errors") or []]
+        raise GitHubError("; ".join(errors) or done.stderr.strip() or f"No pull request #{number}.")
+    return parse_detail(pr)

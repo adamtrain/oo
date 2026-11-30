@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import subprocess
+from datetime import UTC, datetime
 
 import pytest
 from conftest import raw_env
@@ -103,3 +104,231 @@ def test_no_gh_means_no_lookup(monkeypatch):
     monkeypatch.setattr(github.shutil, "which", lambda name: None)
     with pytest.raises(github.NoGh):
         github.lookup([])
+
+
+def counts(**by_state: int) -> list[dict]:
+    return [{"state": state, "count": count} for state, count in by_state.items()]
+
+
+MORE = {
+    "number": 12,
+    "state": "OPEN",
+    "reviewDecision": "REVIEW_REQUIRED",
+    "url": "https://github.com/acme/widgets/pull/12",
+    "title": "Add the export",
+    "mergeable": "CONFLICTING",
+    "updatedAt": "2026-09-30T12:00:00Z",
+    "comments": {"totalCount": 4},
+    "reviewRequests": {"totalCount": 3},
+    "latestReviews": {
+        "nodes": [
+            {"state": "APPROVED", "author": {"login": "sam"}},
+            {"state": "CHANGES_REQUESTED", "author": {"login": "alex"}},
+            {"state": "COMMENTED", "author": None},
+        ]
+    },
+    "reviewThreads": {"nodes": [{"isResolved": True}, {"isResolved": False}]},
+    "commits": {
+        "nodes": [
+            {
+                "commit": {
+                    "statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": {
+                            "checkRunCountsByState": counts(SUCCESS=20, SKIPPED=17, CANCELLED=2),
+                            "statusContextCountsByState": counts(FAILURE=1, PENDING=3, SUCCESS=5),
+                        },
+                    }
+                }
+            }
+        ]
+    },
+}
+
+
+def test_a_pull_request_asked_about_in_full_comes_with_its_checks_and_reviews():
+    pr = PullRequest.from_json(MORE)
+    assert (pr.title, pr.conflicts, pr.comments) == ("Add the export", True, 4)
+    assert pr.updated == datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
+    assert pr.checks == github.Checks("failing", passed=25, failed=3, running=3, skipped=17)
+    assert pr.checks.total == 31  # the skipped ones don't count
+    assert pr.reviews == github.Reviews(
+        approved=("sam",), changes=("alex",), commented=("someone",), waiting=3, threads=1
+    )
+    assert pr.open and not pr.ready
+
+
+def test_a_pull_request_asked_about_briefly_has_neither():
+    pr = PullRequest.from_json({"number": 1, "state": "OPEN", "url": "u"})
+    assert pr.checks is None and pr.reviews is None and not pr.ready
+
+
+def test_ready_means_approved_passing_and_clear():
+    contexts = {"checkRunCountsByState": counts(SUCCESS=3)}
+    rollup = {"state": "SUCCESS", "contexts": contexts}
+    passing = {"commits": {"nodes": [{"commit": {"statusCheckRollup": rollup}}]}}
+    approved = {"number": 1, "state": "OPEN", "reviewDecision": "APPROVED", "latestReviews": {}}
+    assert PullRequest.from_json({**approved, **passing}).ready
+    assert not PullRequest.from_json({**approved, **passing, "mergeable": "CONFLICTING"}).ready
+    assert not PullRequest.from_json({**approved}).ready  # nothing known about its checks
+    open_thread = {"reviewThreads": {"nodes": [{"isResolved": False}]}}
+    assert not PullRequest.from_json({**approved, **passing, **open_thread}).ready
+
+
+def test_lookup_asks_for_more_only_when_told_to(gh):
+    gh.answer = {"data": {"repository": {"p0": {"nodes": [MORE]}}}}
+    env = Env.from_json(raw_env("1", "sam/feat"))
+    brief = github.lookup([env])["1"].pr
+    assert brief is not None and brief.checks is not None  # it reads whatever comes back
+    assert "statusCheckRollup" not in " ".join(gh.calls[0])
+    github.lookup([env], more=True)
+    assert "checkRunCountsByState" in " ".join(gh.calls[1])
+
+
+DETAIL = {
+    **MORE,
+    "baseRefName": "main",
+    "additions": 335,
+    "deletions": 53,
+    "changedFiles": 4,
+    "mergeStateStatus": "BLOCKED",
+    "autoMergeRequest": {"enabledAt": "2026-09-30T12:00:00Z"},
+    "mergeQueueEntry": None,
+    "commits": {
+        "nodes": [
+            {
+                "commit": {
+                    "statusCheckRollup": {
+                        "state": "FAILURE",
+                        "contexts": {
+                            "nodes": [
+                                {
+                                    "__typename": "CheckRun",
+                                    "name": "unit",
+                                    "conclusion": "SUCCESS",
+                                    "detailsUrl": "u1",
+                                },
+                                {
+                                    "__typename": "CheckRun",
+                                    "name": "lint",
+                                    "status": "IN_PROGRESS",
+                                    "conclusion": None,
+                                },
+                                {"__typename": "CheckRun", "name": "docs", "conclusion": "SKIPPED"},
+                                {
+                                    "__typename": "StatusContext",
+                                    "context": "buildkite/web",
+                                    "state": "FAILURE",
+                                    "targetUrl": "https://buildkite.com/b/1",
+                                },
+                            ]
+                        },
+                    }
+                }
+            }
+        ]
+    },
+    "reviewRequests": {
+        "nodes": [
+            {"requestedReviewer": {"name": "platform"}},
+            {"requestedReviewer": {"login": "sam"}},
+        ]
+    },
+    "latestReviews": {
+        "nodes": [
+            {
+                "state": "APPROVED",
+                "submittedAt": "2026-09-30T10:00:00Z",
+                "author": {"login": "sam"},
+            },
+        ]
+    },
+    "reviews": {
+        "nodes": [
+            {
+                "state": "APPROVED",
+                "submittedAt": "2026-09-30T10:00:00Z",
+                "body": "",
+                "author": {"login": "sam"},
+            },
+            {
+                "state": "COMMENTED",
+                "submittedAt": "2026-09-30T09:00:00Z",
+                "body": "A few notes.",
+                "author": {"login": "alex"},
+            },
+        ]
+    },
+    "comments": {
+        "nodes": [
+            {
+                "createdAt": "2026-09-30T08:00:00Z",
+                "body": "Looks risky.",
+                "author": {"__typename": "User", "login": "alex"},
+            },
+            {
+                "createdAt": "2026-09-30T11:00:00Z",
+                "body": "## Report\nlots",
+                "author": {"__typename": "Bot", "login": "greptile"},
+            },
+        ]
+    },
+    "reviewThreads": {
+        "nodes": [
+            {
+                "isResolved": False,
+                "path": "src/a.py",
+                "line": 12,
+                "comments": {
+                    "totalCount": 3,
+                    "nodes": [
+                        {
+                            "createdAt": "2026-09-30T09:30:00Z",
+                            "body": "Why not reuse?",
+                            "author": {"login": "alex"},
+                        }
+                    ],
+                },
+            },
+        ]
+    },
+}
+
+
+def test_a_pull_request_in_full(gh):
+    gh.answer = {"data": {"repository": {"pullRequest": DETAIL}}}
+    found = github.detail("https://github.com/acme/widgets.git", 12)
+    assert gh.calls[0][-6:] == ["-f", "owner=acme", "-f", "name=widgets", "-F", "number=12"]
+    assert (found.number, found.title, found.base) == (12, "Add the export", "main")
+    assert (found.additions, found.deletions, found.files) == (335, 53, 4)
+    assert found.conflicts and found.blocked and found.auto_merge and found.queued is None
+    # The ones that want looking at come first.
+    assert found.checks == (
+        github.Check("buildkite/web", "failed", "https://buildkite.com/b/1"),
+        github.Check("lint", "running", ""),
+        github.Check("unit", "passed", "u1"),
+        github.Check("docs", "skipped", ""),
+    )
+    assert found.tally == github.Checks("failing", passed=1, failed=1, running=1, skipped=1)
+    # Someone who's answered isn't still being asked.
+    assert [(r.name, r.state) for r in found.reviewers] == [
+        ("sam", "approved"),
+        ("platform", "asked"),
+    ]
+    assert [(r.kind, r.author, r.body) for r in found.remarks] == [
+        ("comment", "alex", "Looks risky."),
+        ("review", "alex", "A few notes."),
+        ("thread", "alex", "Why not reuse?"),
+        ("comment", "greptile", "## Report\nlots"),
+    ]
+    thread = found.remarks[2]
+    assert (thread.where, thread.resolved, thread.replies) == ("src/a.py:12", False, 2)
+    assert found.remarks[3].bot and not found.remarks[0].bot
+
+
+def test_detail_says_when_github_wont(gh):
+    gh.answer = {"errors": [{"message": "Could not resolve to a PullRequest"}]}
+    with pytest.raises(GitHubError, match="Could not resolve"):
+        github.detail("https://github.com/acme/widgets.git", 99)
+    with pytest.raises(GitHubError, match="isn't on GitHub"):
+        github.detail("https://gitlab.com/acme/widgets.git", 1)

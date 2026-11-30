@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
 from .envs import Env
-from .github import BranchStatus
+from .github import BranchStatus, PullRequest
 
 # How long a running environment can go with nothing happening in it before it's flagged.
 IDLE_AFTER = timedelta(hours=1)
@@ -14,9 +14,10 @@ IDLE_AFTER = timedelta(hours=1)
 
 @dataclass(frozen=True, slots=True)
 class Flag:
-    kind: str  # idle, merged or unpushed
+    kind: str  # idle, merged, unpushed, ci, changes, threads, conflicts or ready
     short: str  # for the list, e.g. `idle 3h`
     detail: str  # a sentence saying what's up, and what to do about it
+    good: bool = False  # whether it's good news, like a pull request that's ready to merge
 
 
 def span(length: timedelta) -> str:
@@ -70,4 +71,48 @@ def flags(env: Env, status: BranchStatus | None, now: datetime | None = None) ->
         )
     elif env.phase == "stopped" and work:
         found.append(Flag("unpushed", "not pushed", f"Stopped with {work}, not yet pushed."))
+    return found + (review(pr) if pr is not None else [])
+
+
+def review(pr: PullRequest) -> list[Flag]:
+    """What an open pull request wants of you, going by its checks and reviews.
+
+    A draft's failing checks aren't flagged: it's a draft because it isn't finished.
+    """
+    found = []
+    if not pr.open:
+        return found
+    checks, reviews = pr.checks, pr.reviews
+    if checks and checks.state == "failing" and pr.state != "draft":
+        found.append(
+            Flag(
+                "ci",
+                "CI failing",
+                f"{checks.failed} of {checks.total} checks on #{pr.number} failed. p opens it.",
+            )
+        )
+    if reviews and reviews.changes:
+        who = " and ".join(reviews.changes)
+        found.append(Flag("changes", "changes asked", f"{who} asked for changes on #{pr.number}."))
+    if reviews and reviews.threads:
+        count = reviews.threads
+        threads = "1 review thread is" if count == 1 else f"{count} review threads are"
+        found.append(
+            Flag(
+                "threads",
+                f"{count} thread{'' if count == 1 else 's'}",
+                f"{threads} unresolved on #{pr.number}.",
+            )
+        )
+    if pr.conflicts:
+        found.append(Flag("conflicts", "conflicts", f"#{pr.number} conflicts with its base."))
+    if pr.ready:
+        found.append(
+            Flag(
+                "ready",
+                "ready to merge",
+                f"#{pr.number} is approved, passing and clear to merge.",
+                good=True,
+            )
+        )
     return found

@@ -11,6 +11,7 @@ from __future__ import annotations
 import contextlib
 import threading
 from dataclasses import dataclass, field
+from datetime import UTC, datetime
 from functools import partial
 from typing import TYPE_CHECKING, ClassVar
 
@@ -24,12 +25,12 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import Static, TabbedContent, TabPane, Tabs
 
-from .. import attention, changes, render, ssh, summary, tmux
+from .. import attention, changes, github, render, ssh, summary, tmux
 from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
 from ..prompts import Run
-from . import clipboard, ops
+from . import clipboard, ops, pr
 from .help import HelpScreen
 from .kept import KeptTab
 from .modals import ConfirmScreen
@@ -39,7 +40,7 @@ from .terminal import Terminal
 if TYPE_CHECKING:
     from .app import FleetScreen
 
-OVERVIEW = "overview"
+OVERVIEW, PULL = "overview", "pull"
 # How many of its commits, and of its uncommitted files, to list before saying how many more.
 LISTED = 12
 # The most of what a task's agents said to hand on to the session that takes it from there.
@@ -102,25 +103,27 @@ class DetailsScreen(Screen[None]):
         self._home = threading.get_ident()
         self._finding = False
         self._tabbed: set[str] = set()  # the sessions that have a tab, or one on its way
+        self.pull: github.Detail | None = None  # its pull request in full, once GitHub has said
+        self._asking_github = False
 
     def compose(self) -> ComposeResult:
         yield Static("", id="head")
-        with (
-            TabbedContent(id="tabs"),
-            TabPane("Overview", id=OVERVIEW),
-            VerticalScroll(id="page"),
-        ):
-            yield Static("", id="flags")
-            yield Static("Changes since main", classes="section")
-            yield Static("", id="changes")
-            yield Static("Summary of changes", classes="section")
-            yield Static("", id="summary")
-            yield Static("", id="facts")
+        with TabbedContent(id="tabs"):
+            with TabPane("Overview", id=OVERVIEW), VerticalScroll(id="page"):
+                yield Static("", id="flags")
+                yield Static("Changes since main", classes="section")
+                yield Static("", id="changes")
+                yield Static("Summary of changes", classes="section")
+                yield Static("", id="summary")
+                yield Static("", id="facts")
+            with TabPane("Pull request", id=PULL), VerticalScroll(id="pull-scroll"):
+                yield Static("", id="pull-page")
         yield Static("", id="hints")
 
     def on_mount(self) -> None:
         self._home = threading.get_ident()
         self.look()
+        self.look_at_pull()
         self.find_kept()
         self.set_interval(1, self._pulse)
         self.watch(self, "focused", self._moved, init=True)
@@ -131,6 +134,7 @@ class DetailsScreen(Screen[None]):
     def on_screen_resume(self) -> None:
         if self.is_mounted:
             self.look()
+            self.look_at_pull()
             self.find_kept()
             if pane := self._active_pane():
                 pane.attend()
@@ -168,9 +172,13 @@ class DetailsScreen(Screen[None]):
     def follow(self, env: Env, status: BranchStatus | None) -> None:
         """Take in what the list has since learned about the environment."""
         before = (self.env.phase, self.env.commit, self.env.changes, self.env.changed_count)
+        was = self.status.pr if self.status else None
         self.env, self.status = env, status
         if self.is_mounted:
             self._facts()
+            # Something has happened on its pull request since it was last read in full.
+            if (status.pr if status else None) != was:
+                self.look_at_pull()
             # Ona has seen its work change, or seen it start: what git and Claude said is old.
             if before != (env.phase, env.commit, env.changes, env.changed_count):
                 self.look()
@@ -323,6 +331,37 @@ class DetailsScreen(Screen[None]):
             box.update(Text("Nothing has changed, so there's nothing to say.", style=render.FAINT))
         else:
             box.update(Markdown(self.summary))
+
+    # Its pull request, in full.
+
+    def look_at_pull(self) -> None:
+        """Ask GitHub for the pull request in full, if there is one, and show it in its tab."""
+        pull = self.status.pr if self.status else None
+        tabs = self.query_one(TabbedContent)
+        if pull is None:
+            tabs.hide_tab(PULL)
+            return
+        tabs.show_tab(PULL)
+        if self.pull is None:
+            self.query_one("#pull-page", Static).update(render.working("Asking GitHub…"))
+        if not self._asking_github:
+            self._asking_github = True
+            asked = (self.env.repo_url, pull.number)
+            threading.Thread(target=self._ask_github, args=asked, daemon=True).start()
+
+    def _ask_github(self, repo_url: str, number: int) -> None:
+        try:
+            found = github.detail(repo_url, number)
+        except github.GitHubError as e:
+            self._on_ui(self.query_one("#pull-page", Static).update, render.error_line(str(e)))
+            return
+        finally:
+            self._asking_github = False
+        self._on_ui(self._show_pull, found)
+
+    def _show_pull(self, found: github.Detail) -> None:
+        self.pull = found
+        self.query_one("#pull-page", Static).update(pr.page(found, datetime.now(UTC)))
 
     # Sessions: Claude Code itself, a tab each, kept running in the environment.
 
@@ -681,6 +720,7 @@ class DetailsScreen(Screen[None]):
     def action_refresh(self) -> None:
         """Ask git and Claude again about the changes, and look again for sessions."""
         self.look(again=True)
+        self.look_at_pull()
         self.find_kept()
 
     def action_copy(self) -> None:
@@ -693,6 +733,8 @@ class DetailsScreen(Screen[None]):
             what, text = f"what {pane.heading} said", pane.result
         elif tabs.active in self._reports:
             what, text = "the report", self._reports[tabs.active]
+        elif tabs.active == PULL:
+            what, text = "the pull request's link", self.pull.url if self.pull else ""
         else:
             what, text = "the summary", self.summary
         if text:
