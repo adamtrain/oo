@@ -1,0 +1,103 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+from conftest import raw_env
+
+from oo import prompts
+from oo.envs import Env
+from oo.github import BranchStatus, PullRequest
+
+
+def parse(text: str, name: str = "review", suffix: str = ".md") -> prompts.Prompt:
+    return prompts.parse(text, name, Path(f"/lib/{name}{suffix}"))
+
+
+def test_folder_is_oo_among_your_data_files(monkeypatch, tmp_path):
+    monkeypatch.delenv("OO_PROMPTS", raising=False)
+    monkeypatch.delenv("XDG_DATA_HOME", raising=False)
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert prompts.folder() == tmp_path / ".local" / "share" / "oo"
+
+
+def test_folder_follows_xdg_and_your_own_choice(monkeypatch, tmp_path):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))
+    monkeypatch.delenv("OO_PROMPTS", raising=False)
+    assert prompts.folder() == tmp_path / "data" / "oo"
+    monkeypatch.setenv("OO_PROMPTS", str(tmp_path / "mine"))
+    assert prompts.folder() == tmp_path / "mine"
+
+
+def test_a_plain_file_is_a_prompt_named_after_itself():
+    prompt = parse("Summarize the branch.\n", "standup", ".txt")
+    assert (prompt.title, prompt.description, prompt.body) == (
+        "standup",
+        "",
+        "Summarize the branch.",
+    )
+    assert prompt.blanks == []
+
+
+def test_front_matter_gives_a_title_and_description_and_stays_out_of_the_body():
+    prompt = parse('---\ntitle: "Review a PR"\ndescription: read the diff\n---\n\nReview {{pr}}.\n')
+    assert (prompt.title, prompt.description) == ("Review a PR", "read the diff")
+    assert prompt.body == "Review {{pr}}."
+
+
+def test_a_markdown_heading_is_the_title_and_stays_in_the_body():
+    prompt = parse("# Fix the build\n\nFix it.")
+    assert prompt.title == "Fix the build"
+    assert prompt.body.startswith("# Fix the build")
+    assert parse("# Not a heading here", suffix=".txt").title == "review"
+
+
+def test_blanks_come_once_each_in_order_with_what_they_start_as():
+    prompt = parse("{{ pr }} on {{branch}}: {{focus=tests and types}}, {{pr}}, {{branch = main }}")
+    assert prompt.blanks == [
+        prompts.Blank("pr"),
+        prompts.Blank("branch", "main"),
+        prompts.Blank("focus", "tests and types"),
+    ]
+
+
+def test_fill_uses_what_you_gave_then_what_it_starts_as():
+    prompt = parse("Review {{pr}} for {{focus=tests}} and {{focus}}.")
+    assert prompt.fill({"pr": "#12", "focus": ""}) == "Review #12 for tests and tests."
+    assert prompt.fill({"pr": "#12", "focus": "types"}) == "Review #12 for types and types."
+    assert prompt.fill({}) == "Review  for tests and tests."
+
+
+def test_other_peoples_braces_are_left_alone():
+    prompt = parse("Use ${{ github.ref }} and {{ not a name }} and {single}.")
+    assert prompt.blanks == []
+    assert prompt.fill({}) == prompt.body
+
+
+def test_library_finds_prompts_in_folders_and_skips_the_rest(tmp_path):
+    (tmp_path / "review").mkdir()
+    (tmp_path / ".git").mkdir()
+    (tmp_path / "review" / "pr.md").write_text("Review {{pr}}.")
+    (tmp_path / "Standup.txt").write_text("What changed?")
+    (tmp_path / "empty.md").write_text("---\ntitle: nothing\n---\n")
+    (tmp_path / "notes.json").write_text("{}")
+    (tmp_path / ".hidden.md").write_text("no")
+    (tmp_path / ".git" / "x.md").write_text("no")
+    (tmp_path / "binary.md").write_bytes(b"\xff\xfe\x00")
+    assert [p.name for p in prompts.library(tmp_path)] == ["review/pr", "Standup"]
+
+
+def test_library_of_a_folder_that_isnt_there_is_empty(tmp_path):
+    assert prompts.library(tmp_path / "nope") == []
+
+
+def test_about_fills_in_what_oo_knows():
+    env = Env.from_json(raw_env("1", "sam/feat", name="feat"))
+    pr = PullRequest(12, "open", "https://github.com/acme/widgets/pull/12")
+    assert prompts.about(env, BranchStatus(pr=pr)) == {
+        "branch": "sam/feat",
+        "repo": "widgets",
+        "env": "feat",
+        "pr": "#12",
+        "pr_url": "https://github.com/acme/widgets/pull/12",
+    }
+    assert prompts.about(env, None)["pr"] == ""

@@ -256,6 +256,7 @@ def _version(value: bool) -> None:
 EPILOG = (
     "[bold]Examples[/]\n\n"
     "  [cyan]oo[/]                           list your environments\n"
+    "  [cyan]oo ui[/]                        …in a live, full-screen list with keys for all this\n"
     "  [cyan]oo c login-fix[/]               SSH into the one on adam/login-fix\n"
     "  [cyan]oo c[/]                         …the only running one, or pick from a list\n"
     "  [cyan]oo c login -- git status[/]     run a command instead of a shell\n"
@@ -1156,6 +1157,20 @@ def remove(branches: Branches, wait: Wait = False) -> None:
         render.success(err, f"Deleting {label} in the background.")
     deleted = {e.id for e in targets}
     _forget_in_claude(lambda env_id: env_id in deleted, quiet=True)
+
+
+@app.command("ui")
+def ui() -> None:
+    """Watch and work your environments in a full-screen list that keeps itself up to date.
+
+    While it's open, it also keeps bk signed in on every running environment.
+    """
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        _fail("oo ui needs a terminal to draw in.", hint="Run [bold]oo[/] for a plain list.")
+    # Only this command pays for loading the full-screen toolkit.
+    from .tui import run
+
+    run()
 
 
 @app.command("id")

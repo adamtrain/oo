@@ -4,6 +4,7 @@ import json
 import shutil
 import subprocess
 from datetime import UTC, datetime, timedelta
+from typing import Any
 
 import pytest
 
@@ -166,3 +167,123 @@ def test_sign_in_keeps_the_token_out_of_what_went_wrong(monkeypatch):
         buildkite.sign_in("1234", Login("bkua_secret", "acme"))
     assert str(raised.value) == "bk wouldn't sign in there."
     assert raised.value.hint == "unexpected argument <token>"
+
+
+def tended(keeper: buildkite.Keeper, *args, **kwargs) -> buildkite.Kept:
+    """A round of tending that's expected to have done something."""
+    kept = keeper.tend(*args, **kwargs)
+    assert kept is not None
+    return kept
+
+
+@pytest.fixture
+def keeping(monkeypatch):
+    """Fake bk and ssh for a Keeper: the login bk hands out, and who got signed in with what."""
+    state: dict[str, Any] = {"login": Login("tok-1", "acme", NOW + timedelta(hours=1)), "asked": 0}
+    signed: list[tuple[str, str]] = []
+    refuse: set[str] = set()
+
+    def login():
+        state["asked"] += 1
+        if state["login"] is None:
+            raise BuildkiteError("bk has no token to give.")
+        return state["login"]
+
+    def sign_in(env_id, login):
+        if env_id in refuse:
+            raise ssh.SshError("bk wouldn't sign in there.", hint="bk isn't installed there.")
+        signed.append((env_id, login.token))
+
+    monkeypatch.setattr(buildkite, "login", login)
+    monkeypatch.setattr(buildkite, "sign_in", sign_in)
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    return state, signed, refuse
+
+
+def test_keeper_signs_in_every_running_environment_once(keeping):
+    state, signed, _ = keeping
+    keeper = buildkite.Keeper()
+    prepared: list[str] = []
+    kept = tended(keeper, ["a", "b"], prepare=prepared.append, now=NOW)
+    assert kept.signed_in == ("a", "b") and not kept.renewed and not kept.failed
+    assert signed == [("a", "tok-1"), ("b", "tok-1")]
+    assert prepared == ["a", "b"]
+    assert keeper.tend(["a", "b"], now=NOW + timedelta(minutes=30)) is None
+    assert state["asked"] == 1
+
+
+def test_keeper_renews_everywhere_as_soon_as_the_token_expires(keeping):
+    state, signed, _ = keeping
+    keeper = buildkite.Keeper()
+    keeper.tend(["a", "b"], now=NOW)
+    state["login"] = Login("tok-2", "acme", NOW + timedelta(hours=2))
+    assert keeper.tend(["a", "b"], now=NOW + timedelta(minutes=59)) is None
+    kept = tended(keeper, ["a", "b"], now=NOW + timedelta(hours=1))
+    assert kept.renewed and kept.signed_in == ("a", "b") and kept.login == state["login"]
+    assert signed[2:] == [("a", "tok-2"), ("b", "tok-2")]
+
+
+def test_keeper_waits_when_bk_hands_back_the_expired_token(keeping):
+    state, signed, _ = keeping
+    keeper = buildkite.Keeper()
+    keeper.tend(["a"], now=NOW)
+    later = NOW + timedelta(hours=1)
+    assert keeper.tend(["a"], now=later) is None
+    assert keeper.tend(["a"], now=later + timedelta(seconds=5)) is None
+    assert state["asked"] == 2  # it left bk alone for a moment
+    state["login"] = Login("tok-2", "acme", NOW + timedelta(hours=2))
+    kept = tended(keeper, ["a"], now=later + timedelta(seconds=31))
+    assert kept.renewed and signed[-1] == ("a", "tok-2")
+
+
+def test_keeper_signs_in_an_environment_that_starts_or_comes_back(keeping):
+    _, signed, _ = keeping
+    keeper = buildkite.Keeper()
+    keeper.tend(["a"], now=NOW)
+    assert tended(keeper, ["a", "b"], now=NOW).signed_in == ("b",)
+    assert keeper.tend(["b"], now=NOW) is None
+    # bk in an environment forgets its token when it stops, so a comes back needing it again.
+    assert tended(keeper, ["a", "b"], now=NOW).signed_in == ("a",)
+    assert signed == [("a", "tok-1"), ("b", "tok-1"), ("a", "tok-1")]
+
+
+def test_keeper_doesnt_keep_trying_one_that_wont_take_the_token(keeping):
+    state, _, refuse = keeping
+    refuse.add("b")
+    keeper = buildkite.Keeper()
+    kept = tended(keeper, ["a", "b"], now=NOW)
+    assert kept.signed_in == ("a",)
+    assert kept.failed == (("b", "bk wouldn't sign in there. bk isn't installed there."),)
+    assert keeper.tend(["a", "b"], now=NOW) is None
+    # A new token is worth another go.
+    state["login"] = Login("tok-2", "acme", NOW + timedelta(hours=2))
+    refuse.clear()
+    assert tended(keeper, ["a", "b"], now=NOW + timedelta(hours=1)).signed_in == ("a", "b")
+
+
+def test_keeper_gives_up_quietly_without_bk_and_says_so_once_without_a_token(keeping, monkeypatch):
+    state, signed, _ = keeping
+    state["login"] = None
+    keeper = buildkite.Keeper()
+    assert tended(keeper, ["a"], now=NOW).problem == "bk has no token to give."
+    assert keeper.off and keeper.tend(["a"], now=NOW) is None
+
+    monkeypatch.setattr(shutil, "which", lambda name: None)
+    without = buildkite.Keeper()
+    assert without.tend(["a"], now=NOW) is None and without.off
+    assert signed == []
+
+
+def test_keeper_has_nothing_to_do_with_nothing_running(keeping):
+    state, _, _ = keeping
+    assert buildkite.Keeper().tend([], now=NOW) is None
+    assert state["asked"] == 0
+
+
+def test_keeper_signs_in_once_with_a_token_that_never_expires(keeping):
+    state, signed, _ = keeping
+    state["login"] = Login("tok-1", "acme", None)
+    keeper = buildkite.Keeper()
+    keeper.tend(["a"], now=NOW)
+    assert keeper.tend(["a"], now=NOW + timedelta(days=400)) is None
+    assert signed == [("a", "tok-1")]

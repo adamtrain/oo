@@ -31,6 +31,8 @@ $ oo c login
   its ID. Leave your personal branch prefix off.
 - **One glance at everything.** The list shows what's running, when you last used each
   environment, its pull request, and any work that isn't on GitHub yet.
+- **A live view when you want one.** `oo ui` is the list, full screen and kept up to date, with
+  a key for each thing you'd do to an environment and a flag on the ones that want a look.
 - **Knows what you mean.** `oo c`, `oo open` and `oo claude` with no branch use the one running
   environment, or let you pick from a list. Typos get a "did you mean".
 - **A fresh environment in one command.** `oo new` creates an environment the way you did last
@@ -74,6 +76,7 @@ For tab completion of branch names, run `oo --install-completion` once.
 
 ```sh
 oo                            # list your environments
+oo ui                         # …full screen and live, with a key for everything below
 oo c login-fix                # SSH into the one on adam/login-fix, starting it if needed
 oo c                          # …the only running one, or pick from a list
 oo c login -- git status      # run one command instead of opening a shell
@@ -166,6 +169,99 @@ Copies go one way at a time, between your machine and one environment.
 Ona updates git details while an environment runs, so a stopped environment shows how things
 were when it stopped.
 
+### The full-screen list
+
+`oo ui` shows the same list, full screen, and keeps it up to date: it asks Ona again every 5
+seconds and GitHub every 30. It's made to sit beside the Claude desktop app, not to replace any
+of it. The app shows your sessions, and `oo ui` shows the environments they run in.
+
+| Key | |
+| --- | --- |
+| `Enter` | SSH into the environment. oo steps aside, and comes back when you exit. |
+| `c` | Open it in the Claude desktop app, as `oo claude` does |
+| `o` | Open it in your editor, `$OO_EDITOR` if you set one |
+| `p` | Open its pull request in your browser |
+| `s` | Stop it if it's running, or start it if it's stopped |
+| `d` | Delete it, once you've said yes. oo warns you first about work GitHub doesn't have. |
+| `n` | Create an environment, from a form with `oo new`'s options set to what you used last |
+| `l` | Open your [prompt library](#prompts) |
+| `r` | Ask Ona and GitHub again right now |
+| `q` | Quit |
+
+Under the list is more about the environment the cursor is on. Under that is a log of what oo
+has done, where most lines end with the command that does the same thing.
+
+A `▲` marks an environment that wants a look, and the Attention column says why. A pane too
+narrow for that column leaves it out, and the reason shows under the list instead.
+
+| | |
+| --- | --- |
+| **idle 3h** | It's running, and nothing has happened in it for an hour or more |
+| **merged** | Its pull request is merged, so it can probably go |
+| **unsaved work** | It's stopped, with uncommitted files or a commit GitHub doesn't have |
+
+While `oo ui` is open, it also keeps `bk` signed in on every running environment. It copies
+your Buildkite CLI token to each one when it opens, to any that start running later, and to
+all of them again as soon as the token expires and `bk` on your machine has renewed it. It
+says so each time, and never asks. That's every running environment, whether or not it had a
+token before, so set `OO_BK_TOKEN=0` if you'd rather it left them alone. Without `bk` on your
+machine, it does nothing.
+
+### Prompts
+
+Your prompt library is a folder of `.md` and `.txt` files, one prompt in each, in folders of
+their own if you like. It's `~/.local/share/oo` unless you set `OO_PROMPTS`. oo reads the
+folder each time you press `l`, so a file you add or change is there the next time.
+
+```markdown
+---
+title: Review a pull request
+description: read the diff, then the tests
+---
+Review pull request {{pr}} on {{branch}}.
+
+Focus on {{focus=correctness and missing tests}}.
+```
+
+The lines between the dashes are optional. Without a `title`, a prompt is called by its first
+`# heading`, or else by its file name.
+
+Write `{{name}}` wherever you'd fill something in each time, or `{{name=usual value}}` to start
+it off. When you pick a prompt, oo asks for each blank and shows the prompt as it will read.
+Blanks with these names start as what oo knows about the environment the cursor is on:
+
+| | |
+| --- | --- |
+| `{{branch}}` | Its branch, like `adam/login-fix` |
+| `{{repo}}` | Its repository's name |
+| `{{env}}` | Its Ona name, or else its branch |
+| `{{pr}}`, `{{pr_url}}` | Its pull request, like `#1234`, and the link to it |
+
+Then choose where the prompt goes:
+
+- **Type into Claude app** opens a new session on the environment in the Claude desktop app,
+  with the prompt typed in. The app never sends a prompt from a link, so pressing Enter there
+  is yours to do. A prompt over 12,000 characters is too long for a link, so oo puts it on
+  your clipboard to paste.
+- **Run in environment** has oo run Claude Code there itself, and shows you what it says and
+  does. See below.
+- **Copy** puts it on your clipboard.
+
+### Claude Code, run by oo
+
+**Run in environment** runs the Claude Code CLI in the environment's repo over SSH, with no
+desktop app involved. oo shows each thing Claude says and each tool it uses as they happen,
+and gives you a line to answer on when it's done. It needs `claude` installed and logged in
+there.
+
+Nobody is there for Claude Code to ask, so it turns down any tool its settings in the
+environment don't already allow, and oo shows you what it turned down. To allow more, put the
+arguments in `OO_CLAUDE_ARGS`, and oo adds them to every `claude` it runs:
+
+```sh
+export OO_CLAUDE_ARGS="--permission-mode acceptEdits"
+```
+
 ### Creating environments
 
 `oo new` needs a project to create from and an environment class (a machine in a region) to run
@@ -251,8 +347,10 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PROJECT` | Default project for `oo new` |
 | `OO_CLASS` | Default environment class for `oo new` |
 | `OO_GH_HOSTS` | Set to `1` to have `oo new` copy your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
-| `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
+| `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment. Set to `0` to stop `oo ui` keeping `bk` signed in on running ones. |
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
+| `OO_PROMPTS` | The folder your prompt library is in, instead of `~/.local/share/oo` |
+| `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits` |
 
 ## How it works
 
@@ -309,6 +407,18 @@ no keychain in an environment, `bk` keeps the token in memory, under `/dev/shm`.
 refresh token that renews your login where it is: Buildkite replaces it each time it's used, so
 a copy would sign out whichever machine renewed second.
 
+`oo ui` is built with [Textual](https://textual.textualize.io), which only that command loads.
+It runs the same `ona`, `gh`, `bk` and `ssh` commands as the rest of oo, in the background, so
+the list stays usable while they finish. For SSH it hands the terminal to `ona environment ssh`
+and takes it back when the session ends.
+
+A prompt goes to the Claude desktop app as `q` in the same `claude://code/new` link `oo claude`
+opens. To run Claude Code itself, oo runs one
+`claude -p --output-format stream-json --verbose` per turn over `ssh`, through a login `bash`
+so that `claude` is on the `PATH`. The prompt goes down stdin, never on a command line, and
+each line of JSON that comes back is something Claude said or did. Later turns add
+`--resume` with the session ID the first one reported.
+
 ## Development
 
 ```sh
@@ -330,7 +440,18 @@ src/oo/
 ├── buildkite.py # reads your Buildkite token through bk, and signs bk in on an environment
 ├── ssh.py       # copies files over ssh and scp, for `oo cp`, `oo new`, `oo gh-hosts` and `oo bk-token`
 ├── claude.py    # hands an environment to the Claude desktop app, for `oo claude`
-└── render.py    # everything you see
+├── headless.py  # runs Claude Code in an environment itself, a turn at a time
+├── attention.py # which environments want a look, and why
+├── prompts.py   # your prompt library, and the blanks in it
+├── render.py    # everything you see
+└── tui/         # `oo ui`
+    ├── app.py       # the list, its keys, and what keeps it up to date
+    ├── ops.py       # what the keys do, reported rather than printed
+    ├── new.py       # the form for a new environment
+    ├── library.py   # picking a prompt and filling it in
+    ├── session.py   # a Claude Code session run by oo
+    ├── modals.py    # the question before deleting
+    └── clipboard.py # copying a prompt
 docs/
 └── claude-desktop.md  # why `oo claude` needs its SSH workaround, and how to undo it
 ```

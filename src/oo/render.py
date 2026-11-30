@@ -95,6 +95,55 @@ def changes(env: Env, status: BranchStatus | None) -> Text:
     return Text(", ".join(parts), style=AMBER)
 
 
+def env_cells(
+    envs: list[Env],
+    prefix: str,
+    *,
+    github: dict[str, BranchStatus] | None = None,
+    names: bool = True,
+) -> tuple[list[str], list[list[Text]]]:
+    """The list's column headings, and each environment's cells under them.
+
+    Environments on a branch get a Name column if any has a name and `names` allows it. When
+    the shown names repeat, rows also show the end of their ID and when they were created, to
+    tell them apart. Pass what GitHub said about each branch as `github` to get a PR column.
+    """
+    show_repo = len({e.repo for e in envs}) > 1
+    # An environment without a branch already shows its name in the Branch column.
+    show_name = names and any(e.branch and e.name for e in envs)
+    twins = len({e.short_branch(prefix) for e in envs}) < len(envs)
+    headings = [
+        "Branch",
+        *(["Name"] if show_name else []),
+        *(["ID"] if twins else []),
+        *(["Repo"] if show_repo else []),
+        "Status",
+        *(["Created"] if twins else []),
+        "Active",
+        *(["PR"] if github is not None else []),
+        "Changes",
+    ]
+    rows: list[list[Text]] = []
+    for env in envs:
+        status = github.get(env.id) if github else None
+        cells = [branch(env, prefix)]
+        if show_name:
+            cells.append(Text(env.name if env.branch else ""))
+        if twins:
+            cells.append(Text(env.short_id, style=ACCENT))
+        if show_repo:
+            cells.append(Text(env.repo))
+        cells.append(phase(env))
+        if twins:
+            cells.append(Text(created(env.created)))
+        cells.append(Text(ago(env.last_active), style=FAINT))
+        if github is not None:
+            cells.append(pull_request(status))
+        cells.append(changes(env, status))
+        rows.append(cells)
+    return headings, rows
+
+
 def env_table(
     envs: list[Env],
     prefix: str,
@@ -106,57 +155,27 @@ def env_table(
 ) -> Table:
     """One row per environment, fitted to `width` by cutting the branch and name short if need be.
 
-    Environments on a branch get a Name column if any has a name, unless `width` has no room for
-    it. When the shown names repeat, rows also show the end of their ID and when they were created,
-    to tell them apart. Pass what GitHub said about each branch as `github` to get a PR column.
+    The columns are `env_cells`'s, with the Name column left out if `width` has no room for it.
     """
-    show_repo = len({e.repo for e in envs}) > 1
-    # An environment without a branch already shows its name in the Branch column.
-    show_name = names and any(e.branch and e.name for e in envs)
-    twins = len({e.short_branch(prefix) for e in envs}) < len(envs)
-    table = Table(box=None, pad_edge=False, padding=(0, 1), header_style=FAINT)
+    headings, rows = env_cells(envs, prefix, github=github, names=names)
     if numbered:
-        table.add_column("#", justify="right", style=FAINT, no_wrap=True)
-    table.add_column("Branch", no_wrap=True, overflow="ellipsis")
-    if show_name:
-        table.add_column("Name", no_wrap=True, overflow="ellipsis")
-    if twins:
-        table.add_column("ID", no_wrap=True)
-    if show_repo:
-        table.add_column("Repo", no_wrap=True)
-    table.add_column("Status", no_wrap=True)
-    if twins:
-        table.add_column("Created", no_wrap=True)
-    table.add_column("Active", no_wrap=True, style=FAINT)
-    if github is not None:
-        table.add_column("PR", no_wrap=True)
-    table.add_column("Changes", no_wrap=True)
-
-    rows: list[list[Text]] = []
-    for i, env in enumerate(envs, 1):
-        status = github.get(env.id) if github else None
-        cells = [Text(str(i))] if numbered else []
-        cells.append(branch(env, prefix))
-        if show_name:
-            cells.append(Text(env.name if env.branch else ""))
-        if twins:
-            cells.append(Text(env.short_id, style=ACCENT))
-        if show_repo:
-            cells.append(Text(env.repo))
-        cells.append(phase(env))
-        if twins:
-            cells.append(Text(created(env.created)))
-        cells.append(Text(ago(env.last_active)))
-        if github is not None:
-            cells.append(pull_request(status))
-        cells.append(changes(env, status))
-        rows.append(cells)
+        headings = ["#", *headings]
+        rows = [[Text(str(i)), *row] for i, row in enumerate(rows, 1)]
+    table = Table(box=None, pad_edge=False, padding=(0, 1), header_style=FAINT)
+    for heading in headings:
+        if heading == "#":
+            table.add_column("#", justify="right", style=FAINT, no_wrap=True)
+        elif heading in ("Branch", "Name"):
+            table.add_column(heading, no_wrap=True, overflow="ellipsis")
+        else:
+            table.add_column(heading, no_wrap=True)
+    for cells in rows:
         table.add_row(*cells)
 
     if width is not None:
         # Every other column gets what it needs, plus a gap of 2 between columns.
-        branch_index = 1 if numbered else 0
-        name_index = branch_index + 1 if show_name else None
+        branch_index = headings.index("Branch")
+        name_index = headings.index("Name") if "Name" in headings else None
         needs = [
             max(len(str(column.header)), *(row[i].cell_len for row in rows))
             for i, column in enumerate(table.columns)
@@ -197,8 +216,12 @@ def question(console: Console, message: str) -> None:
     console.print(Text.assemble(("? ", f"bold {ACCENT}"), (message, "bold")))
 
 
+def warning_line(message: str) -> Text:
+    return Text.assemble(("! ", f"bold {AMBER}"), message)
+
+
 def warning(console: Console, message: str, detail: str | None = None) -> None:
-    console.print(Text.assemble(("! ", f"bold {AMBER}"), message))
+    console.print(warning_line(message))
     if detail:
         console.print(Text(f"  {detail}", style=FAINT))
 
@@ -222,15 +245,23 @@ def working(message: str, elapsed: float | None = None) -> Text:
     return text
 
 
-def success(console: Console, message: str, note: str = "") -> None:
+def success_line(message: str, note: str = "") -> Text:
     line = Text.assemble(("✓ ", f"bold {GREEN}"), message)
     if note:
         line.append(f" {note}", style=FAINT)
-    console.print(line)
+    return line
+
+
+def success(console: Console, message: str, note: str = "") -> None:
+    console.print(success_line(message, note))
+
+
+def error_line(message: str) -> Text:
+    return Text.assemble(("✗ ", f"bold {ERROR}"), (message, "bold"))
 
 
 def error(console: Console, message: str, *, detail: str | None = None, hint: str | None = None):
-    console.print(Text.assemble(("✗ ", f"bold {ERROR}"), (message, "bold")))
+    console.print(error_line(message))
     if detail:
         console.print(Text(f"  {detail}", style=FAINT))
     if hint:

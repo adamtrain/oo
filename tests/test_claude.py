@@ -25,6 +25,19 @@ def test_link_starts_in_the_repo():
     }
 
 
+def test_link_can_carry_a_prompt_for_the_app_to_type_in():
+    prompt = "Fix the build on sam/feat & push.\n100% + more"
+    link = claude.link("abc-123", "/workspaces/web", prompt=prompt)
+    assert parse_qs(urlsplit(link).query)["q"] == [prompt]
+    # Spaces as %20 rather than +, which only some readers of a link take for a space.
+    assert "+" not in link and "Fix%20the%20build" in link
+
+
+def test_link_leaves_off_a_prompt_too_long_for_the_app():
+    link = claude.link("abc-123", "/workspaces/web", prompt="x" * (claude.MAX_PROMPT + 1))
+    assert "q" not in parse_qs(urlsplit(link).query)
+
+
 @pytest.mark.parametrize("checkout", ["", "workspaces/web"])
 def test_link_leaves_off_folders_the_app_wont_take(checkout):
     assert claude.link("abc-123", checkout) == "claude://code/new?ssh_host=abc-123.ona.environment"

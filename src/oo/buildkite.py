@@ -6,8 +6,9 @@ import json
 import shlex
 import shutil
 import subprocess
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 from . import ssh
 
@@ -122,3 +123,92 @@ def sign_in(env_id: str, login: Login) -> None:
         # bk has no reason to repeat the token back, but it mustn't reach your terminal if it does.
         hint = (e.hint or "").replace(login.token, "<token>") or None
         raise ssh.SshError(str(e), hint=hint) from None
+
+
+# How long to leave bk alone after it hands back a token that has already expired.
+RETRY_AFTER = timedelta(seconds=30)
+
+
+@dataclass(frozen=True, slots=True)
+class Kept:
+    """What one round of `Keeper.tend` did."""
+
+    login: Login | None = None
+    signed_in: tuple[str, ...] = ()  # the environments that got the token, by ID
+    failed: tuple[tuple[str, str], ...] = ()  # the ones that didn't, each with why
+    renewed: bool = False  # whether it's a newer token than the one before
+    problem: str = ""  # why there's no token to give, the first time that's so
+
+
+class Keeper:
+    """Keeps bk signed in on every running environment, for as long as you keep calling `tend`.
+
+    It hands each one the token bk has on this machine, and again whenever that token has
+    expired and bk here has renewed it. bk in an environment forgets its token when the
+    environment stops, so one that comes back gets it again too.
+    """
+
+    def __init__(self) -> None:
+        self.off = False  # set once it's clear there's no token to keep
+        self._login: Login | None = None
+        self._given: dict[str, str] = {}  # the token each running environment last got
+        self._refused: dict[str, str] = {}  # the token each one last wouldn't take
+        self._wait_until: datetime | None = None
+
+    def tend(
+        self,
+        running: Iterable[str],
+        prepare: Callable[[str], None] | None = None,
+        now: datetime | None = None,
+    ) -> Kept | None:
+        """Sign bk in wherever it's due among the `running` environments, given by ID.
+
+        `prepare` gets each one ready to reach over ssh first. Returns what it did, or None if
+        there was nothing to do.
+        """
+        now = now or datetime.now(UTC)
+        running = list(running)
+        if self.off or not running:
+            return None
+        if self._wait_until and now < self._wait_until:
+            return None
+        before = current = self._login
+        if current is None or (current.expires is not None and now >= current.expires):
+            try:
+                current = login()
+            except BuildkiteError as e:
+                if before is None:
+                    # Nothing to keep. Say so the once, unless bk just isn't something you use.
+                    self.off = True
+                    return Kept(problem=str(e)) if shutil.which("bk") else None
+                self._wait_until = now + RETRY_AFTER
+                return None
+            if current.expires is not None and now >= current.expires:
+                # bk gave back the one that's run out. Give it a moment to get a new one.
+                self._wait_until = now + RETRY_AFTER
+                return None
+            self._login = current
+        self._given = {i: t for i, t in self._given.items() if i in running}
+        self._refused = {i: t for i, t in self._refused.items() if i in running}
+        signed_in, failed = [], []
+        for env_id in running:
+            if current.token in (self._given.get(env_id), self._refused.get(env_id)):
+                continue
+            try:
+                if prepare:
+                    prepare(env_id)
+                sign_in(env_id, current)
+            except ssh.SshError as e:
+                self._refused[env_id] = current.token
+                failed.append((env_id, " ".join(part for part in (str(e), e.hint) if part)))
+            else:
+                self._given[env_id] = current.token
+                signed_in.append(env_id)
+        if not signed_in and not failed:
+            return None
+        return Kept(
+            login=current,
+            signed_in=tuple(signed_in),
+            failed=tuple(failed),
+            renewed=before is not None and before.token != current.token,
+        )

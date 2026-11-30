@@ -1,0 +1,738 @@
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime, timedelta
+
+import pytest
+from conftest import raw_env
+from textual.pilot import Pilot
+from textual.widgets import Button, Checkbox, Input, OptionList, RichLog, Select, Static
+from typer.testing import CliRunner
+
+from oo import buildkite, claude, cli, github, headless, ona, ssh
+from oo.buildkite import Login
+from oo.envs import Env
+from oo.github import BranchStatus, PullRequest
+from oo.ona import OnaError
+from oo.projects import EnvClass, Project
+from oo.tui import app as tui
+from oo.tui import clipboard, ops
+from oo.tui.app import EnvTable, FleetScreen, OoApp
+from oo.tui.library import FillScreen, LibraryScreen
+from oo.tui.modals import ConfirmScreen
+from oo.tui.new import NewScreen
+from oo.tui.session import ClaudeScreen
+
+NOW = datetime.now(UTC)
+
+
+def ago(**kwargs) -> str:
+    return (NOW - timedelta(**kwargs)).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+FRANKFURT = EnvClass(id="c-fr", name="m7i.xlarge", runner="Frankfurt")
+TOKYO = EnvClass(id="c-tk", name="m7i.xlarge", runner="Tokyo")
+WIDGETS = Project(id="p-1", name="Widgets", class_ids=("c-tk", "c-fr"))
+GADGETS = Project(id="p-2", name="Gadgets", class_ids=("c-tk",))
+PR_URL = "https://github.com/acme/widgets/pull/7"
+
+
+class World:
+    """Fake ona, GitHub, bk and friends: canned answers, and a record of what oo asked for."""
+
+    def __init__(self) -> None:
+        self.envs = [
+            Env.from_json(raw_env("1111-busy", "sam/busy", "running", active=ago(minutes=4))),
+            Env.from_json(raw_env("2222-idle", "sam/idle", "running", active=ago(hours=3))),
+            Env.from_json(raw_env("3333-work", "sam/work", active=ago(days=2), changed=["a.py"])),
+            Env.from_json(raw_env("4444-done", "sam/done", active=ago(days=9))),
+        ]
+        self.github = {
+            "1111-busy": BranchStatus(pr=PullRequest(7, "open", PR_URL), pushed=True),
+            "4444-done": BranchStatus(pr=PullRequest(3, "merged", ""), pushed=True),
+        }
+        self.calls: list[tuple[str, ...]] = []
+        self.signed_in: list[tuple[str, str]] = []
+        self.opened: list[str] = []
+        self.ona_down = False
+        self.fail: dict[str, str] = {}  # ona subcommands that fail, and what ona says
+
+    def list_envs(self, timeout=None):
+        if self.ona_down:
+            raise OnaError("ona couldn't list your environments.", detail="connection refused")
+        return list(self.envs)
+
+    def quietly(self, *args, failed, on_tick=None):
+        self.calls.append(args)
+        if why := next((w for word, w in self.fail.items() if word in " ".join(args)), ""):
+            raise OnaError(failed, detail=why)
+        if args[:2] == ("environment", "create"):
+            self.envs.append(Env.from_json(raw_env("9999-new", "main", "running", active=ago())))
+            return 3.0, "9999-new\n"
+        return 2.0, ""
+
+
+@pytest.fixture
+def world(monkeypatch, tmp_path):
+    world = World()
+    monkeypatch.setattr(ona, "list_envs", world.list_envs)
+    monkeypatch.setattr(ona, "list_projects", lambda: [WIDGETS, GADGETS])
+    monkeypatch.setattr(ona, "list_classes", lambda: [TOKYO, FRANKFURT])
+    monkeypatch.setattr(ona, "quietly", world.quietly)
+    monkeypatch.setattr(github, "lookup", lambda envs: dict(world.github))
+    monkeypatch.setattr(ssh, "configured", lambda env_id: True)
+    monkeypatch.setattr(
+        buildkite, "login", lambda: Login("tok-1", "acme", NOW + timedelta(minutes=50))
+    )
+    monkeypatch.setattr(
+        buildkite, "sign_in", lambda env_id, login: world.signed_in.append((env_id, login.token))
+    )
+    monkeypatch.setattr(claude, "check_installed", lambda: None)
+    monkeypatch.setattr(claude, "set_up_host", lambda env_id, live: claude.own_host(env_id))
+    monkeypatch.setattr(claude, "open_link", world.opened.append)
+    monkeypatch.setattr(OoApp, "open_url", lambda self, url, new_tab=True: world.opened.append(url))
+    monkeypatch.setenv("OO_BRANCH_PREFIX", "sam")
+    monkeypatch.setenv("OO_PROMPTS", str(tmp_path / "prompts"))
+    return world
+
+
+def fleet(pilot: Pilot) -> FleetScreen:
+    return next(s for s in pilot.app.screen_stack if isinstance(s, FleetScreen))
+
+
+async def until(pilot: Pilot, done: Callable[[], object], what: str = "it") -> None:
+    """Keep the app turning over until `done` says so."""
+    for _ in range(400):
+        await pilot.pause()
+        if done():
+            return
+        await asyncio.sleep(0.005)
+    raise AssertionError(f"Gave up waiting for {what}.")
+
+
+async def settle(pilot: Pilot) -> None:
+    """Wait for everything the list set going in the background to come back."""
+    await until(pilot, lambda: not any(t.is_alive() for t in fleet(pilot).threads), "threads")
+    await pilot.pause()
+
+
+def drive(scenario: Callable[[Pilot], Awaitable[None]], size: tuple[int, int] = (120, 40)) -> None:
+    """Run the app without a terminal, and put `scenario` at the keyboard."""
+
+    async def go() -> None:
+        async with OoApp().run_test(size=size) as pilot:
+            await settle(pilot)
+            await scenario(pilot)
+
+    asyncio.run(go())
+
+
+def rows(pilot: Pilot) -> list[list[str]]:
+    table = pilot.app.screen.query_one(EnvTable)
+    return [[str(cell) for cell in table.get_row_at(i)] for i in range(table.row_count)]
+
+
+def chosen(pilot: Pilot) -> str:
+    """The ID of the environment under the cursor."""
+    env = fleet(pilot).selected
+    assert env is not None
+    return env.id
+
+
+def logged(pilot: Pilot) -> str:
+    return said(fleet(pilot), "#log")
+
+
+def said(screen, log: str) -> str:
+    lines = screen.query_one(log, RichLog).lines
+    return "\n".join("".join(segment.text for segment in line).rstrip() for line in lines)
+
+
+def shown(widget: Static) -> str:
+    return str(widget.render())
+
+
+def test_lists_environments_with_what_wants_a_look(world):
+    async def scenario(pilot: Pilot) -> None:
+        table = pilot.app.screen.query_one(EnvTable)
+        assert [str(c.label) for c in table.columns.values()] == [
+            "", "Branch", "Status", "Active", "PR", "Changes", "Attention",
+        ]  # fmt: skip
+        assert rows(pilot) == [
+            ["", "sam/busy", "● running", "4m ago", "#7 open", "", ""],
+            ["▲", "sam/idle", "● running", "3h ago", "", "", "idle 3h"],
+            ["▲", "sam/work", "○ stopped", "2d ago", "", "1 uncommitted", "unsaved work"],
+            ["▲", "sam/done", "○ stopped", "9d ago", "#3 merged", "", "merged"],
+        ]
+        assert pilot.app.sub_title == "4 environments · 2 running · 3 to look at"
+
+    drive(scenario)
+
+
+def test_says_more_about_the_environment_under_the_cursor(world):
+    async def scenario(pilot: Pilot) -> None:
+        detail = pilot.app.screen.query_one("#detail", Static)
+        assert shown(detail).startswith("sam/busy  widgets · running")
+        await pilot.press("down", "down")
+        assert "Stopped with 1 uncommitted file, which GitHub doesn't have." in shown(detail)
+        assert "Uncommitted: a.py" in shown(detail)
+
+    drive(scenario)
+
+
+def test_the_cursor_follows_its_environment_when_the_list_changes(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down", "down")
+        assert chosen(pilot) == "3333-work"
+        world.envs.insert(0, Env.from_json(raw_env("0000-new", "sam/new", "running", active=ago())))
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert rows(pilot)[0][1] == "sam/new"
+        assert chosen(pilot) == "3333-work"
+
+    drive(scenario)
+
+
+def test_says_when_ona_stops_answering_and_when_its_back(world):
+    async def scenario(pilot: Pilot) -> None:
+        world.ona_down = True
+        fleet(pilot).reload()
+        await settle(pilot)
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert logged(pilot).count("ona couldn't list your environments.") == 1
+        assert "connection refused" in logged(pilot)
+        assert pilot.app.sub_title.endswith("Ona isn't answering")
+        assert len(rows(pilot)) == 4  # what it last knew stays up
+        world.ona_down = False
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert "Ona is answering again" in logged(pilot)
+        assert "isn't answering" not in pilot.app.sub_title
+
+    drive(scenario)
+
+
+def test_no_environments_points_at_making_one(world):
+    world.envs.clear()
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "Press n to create one" in shown(pilot.app.screen.query_one("#detail", Static))
+        await pilot.press("s", "d", "c", "enter")  # nothing to act on, and nothing breaks
+        await settle(pilot)
+        assert world.calls == []
+
+    drive(scenario)
+
+
+def test_s_stops_a_running_environment_and_starts_a_stopped_one(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("s")
+        await settle(pilot)
+        await pilot.press("down", "down", "s")
+        await settle(pilot)
+        assert world.calls == [
+            ("environment", "stop", "1111-busy", "--dont-wait"),
+            ("environment", "start", "3333-work", "--dont-wait"),
+        ]
+        assert "✓ Stopping sam/busy oo stop busy" in logged(pilot)
+        assert "✓ Starting sam/work oo start work" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_a_failure_goes_in_the_log_with_what_ona_said(world):
+    world.fail["stop"] = "quota exceeded"
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("s")
+        await settle(pilot)
+        assert "✗ Ona couldn't stop sam/busy." in logged(pilot)
+        assert "quota exceeded" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_d_asks_before_deleting_and_mentions_work_left_behind(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down", "down", "d")
+        await pilot.pause()
+        confirm = pilot.app.screen
+        assert isinstance(confirm, ConfirmScreen)
+        assert confirm.question == "Delete sam/work?"
+        assert confirm.caution == "It has 1 uncommitted file, which GitHub doesn't have."
+        await pilot.press("enter")  # Cancel has the focus
+        await settle(pilot)
+        assert world.calls == []
+
+        await pilot.press("d")
+        await pilot.pause()
+        await pilot.press("y")
+        await settle(pilot)
+        assert world.calls == [("environment", "delete", "3333-work", "--dont-wait")]
+        assert "✓ Deleting sam/work oo rm work" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_enter_hands_the_terminal_to_ssh(world, monkeypatch):
+    connected = []
+    monkeypatch.setattr(FleetScreen, "connect", lambda self, env: connected.append(env.id))
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down", "enter")
+        assert connected == ["2222-idle"]
+
+    drive(scenario)
+
+
+def test_ssh_says_so_where_the_terminal_cant_be_handed_over(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("enter")  # without a real terminal, there's nothing to hand over
+        await settle(pilot)
+        assert isinstance(pilot.app.screen, FleetScreen)
+
+    drive(scenario)
+
+
+def test_c_opens_the_environment_in_the_claude_app(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("c")
+        await settle(pilot)
+        assert world.opened == [
+            claude.link("1111-busy", "/workspaces/widgets", host="1111-busy.claude.oo")
+        ]
+        assert "✓ Opened sam/busy in the Claude app oo claude busy" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_c_starts_a_stopped_environment_first(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down", "down", "c")
+        await settle(pilot)
+        assert world.calls == [("environment", "start", "3333-work")]
+        assert len(world.opened) == 1
+
+    drive(scenario)
+
+
+def test_o_opens_your_editor(world, monkeypatch):
+    monkeypatch.setenv("OO_EDITOR", "cursor")
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("o")
+        await settle(pilot)
+        assert world.calls == [
+            ("environment", "open", "1111-busy", "--start", "--editor", "cursor")
+        ]
+
+    drive(scenario)
+
+
+def test_p_opens_the_pull_request_or_says_there_isnt_one(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("p", "down", "p")
+        await pilot.pause()
+        assert world.opened == [PR_URL]
+
+    drive(scenario)
+
+
+def test_keeps_bk_signed_in_on_what_runs_and_says_so(world):
+    async def scenario(pilot: Pilot) -> None:
+        assert world.signed_in == [("1111-busy", "tok-1"), ("2222-idle", "tok-1")]
+        assert "✓ Signed bk in on sam/busy and sam/idle expires in" in logged(pilot)
+        # An environment that starts running gets the token on the next look.
+        await pilot.press("down", "down", "s")
+        await settle(pilot)
+        world.envs[2] = Env.from_json(raw_env("3333-work", "sam/work", "running", active=ago()))
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert world.signed_in[2:] == [("3333-work", "tok-1")]
+
+    drive(scenario)
+
+
+def test_says_when_the_token_was_renewed(world, monkeypatch):
+    async def scenario(pilot: Pilot) -> None:
+        fresh = Login("tok-2", "acme", NOW + timedelta(hours=2))
+        monkeypatch.setattr(buildkite, "login", lambda: fresh)
+        fleet(pilot).keeper._login = Login("tok-1", "acme", NOW - timedelta(seconds=1))
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert world.signed_in[2:] == [("1111-busy", "tok-2"), ("2222-idle", "tok-2")]
+        assert "✓ Renewed your Buildkite token in sam/busy and sam/idle" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_bk_can_be_left_alone(world, monkeypatch):
+    monkeypatch.setenv("OO_BK_TOKEN", "0")
+
+    async def scenario(pilot: Pilot) -> None:
+        assert world.signed_in == []
+
+    drive(scenario)
+
+
+def test_an_environment_without_bk_is_only_mentioned_once(world, monkeypatch):
+    def sign_in(env_id, login):
+        raise ssh.SshError("bk wouldn't sign in there.", hint="bk isn't installed there.")
+
+    monkeypatch.setattr(buildkite, "sign_in", sign_in)
+
+    async def scenario(pilot: Pilot) -> None:
+        fleet(pilot).keeper._refused.clear()
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert logged(pilot).count("Couldn't sign bk in on sam/busy.") == 1
+        assert "bk isn't installed there." in logged(pilot)
+
+    drive(scenario)
+
+
+async def open_form(pilot: Pilot) -> NewScreen:
+    await pilot.press("n")
+    await until(pilot, lambda: isinstance(pilot.app.screen, NewScreen), "the form")
+    form = pilot.app.screen
+    assert isinstance(form, NewScreen)
+    await until(pilot, lambda: not form.query_one("#class", Select).is_blank(), "the choices")
+    return form
+
+
+def test_the_form_starts_with_what_oo_new_would_pick(world, monkeypatch):
+    monkeypatch.setenv("OO_PESTERCHUM", "1")
+
+    async def scenario(pilot: Pilot) -> None:
+        form = await open_form(pilot)
+        assert form.query_one("#project", Select).value == "p-1"
+        assert form.query_one("#class", Select).value == "c-fr"
+        assert form.query_one("#pesterchum", Checkbox).value is True
+        assert form.query_one("#gh-hosts", Checkbox).value is False
+        assert pilot.app.focused is form.query_one("#name", Input)
+        # Another project offers its own classes.
+        form.query_one("#project", Select).value = "p-2"
+        await pilot.pause()
+        assert form.query_one("#class", Select).value == "c-tk"
+
+    drive(scenario)
+
+
+def test_the_form_creates_an_environment_the_way_oo_new_does(world):
+    async def scenario(pilot: Pilot) -> None:
+        await open_form(pilot)
+        await pilot.press(*"demo", "tab", *"sam/fde-9", "enter")
+        await settle(pilot)
+        assert isinstance(pilot.app.screen, FleetScreen)
+        where = ("--timeout", "600", "--working-dir", "/workspaces/widgets", "--")
+        assert world.calls == [
+            ("environment", "create", "p-1", "--class-id", "c-fr", "--name", "demo"),
+            ("environment", "exec", "9999-new", *where, "git pull origin main"),
+            ("environment", "exec", "9999-new", *where, cli.check_out_script("sam/fde-9")),
+        ]
+        said = logged(pilot)
+        assert "→ Creating an environment from Widgets · m7i.xlarge in Frankfurt" in said
+        assert "✓ Created main in 3s" in said
+        assert "✓ Ran git pull origin main in 2s" in said
+        assert "✓ Checked out sam/fde-9" in said
+        assert "main" in [row[1] for row in rows(pilot)]
+
+    drive(scenario)
+
+
+def test_the_form_wont_take_a_branch_git_would_misread(world):
+    async def scenario(pilot: Pilot) -> None:
+        form = await open_form(pilot)
+        form.query_one("#branch", Input).value = "-oops"
+        await pilot.press("enter")
+        await pilot.pause()
+        assert pilot.app.screen is form
+        assert "doesn't start with a hyphen" in shown(form.query_one("#problem", Static))
+        await pilot.press("escape")
+        await settle(pilot)
+        assert world.calls == []
+
+    drive(scenario)
+
+
+def test_the_form_can_open_the_new_environment_in_claude(world):
+    async def scenario(pilot: Pilot) -> None:
+        form = await open_form(pilot)
+        form.query_one("#then", Select).value = "claude"
+        await pilot.press("enter")
+        await settle(pilot)
+        await settle(pilot)
+        assert world.opened == [
+            claude.link("9999-new", "/workspaces/widgets", host="9999-new.claude.oo")
+        ]
+
+    drive(scenario)
+
+
+class Lines:
+    """A Say that just keeps what it was told."""
+
+    def __init__(self) -> None:
+        self.said: list[str] = []
+
+    def ok(self, message, note=""):
+        self.said.append(f"ok: {message}")
+
+    def warn(self, message, detail=None):
+        self.said.append(f"warn: {message}")
+
+    def fail(self, message, detail=None):
+        self.said.append(f"fail: {message}")
+
+    def doing(self, message, seconds=None):
+        pass
+
+
+def test_create_leaves_the_branch_alone_when_the_pull_fails(world):
+    world.fail["git pull"] = "could not resolve host"
+    say = Lines()
+    env = ops.create(ops.NewRequest(project=WIDGETS, branch="sam/fde-9", pesterchum=True), say)
+    assert env.id == "9999-new"
+    assert [call[-1] for call in world.calls[1:]] == [cli.PULL, cli.INSTALL_PESTERCHUM]
+    assert say.said == [
+        "ok: Created main",
+        "warn: git pull origin main failed in the environment.",
+        "ok: Installed pesterchum",
+        "warn: Left it on the default branch rather than checking out sam/fde-9.",
+    ]
+
+
+def test_create_says_when_it_started_the_branch_itself(world, monkeypatch):
+    def quietly(*args, failed, on_tick=None):
+        took, _ = world.quietly(*args, failed=failed)
+        return took, cli.NEW_BRANCH if "switch -c" in args[-1] else _
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+    say = Lines()
+    ops.create(ops.NewRequest(project=WIDGETS, env_class=TOKYO, branch="sam/fde-9"), say)
+    assert world.calls[0] == ("environment", "create", "p-1", "--class-id", "c-tk")
+    assert say.said[-1] == "ok: Started sam/fde-9 as a new branch"
+
+
+def test_create_fails_when_it_cant_tell_which_environment_is_new(world, monkeypatch):
+    monkeypatch.setattr(ona, "quietly", lambda *args, failed, on_tick=None: (1.0, ""))
+    with pytest.raises(ops.Failed, match="can't tell which"):
+        ops.create(ops.NewRequest(project=WIDGETS), Lines())
+
+
+@pytest.fixture
+def library(world, tmp_path, monkeypatch):
+    """A prompt library with three prompts in it, and a clipboard to copy them to."""
+    folder = tmp_path / "prompts"
+    (folder / "review").mkdir(parents=True)
+    (folder / "review" / "pr.md").write_text(
+        "---\ntitle: Review a pull request\ndescription: read the diff\n---\n"
+        "Review {{pr}} on {{branch}}. Focus on {{focus=tests}}."
+    )
+    (folder / "fix-ci.md").write_text("# Fix the build\n\nFix the build for {{branch}}.")
+    (folder / "standup.txt").write_text("What changed since yesterday?")
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+    return copied
+
+
+async def open_library(pilot: Pilot) -> LibraryScreen:
+    await pilot.press("l")
+    await pilot.pause()
+    screen = pilot.app.screen
+    assert isinstance(screen, LibraryScreen)
+    return screen
+
+
+def titles(screen: LibraryScreen) -> list[str]:
+    names = screen.query_one("#names", OptionList)
+    return [str(names.get_option_at_index(i).id) for i in range(names.option_count)]
+
+
+def test_the_library_lists_your_prompts_and_narrows_as_you_type(library):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_library(pilot)
+        assert titles(screen) == ["fix-ci", "review/pr", "standup"]
+        assert "Fix the build for {{branch}}." in shown(screen.query_one("#body", Static))
+        await pilot.press("down")
+        assert "Review {{pr}}" in shown(screen.query_one("#body", Static))
+        await pilot.press(*"diff")
+        assert titles(screen) == ["review/pr"]
+        await pilot.press("escape")
+        assert isinstance(pilot.app.screen, FleetScreen)
+
+    drive(scenario)
+
+
+def test_an_empty_library_says_where_to_put_prompts(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_library(pilot)
+        assert "Put .md or .txt files in that folder" in shown(screen.query_one("#empty", Static))
+        await pilot.press("escape")
+
+    drive(scenario)
+
+
+def test_blanks_start_with_what_oo_knows_and_what_you_fill_in_is_copied(library):
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"review", "enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        fields = list(fill.query(".blank").results(Input))
+        assert [f.value for f in fields] == ["#7", "sam/busy", "tests"]
+        assert shown(fill.query_one("#body", Static)) == "Review #7 on sam/busy. Focus on tests."
+        fields[2].value = "types"
+        await pilot.pause()
+        assert shown(fill.query_one("#body", Static)).endswith("Focus on types.")
+        fill.query_one("#copy", Button).press()
+        await settle(pilot)
+        assert library == ["Review #7 on sam/busy. Focus on types."]
+        assert isinstance(pilot.app.screen, FleetScreen)
+
+    drive(scenario)
+
+
+def test_a_prompt_can_be_typed_into_a_new_session_in_the_claude_app(library, world):
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#desktop", Button).press()
+        await settle(pilot)
+        assert world.opened == [
+            claude.link(
+                "1111-busy",
+                "/workspaces/widgets",
+                host="1111-busy.claude.oo",
+                prompt="What changed since yesterday?",
+            )
+        ]
+        assert "with your prompt typed in, ready to send" in logged(pilot)
+        assert library == []
+
+    drive(scenario)
+
+
+def test_a_prompt_too_long_for_a_link_goes_on_the_clipboard_instead(library, world, tmp_path):
+    long = "x" * (claude.MAX_PROMPT + 1)
+    (tmp_path / "prompts" / "standup.txt").write_text(long)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#desktop", Button).press()
+        await settle(pilot)
+        assert "q=" not in world.opened[0]
+        assert library == [long]
+
+    drive(scenario)
+
+
+def test_without_an_environment_a_prompt_can_only_be_copied(library, world):
+    world.envs.clear()
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        assert [b.id for b in pilot.app.screen.query(Button)] == ["copy"]
+
+    drive(scenario)
+
+
+class FakeSession:
+    """Stands in for Claude Code in an environment: says what each test tells it to."""
+
+    def __init__(self) -> None:
+        self.sent: list[str] = []
+        self.stopped = False
+        self.turns = [
+            [
+                headless.Event("started", text="claude-fable-5-2", session="s-1"),
+                headless.Event("tool", text="git status", name="Bash"),
+                headless.Event("said", text="The build is **fixed**."),
+                headless.Event("denied", text="git push", name="Bash"),
+                headless.Event("done", cost=0.0423, seconds=12.4),
+            ],
+            [headless.Event("failed", text="Not logged in")],
+        ]
+
+    def send(self, prompt: str):
+        self.sent.append(prompt)
+        yield from self.turns.pop(0)
+
+    def stop(self) -> None:
+        self.stopped = True
+
+
+def test_a_claude_session_shows_what_happens_and_takes_replies(world):
+    session = FakeSession()
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = ClaudeScreen(world.envs[0], "Fix the build", session)  # ty: ignore[invalid-argument-type]
+        pilot.app.push_screen(screen)
+        await until(pilot, lambda: not screen.busy and session.sent, "the first turn")
+        talk = said(screen, "#talk")
+        assert "> Fix the build" in talk
+        assert "⏺ Bash  git status" in talk
+        assert "The build is fixed." in talk
+        assert "! Wasn't allowed to use Bash: git push" in talk
+        assert "$OO_CLAUDE_ARGS" in talk
+        assert "✓ Done in 12s · $0.04" in talk
+        assert pilot.app.focused is screen.query_one("#reply", Input)
+
+        await pilot.press(*"and?", "enter")
+        await until(pilot, lambda: not screen.busy and len(session.sent) == 2, "the reply")
+        assert session.sent == ["Fix the build", "and?"]
+        assert "✗ Not logged in" in said(screen, "#talk")
+
+        await pilot.press("escape")
+        await pilot.pause()
+        assert session.stopped and isinstance(pilot.app.screen, FleetScreen)
+
+    drive(scenario)
+
+
+def test_running_a_prompt_opens_a_claude_session_on_the_environment(library, monkeypatch):
+    made = []
+
+    class Recorded(FakeSession):
+        def __init__(self, env_id, checkout=""):
+            super().__init__()
+            made.append((env_id, checkout, self))
+
+    monkeypatch.setattr(headless, "Session", Recorded)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#run", Button).press()
+        await until(pilot, lambda: isinstance(pilot.app.screen, ClaudeScreen), "the session")
+        await until(pilot, lambda: made and made[0][2].sent, "the first turn")
+        assert made[0][:2] == ("1111-busy", "/workspaces/widgets")
+        assert made[0][2].sent == ["What changed since yesterday?"]
+
+    drive(scenario)
+
+
+def test_the_list_fits_a_narrow_pane(world):
+    async def scenario(pilot: Pilot) -> None:
+        assert len(rows(pilot)) == 4
+
+    drive(scenario, size=(80, 24))
+
+
+def test_oo_ui_needs_a_terminal():
+    result = CliRunner().invoke(cli.app, ["ui"])
+    assert result.exit_code == 1
+    assert "oo ui needs a terminal" in result.output
+
+
+def test_refresh_is_often_enough_to_feel_live():
+    assert tui.REFRESH <= 10

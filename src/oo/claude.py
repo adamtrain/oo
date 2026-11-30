@@ -14,7 +14,7 @@ from collections.abc import Callable
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlencode
+from urllib.parse import quote, urlencode
 
 from . import ssh
 
@@ -30,6 +30,8 @@ CONFIG_INCLUDES = ("oo/config", "~/.ssh/oo/config")
 HOST_SUFFIX = ".claude.oo"
 STALE_DAYS = 30
 USER_PATTERN = re.compile(r"[A-Za-z0-9._-]+")
+# The longest prompt a link can carry: the app cuts them off at about 14,000 characters.
+MAX_PROMPT = 12_000
 # What the app's connections to environments end with: oo's own host, or Ona's.
 APP_HOST_SUFFIXES = (HOST_SUFFIX, ssh.host(""))
 
@@ -40,17 +42,21 @@ class ClaudeError(Exception):
         self.hint = hint
 
 
-def link(env_id: str, checkout: str = "", host: str = "") -> str:
+def link(env_id: str, checkout: str = "", host: str = "", prompt: str = "") -> str:
     """The link that starts a Claude Code session in the desktop app, over SSH to `env_id`.
 
     `host` is the SSH host to use, which is Ona's by default. The app only takes folders
     starting with `/` or `~/`, so anything else is left off and Claude Code starts in the
-    home folder.
+    home folder. A `prompt` is typed into the new session for you, but the app never sends it:
+    that's yours to do. One longer than MAX_PROMPT is left off, since the app would cut it short.
     """
     params = {"ssh_host": host or ssh.host(env_id)}
     if checkout.startswith(("/", "~/")):
         params["ssh_folder"] = checkout
-    return f"claude://code/new?{urlencode(params)}"
+    if prompt and len(prompt) <= MAX_PROMPT:
+        params["q"] = prompt
+    # Spaces go as %20, which means a space however the app reads the link.
+    return f"claude://code/new?{urlencode(params, quote_via=quote)}"
 
 
 def own_host(env_id: str) -> str:

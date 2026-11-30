@@ -51,6 +51,8 @@ def _clean_environment(monkeypatch):
         "OO_GH_HOSTS",
         "OO_BK_TOKEN",
         "OO_PESTERCHUM",
+        "OO_PROMPTS",
+        "OO_CLAUDE_ARGS",
     ):
         monkeypatch.delenv(var, raising=False)
 
