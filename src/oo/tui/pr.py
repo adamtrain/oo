@@ -19,11 +19,10 @@ MARKS = {
 }
 
 
-def number(pr: PullRequest, unread: bool = False) -> Text:
-    """Its number, linked, with a dot if it has changed since you looked, and its state if
-    that's anything other than open: draft, merged or closed."""
-    cell = Text("• " if unread else "", style=render.ACCENT)
-    cell.append(f"#{pr.number}", style=links.to(pr.url) if pr.url else "")
+def number(pr: PullRequest) -> Text:
+    """Its number, linked, and its state if that's anything other than open: draft, merged
+    or closed."""
+    cell = Text(f"#{pr.number}", style=links.to(pr.url) if pr.url else "")
     if pr.state in ("draft", "merged", "closed"):
         cell.append(f" {pr.state}", style=render.PR_LOOKS.get(pr.state, render.FAINT))
     return cell

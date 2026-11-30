@@ -336,8 +336,8 @@ def test_lists_environments_with_what_wants_a_look(world):
         ]  # fmt: skip
         assert rows(pilot) == [
             ["", "sam/busy", "● running", "4m ago", "#7 open", "", ""],
-            ["▲", "sam/idle", "● running", "3h ago", "", "", "idle 3h"],
-            ["▲", "sam/work", "○ stopped", "2d ago", "", "1 uncommitted", "not pushed"],
+            ["▲", "sam/idle", "● running", "3h ago", "-", "", "idle 3h"],
+            ["▲", "sam/work", "○ stopped", "2d ago", "-", "1 uncommitted", "not pushed"],
             ["▲", "sam/wrapped", "○ stopped", "9d ago", "#3 merged", "", "merged"],
         ]
         assert pilot.app.sub_title == "4 environments · 2 running · 3 to look at"
@@ -577,7 +577,7 @@ def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
         # Good news isn't something to act on, so it gets no flag of its own.
         assert idle[4:7] == ["#8", "✓ 27", "approved"]
         assert idle[-1] == "idle 3h, ready to merge"
-        assert work[4:7] == ["", "", ""] and wrapped[4:7] == ["#3 merged", "", ""]
+        assert work[4:7] == ["-", "", ""] and wrapped[4:7] == ["#3 merged", "", ""]
 
     drive(scenario, size=(140, 40))
 
@@ -619,12 +619,6 @@ def test_what_happens_on_a_pull_request_is_news(world):
         await settle(pilot)
         line = "✓ #7 on sam/busy: its checks are passing, it's approved, 1 new review thread, "
         assert line + "2 new comments" in " ".join(logged(pilot).split())
-        # And it's marked as having changed since you looked, until you open it.
-        assert rows(pilot)[0][4] == "• #7"
-        await open_details(pilot)
-        await pilot.press("escape")
-        await pilot.pause()
-        assert rows(pilot)[0][4] == "#7"
 
     drive(scenario, size=(140, 40))
 
@@ -839,34 +833,6 @@ def test_j_opens_the_ticket_a_branch_is_named_for(world, monkeypatch):
         assert len(world.opened) == 2
 
     drive(scenario)
-
-
-def test_what_youve_looked_at_is_remembered_by_the_next_oo(world, tmp_path):
-    reviewed(world)
-    seen = tmp_path / "prompts" / "seen.json"
-
-    async def first(pilot: Pilot) -> None:
-        assert rows(pilot)[0][4] == "#7"
-
-    drive(first, size=(140, 40))
-    assert json.loads(seen.read_text())["1111-busy"] == NOW.isoformat()
-    # Something happens on it while oo is closed.
-    was = world.github["1111-busy"].pr
-    assert was is not None
-    world.github["1111-busy"] = BranchStatus(
-        pr=PullRequest(7, "open", PR_URL, checks=was.checks, updated=NOW + timedelta(hours=1)),
-        pushed=True,
-    )
-
-    async def second(pilot: Pilot) -> None:
-        assert rows(pilot)[0][4] == "• #7"
-        await open_details(pilot)
-        await pilot.press("escape")
-        await pilot.pause()
-        assert rows(pilot)[0][4] == "#7"
-
-    drive(second, size=(140, 40))
-    assert json.loads(seen.read_text())["1111-busy"] == (NOW + timedelta(hours=1)).isoformat()
 
 
 def test_whats_under_the_list_stays_under_it_however_wide_the_screen(world):

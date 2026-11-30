@@ -239,7 +239,7 @@ open in a browser to know:
 
 | Column | |
 | --- | --- |
-| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. A `•` in front means something has happened on it since you last opened the environment's details, which oo remembers from one run to the next. |
+| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. `-` for a branch with no pull request. |
 | **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3 of 22` instead: where it is in the queue, and nothing about its checks. |
 | **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
 
@@ -287,9 +287,8 @@ environments on that project. Ona knows nothing about them.
   group once it's gone.
 
 They're kept in `groups.json` in the same folder as your [library](#the-library), by
-environment ID, so an environment stays in its group when its branch changes. `seen.json`
-beside it holds which pull requests you've looked at, and `ignored.json` the review threads
-you've said to ignore.
+environment ID, so an environment stays in its group when its branch changes.
+`ignored.json` beside it holds the review threads you've said to ignore.
 
 #### Settings
 

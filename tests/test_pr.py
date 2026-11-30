@@ -18,7 +18,6 @@ def test_number_says_more_only_when_theres_more_to_say():
     assert pr.number(pull("approved")).plain == "#12"  # the Review column says that
     assert pr.number(pull("draft")).plain == "#12 draft"
     assert pr.number(pull("merged")).plain == "#12 merged"
-    assert pr.number(pull(), unread=True).plain == "• #12"
 
 
 def test_checks_in_a_few_characters():

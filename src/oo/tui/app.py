@@ -48,6 +48,8 @@ KEEP_EVERY = REFRESH
 STALE_AFTER = 2 * REFRESH
 
 FLAG = "▲"
+# What the PR column says for a branch that has no pull request.
+NO_PR = "-"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
 # The columns a narrow pane does without, in the order they go.
@@ -319,15 +321,8 @@ class FleetScreen(Screen[None]):
 
     def _github_answered(self, found: dict[str, BranchStatus]) -> None:
         before, self.github, self._github_problem = self.github, found, ""
-        if before is None:
-            # The first answer is how things stand, not news. What you'd looked at before
-            # oo last closed still counts as looked at.
-            for env_id, status in found.items():
-                self.oo.pr_seen.setdefault(env_id, status.pr.updated if status.pr else None)
-            self.oo.pr_seen = {i: when for i, when in self.oo.pr_seen.items() if i in found}
-            store.save_seen(self.oo.pr_seen)
-        else:
-            self._news(before, found)
+        if before is not None:
+            self._news(before, found)  # the first answer is how things stand, not news
         self.draw()
 
     def _news(self, before: dict[str, BranchStatus], now: dict[str, BranchStatus]) -> None:
@@ -537,20 +532,29 @@ class FleetScreen(Screen[None]):
     def _with_reviews(
         self, envs: list[Env], headings: list[str], cells: list[list[Text]]
     ) -> tuple[list[str], list[list[Text]]]:
-        """Give the list a CI and a Review column beside PR, once GitHub has said how they stand."""
-        pulls = [status.pr if (status := self._status(env)) else None for env in envs]
-        if "PR" not in headings or not any(p and (p.checks or p.reviews) for p in pulls):
+        """Give the list a CI and a Review column beside PR, once GitHub has said how they stand.
+
+        A branch with no pull request gets a dash under PR, so that the column never reads
+        as something still on its way.
+        """
+        if "PR" not in headings:
             return headings, cells
         at = headings.index("PR")
+        pulls = [status.pr if (status := self._status(env)) else None for env in envs]
+        cells = [
+            row if pull else [*row[:at], Text(NO_PR, style=render.FAINT), *row[at + 1 :]]
+            for pull, row in zip(pulls, cells, strict=True)
+        ]
+        if not any(p and (p.checks or p.reviews) for p in pulls):
+            return headings, cells
         headings = [*headings[: at + 1], "CI", "Review", *headings[at + 1 :]]
         rows = []
-        for env, pull, row in zip(envs, pulls, cells, strict=True):
+        for pull, row in zip(pulls, cells, strict=True):
             if pull is None:
                 rows.append([*row[: at + 1], Text(""), Text(""), *row[at + 1 :]])
                 continue
-            unread = self.oo.unread(env.id, pull)
             blocking = self.settings.threads_block
-            shown = [pr.number(pull, unread), pr.checks(pull), pr.reviews(pull, blocking)]
+            shown = [pr.number(pull), pr.checks(pull), pr.reviews(pull, blocking)]
             rows.append([*row[:at], *shown, *row[at + 1 :]])
         return headings, rows
 
@@ -735,10 +739,6 @@ class FleetScreen(Screen[None]):
             screen.follow(env, self._status(env))
         if screen not in self.app.screen_stack:
             self.app.push_screen(screen)
-        # Opening it counts as having looked at its pull request.
-        status = self._status(env)
-        self.oo.pr_seen[env.id] = status.pr.updated if status and status.pr else None
-        store.save_seen(self.oo.pr_seen)
         return screen
 
     def action_connect(self) -> None:
@@ -1101,15 +1101,8 @@ class OoApp(App[None]):
         # The Claude Code sessions found running in each environment, when oo last looked.
         self.found: dict[str, list[tmux.Kept]] = {}
         self.leaving = False  # set once oo has been told to quit
-        # When each environment's pull request had last changed, the last time you looked.
-        self.pr_seen: dict[str, datetime | None] = store.load_seen()
         # The review threads you've said to ignore, and how many comments each had then.
         self.ignored: dict[str, int] = store.load_ignored()
-
-    def unread(self, env_id: str, pull: github.PullRequest) -> bool:
-        """Whether something has happened on a pull request since you last looked at it."""
-        seen = self.pr_seen.get(env_id)
-        return pull.open and pull.updated is not None and seen is not None and pull.updated > seen
 
     def action_visit(self, url: str) -> None:
         """Open an address that was clicked on."""
