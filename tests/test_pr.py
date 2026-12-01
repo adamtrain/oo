@@ -21,9 +21,9 @@ def test_number_says_more_only_when_theres_more_to_say():
 
 
 def test_checks_in_a_few_characters():
-    assert pr.checks(pull(checks=Checks("failing", passed=26, failed=1))).plain == "✕ 1 of 27"
-    assert pr.checks(pull(checks=Checks("running", passed=16, running=4))).plain == "» 4 of 20"
-    assert pr.checks(pull(checks=Checks("passing", passed=27, skipped=9))).plain == "✓ 27"
+    assert pr.checks(pull(checks=Checks("failing", passed=26, failed=1))).plain == "✕ 1"
+    assert pr.checks(pull(checks=Checks("running", passed=16, running=4))).plain == "» running"
+    assert pr.checks(pull(checks=Checks("passing", passed=27, skipped=9))).plain == "✓"
     assert pr.checks(pull(checks=Checks())).plain == ""
     assert pr.checks(pull()).plain == ""
     assert pr.checks(pull("merged", checks=Checks("failing", failed=1))).plain == ""

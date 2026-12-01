@@ -6,7 +6,7 @@ import json
 import re
 import shutil
 import subprocess
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import datetime
@@ -121,15 +121,22 @@ def _sorted_state(state: str) -> str:
     return "skipped" if state in SKIPPED else "passed"
 
 
-def _checks(pr: dict[str, Any]) -> list[Check]:
-    """A pull request's checks as they stand: the latest run of each, with the failed first.
+def _checks(pr: dict[str, Any], blocking: Collection[str] = ()) -> list[Check]:
+    """The checks a pull request's merge waits on, as they stand: the latest run of each,
+    with the failed first.
+
+    Those are the ones GitHub says are required of it, and any named in `blocking`: checks
+    that hold a merge up by some other means, which GitHub can't be asked about. The rest
+    are left out, since they change nothing about whether it merges. A pull request with
+    none of either has nothing required of it, so there all its checks are given.
 
     A check that's run again leaves its earlier runs on the commit, often cancelled when
     the new one took over. GitHub has no way to ask for only the current ones, but its
     pages show the latest run of each job in each workflow, for each kind of event that
     sets it off. So does oo: the older ones say nothing about how things stand now.
     """
-    latest: dict[tuple[str, str, str], tuple[int, Check]] = {}
+    latest: dict[tuple[str, str, str], tuple[int, bool, Check]] = {}
+    named = {name.strip().lower() for name in blocking}
     for context in _nodes(_rollup(pr), "contexts"):
         if context.get("__typename") == "StatusContext":
             name, state, url = (
@@ -147,9 +154,14 @@ def _checks(pr: dict[str, Any]) -> list[Check]:
             run = context.get("databaseId") or 0  # these only ever go up
         key = (of, event, name or "a check")
         if key not in latest or run >= latest[key][0]:
-            latest[key] = (run, Check(key[2], _sorted_state(state or ""), url or ""))
+            holds = context.get("isRequired") is True or key[2].lower() in named
+            latest[key] = (run, holds, Check(key[2], _sorted_state(state or ""), url or ""))
+    held = [check for _, holds, check in latest.values() if holds]
     order = {"failed": 0, "running": 1, "passed": 2, "skipped": 3}
-    return sorted((c for _, c in latest.values()), key=lambda c: (order[c.state], c.name.lower()))
+    return sorted(
+        held or (check for _, _, check in latest.values()),
+        key=lambda c: (order[c.state], c.name.lower()),
+    )
 
 
 @dataclass(frozen=True, slots=True)
@@ -185,11 +197,11 @@ class Checks:
         return cls(state, **counted)
 
     @classmethod
-    def from_json(cls, pr: dict[str, Any]) -> Checks | None:
+    def from_json(cls, pr: dict[str, Any], blocking: Collection[str] = ()) -> Checks | None:
         """Checks from a pull request that came with them. None if it didn't."""
         if not isinstance(_rollup(pr).get("contexts"), dict):
             return None
-        return cls.of(_checks(pr))
+        return cls.of(_checks(pr, blocking))
 
 
 def _unresolved(thread: dict[str, Any], ignored: Mapping[str, int]) -> bool:
@@ -272,7 +284,10 @@ class PullRequest:
 
     @classmethod
     def from_json(
-        cls, data: dict[str, Any], ignored: Mapping[str, int] | None = None
+        cls,
+        data: dict[str, Any],
+        ignored: Mapping[str, int] | None = None,
+        blocking: Collection[str] = (),
     ) -> PullRequest:
         state = (data.get("state") or "").lower()
         reviews = Reviews.from_json(data, ignored)
@@ -291,7 +306,7 @@ class PullRequest:
             state=state,
             url=data.get("url", ""),
             title=data.get("title") or "",
-            checks=Checks.from_json(data),
+            checks=Checks.from_json(data, blocking),
             reviews=reviews,
             conflicts=data.get("mergeable") == "CONFLICTING",
             comments=(data.get("comments") or {}).get("totalCount") or 0,
@@ -313,12 +328,15 @@ def _repo(url: str) -> tuple[str, str] | None:
     return (match[1], match[2]) if match else None
 
 
-# A commit's checks, a hundred at a time. `@after` is where a later page starts.
+# A commit's checks, a hundred at a time. `@after` is where a later page starts. `@number`
+# is the pull request's: whether a check is required depends on where it's merging to.
 CONTEXTS = (
     "contexts(first: 100@after) { pageInfo { hasNextPage endCursor } nodes { __typename"
     " ... on CheckRun { name status conclusion detailsUrl databaseId"
+    " isRequired(pullRequestNumber: @number)"
     " checkSuite { workflowRun { event workflow { name } } } }"
-    " ... on StatusContext { context state targetUrl } } }"
+    " ... on StatusContext { context state targetUrl"
+    " isRequired(pullRequestNumber: @number) } } }"
 )
 # The most pages of them to go back for. More than this is somebody's runaway workflow.
 PAGES = 5
@@ -326,12 +344,13 @@ REST = (
     "query($owner: String!, $name: String!, $number: Int!, $after: String!) {"
     " repository(owner: $owner, name: $name) { pullRequest(number: $number) {"
     " commits(last: 1) { nodes { commit { statusCheckRollup { "
-    + CONTEXTS.replace("@after", ", after: $after")
+    + CONTEXTS.replace("@after", ", after: $after").replace("@number", "$number")
     + " } } } } } } }"
 )
 
-# What more to ask about each pull request for the full-screen list: how its checks and
-# reviews stand.
+# What's asked about every pull request, and what more for the full-screen list: how its
+# checks and reviews stand. That takes its number, so it's asked once that's known.
+BRIEF = "number state isDraft reviewDecision url"
 # The last few commits come too, to tell an approval of the work as it stands from an older one.
 MORE = (
     " title mergeable updatedAt comments { totalCount } reviewRequests { totalCount }"
@@ -391,21 +410,37 @@ def _rest_of_checks(repo: tuple[str, str], pr: dict[str, Any]) -> None:
         contexts["pageInfo"] = more.get("pageInfo")
 
 
-def _ask(
-    repo: tuple[str, str], envs: list[Env], more: bool, ignored: Mapping[str, int]
-) -> dict[str, BranchStatus]:
-    """One GraphQL query per repository, covering every environment in it."""
+def _repository(query: str, repo: tuple[str, str], **values: str) -> dict[str, Any]:
+    """What GitHub says of `repo`, asked `query`."""
     owner, name = repo
+    data, problem = _gh(query, owner=owner, name=name, **values)
+    repository = (data.get("data") or {}).get("repository")
+    if not isinstance(repository, dict):
+        errors = [e.get("message", "") for e in data.get("errors") or []]
+        raise GitHubError("; ".join(errors) or problem or f"No answer for {owner}/{name}.")
+    return repository
+
+
+def _ask(
+    repo: tuple[str, str],
+    envs: list[Env],
+    more: bool,
+    ignored: Mapping[str, int],
+    blocking: Collection[str],
+) -> dict[str, BranchStatus]:
+    """One GraphQL query per repository, covering every environment in it.
+
+    With `more`, a second follows for the pull requests the first one found.
+    """
     params = ["$owner: String!", "$name: String!"]
     fields = []
-    values = {"owner": owner, "name": name}
+    values = {}
     for i, env in enumerate(envs):
         params.append(f"$b{i}: String!")
         values[f"b{i}"] = env.branch
         fields.append(
             f"p{i}: pullRequests(headRefName: $b{i}, first: 1, "
-            "orderBy: {field: CREATED_AT, direction: DESC}) "
-            f"{{ nodes {{ number state isDraft reviewDecision url{MORE if more else ''} }} }}"
+            f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {BRIEF} }} }}"
         )
         if SHA.fullmatch(env.commit):
             params.append(f"$c{i}: GitObjectID!")
@@ -413,25 +448,32 @@ def _ask(
             fields.append(f"c{i}: object(oid: $c{i}) {{ oid }}")
     if more:
         fields.append("queue: mergeQueue { entries { totalCount } }")
-    query = (
-        f"query({', '.join(params)}) "
-        f"{{ repository(owner: $owner, name: $name) {{ {' '.join(fields)} }} }}"
-    )
-    data, problem = _gh(query, **values)
-    repository = (data.get("data") or {}).get("repository")
-    if repository is None:
-        errors = [e.get("message", "") for e in data.get("errors") or []]
-        raise GitHubError("; ".join(errors) or problem or f"No answer for {owner}/{name}.")
+    query = "query(%s) { repository(owner: $owner, name: $name) { %s } }"
+    repository = _repository(query % (", ".join(params), " ".join(fields)), repo, **values)
+
+    pulls: dict[int, dict[str, Any]] = {}
+    for i in range(len(envs)):
+        nodes = (repository.get(f"p{i}") or {}).get("nodes") or []
+        if nodes and isinstance(nodes[0], dict):
+            pulls[i] = nodes[0]
+    numbered = {i: n for i, pr in pulls.items() if isinstance(n := pr.get("number"), int)}
+    if more and numbered:
+        fields = [
+            f"q{i}: pullRequest(number: {n}) {{ {BRIEF}{MORE.replace('@number', str(n))} }}"
+            for i, n in numbered.items()
+        ]
+        full = _repository(query % (", ".join(params[:2]), " ".join(fields)), repo)
+        for i in numbered:
+            if isinstance(found := full.get(f"q{i}"), dict):
+                pulls[i] = found
+                _rest_of_checks(repo, found)
 
     statuses = {}
     queue = _dig(repository, "queue", "entries", "totalCount")
     for i, env in enumerate(envs):
-        nodes = (repository.get(f"p{i}") or {}).get("nodes") or []
         pushed = repository[f"c{i}"] is not None if f"c{i}" in repository else None
-        if nodes:
-            _rest_of_checks(repo, nodes[0])
         statuses[env.id] = BranchStatus(
-            pr=PullRequest.from_json(nodes[0], ignored) if nodes else None,
+            pr=PullRequest.from_json(pulls[i], ignored, blocking) if i in pulls else None,
             pushed=pushed,
             queue=queue if isinstance(queue, int) else None,
         )
@@ -439,13 +481,17 @@ def _ask(
 
 
 def lookup(
-    envs: list[Env], more: bool = False, ignored: Mapping[str, int] | None = None
+    envs: list[Env],
+    more: bool = False,
+    ignored: Mapping[str, int] | None = None,
+    blocking: Collection[str] = (),
 ) -> dict[str, BranchStatus]:
     """Each environment's pull request and push status, keyed by environment ID.
 
     Environments on main are left out: it has no pull request of its own to show. With
     `more`, each pull request comes with how its checks and reviews stand. Review threads
-    in `ignored` aren't counted, until more is said in them.
+    in `ignored` aren't counted, until more is said in them. Only the checks its merge
+    waits on are: the required ones, and any named in `blocking`.
     """
     if not shutil.which("gh"):
         raise NoGh("gh isn't installed.")
@@ -455,7 +501,8 @@ def lookup(
             by_repo.setdefault(repo, []).append(env)
     statuses: dict[str, BranchStatus] = {}
     with ThreadPoolExecutor() as pool:
-        asked = pool.map(lambda repo: _ask(repo, by_repo[repo], more, ignored or {}), by_repo)
+        ask = lambda repo: _ask(repo, by_repo[repo], more, ignored or {}, blocking)  # noqa: E731
+        asked = pool.map(ask, by_repo)
         for found in asked:
             statuses.update(found)
     return statuses
@@ -542,10 +589,12 @@ query($owner: String!, $name: String!, $number: Int!) {
     } }
   } }
 }
-""".replace("@contexts", CONTEXTS.replace("@after", ""))
+""".replace("@contexts", CONTEXTS.replace("@after", "").replace("@number", "$number"))
 
 
-def parse_detail(pr: dict[str, Any], ignored: Mapping[str, int] | None = None) -> Detail:
+def parse_detail(
+    pr: dict[str, Any], ignored: Mapping[str, int] | None = None, blocking: Collection[str] = ()
+) -> Detail:
     """A pull request in full, from what GitHub sent about it."""
     ignored = ignored or {}
     said = {
@@ -616,7 +665,7 @@ def parse_detail(pr: dict[str, Any], ignored: Mapping[str, int] | None = None) -
         )
     remarks.sort(key=lambda remark: remark.when.timestamp() if remark.when else 0)
 
-    summary = PullRequest.from_json(pr, ignored)
+    summary = PullRequest.from_json(pr, ignored, blocking)
     return Detail(
         number=summary.number,
         title=summary.title,
@@ -633,13 +682,18 @@ def parse_detail(pr: dict[str, Any], ignored: Mapping[str, int] | None = None) -
         queued=summary.queued,
         queue=summary.queue,
         updated=summary.updated,
-        checks=tuple(_checks(pr)),
+        checks=tuple(_checks(pr, blocking)),
         reviewers=tuple(reviewers),
         remarks=tuple(remarks),
     )
 
 
-def detail(repo_url: str, number: int, ignored: Mapping[str, int] | None = None) -> Detail:
+def detail(
+    repo_url: str,
+    number: int,
+    ignored: Mapping[str, int] | None = None,
+    blocking: Collection[str] = (),
+) -> Detail:
     """Everything about one pull request. Raises GitHubError if GitHub won't say."""
     if not shutil.which("gh"):
         raise NoGh("gh isn't installed.")
@@ -652,4 +706,4 @@ def detail(repo_url: str, number: int, ignored: Mapping[str, int] | None = None)
         errors = [e.get("message", "") for e in data.get("errors") or []]
         raise GitHubError("; ".join(errors) or problem or f"No pull request #{number}.")
     _rest_of_checks(repo, pr)
-    return parse_detail(pr, ignored)
+    return parse_detail(pr, ignored, blocking)

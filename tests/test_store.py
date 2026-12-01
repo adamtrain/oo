@@ -24,8 +24,18 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
     assert Settings.load() == Settings(keep_bk=False, follow=True)
     Settings(keep_bk=True, follow=False).save()
     kept = json.loads((folder / "settings.json").read_text())
-    assert kept == {"keep_bk": True, "follow": False, "threads_block": False}
+    assert kept == {
+        "keep_bk": True,
+        "follow": False,
+        "threads_block": False,
+        "blocking": ["branch-freshness"],
+    }
     assert Settings.load() == Settings(keep_bk=True, follow=False)
+    # The checks that hold a merge up without being required are yours to name, or to clear.
+    Settings(blocking=("lint", "deploy preview")).save()
+    assert Settings.load().blocking == ("lint", "deploy preview")
+    Settings(blocking=()).save()
+    assert Settings.load().blocking == ()
 
 
 def test_a_mangled_file_counts_as_empty(folder):

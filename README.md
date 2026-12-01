@@ -242,8 +242,13 @@ open in a browser to know:
 | Column | |
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. `-` for a branch with no pull request. |
-| **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. |
+| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. |
 | **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in green, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
+
+Only the checks a merge waits on count: the ones GitHub says are required of the pull
+request, and any you've named in the [settings](#settings) as holding it up without being
+required, which is `branch-freshness` to begin with. An optional check failing says nothing
+here. A pull request with nothing required of it has all its checks counted.
 
 A check counts as its latest run. One that's run again leaves its earlier runs on the commit,
 often cancelled, and those say nothing about how things stand now.
@@ -308,6 +313,10 @@ environment ID, so an environment stays in its group when its branch changes.
 - **Treat unresolved review threads as blocking.** Off to begin with. Off, a pull request's
   unresolved threads are only shown. On, they flag it as wanting you, and it isn't called
   ready to merge until they're resolved.
+- **Checks that block a merge without being required.** Their names, with commas between:
+  `branch-freshness` to begin with. GitHub says which checks are required of a pull request,
+  but not which hold it up some other way, so those are yours to name. They count along
+  with the required ones, and no others do.
 
 ### An environment's details
 

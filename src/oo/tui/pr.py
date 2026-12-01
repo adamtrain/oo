@@ -34,7 +34,8 @@ def queued(place: int, of: int = 0) -> str:
 
 
 def checks(pr: PullRequest) -> Text:
-    """How its checks stand, like `✕ 1 of 27`, `» 4 of 27` or `✓ 27`.
+    """How the checks its merge waits on stand: `✕ 2` with how many have failed, `» running`
+    or `✓`.
 
     One in the merge queue says where it is in that instead, like `queued 3`: its checks
     are the queue's business by then. How long the queue is goes for every pull request in
@@ -46,10 +47,10 @@ def checks(pr: PullRequest) -> Text:
     if not pr.open or found is None or not found.total:
         return Text("")
     if found.state == "failing":
-        return Text(f"✕ {found.failed} of {found.total}", style=render.ERROR)
+        return Text(f"✕ {found.failed}", style=render.ERROR)
     if found.state == "running":
-        return Text(f"» {found.running} of {found.total}", style=render.AMBER)
-    return Text(f"✓ {found.passed}", style=render.GREEN)
+        return Text("» running", style=render.AMBER)
+    return Text("✓", style=render.GREEN)
 
 
 def reviews(pr: PullRequest, threads_block: bool = False) -> Text:

@@ -173,7 +173,7 @@ class World:
         self.asked_github: list[int] = []
         self.ended: list[tuple[str, str]] = []
 
-    def detail(self, repo_url, number, ignored=None):
+    def detail(self, repo_url, number, ignored=None, blocking=()):
         self.asked_github.append(number)
         return self.pull
 
@@ -219,7 +219,9 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(ona, "list_projects", lambda: [WIDGETS, GADGETS])
     monkeypatch.setattr(ona, "list_classes", lambda: [TOKYO, FRANKFURT])
     monkeypatch.setattr(ona, "quietly", world.quietly)
-    monkeypatch.setattr(github, "lookup", lambda envs, more=False, ignored=None: dict(world.github))
+    monkeypatch.setattr(
+        github, "lookup", lambda envs, more=False, ignored=None, blocking=(): dict(world.github)
+    )
     monkeypatch.setattr(github, "detail", world.detail)
     monkeypatch.setattr(ssh, "configured", lambda env_id: True)
     monkeypatch.setattr(
@@ -572,10 +574,10 @@ def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
             "", "Branch", "Status", "Active", "PR", "CI", "Review", "Changes", "Attention",
         ]  # fmt: skip
         busy, idle, work, wrapped = rows(pilot)
-        assert busy[4:7] == ["#7", "✕ 1 of 27", "in review · 2 open"]
+        assert busy[4:7] == ["#7", "✕ 1", "in review · 2 open"]
         assert busy[0] == "▲" and busy[-1] == "CI failing"
         # Good news isn't something to act on, so it gets no flag of its own.
-        assert idle[4:7] == ["#8", "✓ 27", "approved"]
+        assert idle[4:7] == ["#8", "✓", "approved"]
         assert idle[-1] == "idle 3h, ready to merge"
         assert work[4:7] == ["-", "", ""] and wrapped[4:7] == ["#3 merged", "", ""]
 
@@ -861,7 +863,7 @@ def test_whats_under_the_list_stays_under_it_however_wide_the_screen(world):
         table = fleet(pilot).query_one(EnvTable)
         assert detail.region.y > table.region.y and detail.region.x == table.region.x
         said = shown(detail)
-        assert "#7 Add the export" in said and "✕ 1 of 27  in review" in said
+        assert "#7 Add the export" in said and "✕ 1  in review" in said
 
     drive(scenario, size=(200, 40))
 
@@ -1278,6 +1280,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "keep_bk": True,
             "follow": True,
             "threads_block": False,
+            "blocking": ["branch-freshness"],
         }
         # And off again: nothing more is copied anywhere.
         await pilot.press("comma")

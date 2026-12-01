@@ -462,7 +462,7 @@ class DetailsScreen(Screen[None]):
 
     def _ask_github(self, repo_url: str, number: int, ignored: dict[str, int]) -> None:
         try:
-            found = github.detail(repo_url, number, ignored)
+            found = github.detail(repo_url, number, ignored, self.fleet.settings.blocking)
         except github.GitHubError as e:
             self._on_ui(self.query_one("#pull-page", Static).update, render.error_line(str(e)))
             return

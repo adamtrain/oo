@@ -271,7 +271,9 @@ class FleetScreen(Screen[None]):
             return
         self._github_asked, self._github_about = time.monotonic(), about
         try:
-            found = github.lookup(envs, more=True, ignored=dict(self.oo.ignored))
+            found = github.lookup(
+                envs, more=True, ignored=dict(self.oo.ignored), blocking=self.settings.blocking
+            )
         except NoGh:
             self._no_gh = True
             return
@@ -941,6 +943,8 @@ class FleetScreen(Screen[None]):
             settings.save()
             if self._answered:
                 self.draw()  # what counts as wanting you may have changed
+            if settings.blocking != was.blocking:
+                self.action_reload()  # which checks count has changed, so GitHub is asked now
             if settings.keep_bk == was.keep_bk:
                 return
             if settings.keep_bk:
@@ -1058,7 +1062,7 @@ class OoApp(App[None]):
     OptionList, OptionList:focus { border: none; background: transparent; }
     Checkbox > .toggle--button { color: $panel; background: $panel; }
     Checkbox.-on > .toggle--button { color: $success; background: $panel; }
-    SettingsScreen Checkbox { margin-top: 1; }
+    SettingsScreen Checkbox, SettingsScreen Label { margin-top: 1; }
 
     ModalScreen { align: center middle; }
     .box {

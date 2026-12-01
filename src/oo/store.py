@@ -45,6 +45,10 @@ def _write(name: str, data: dict[str, Any]) -> None:
     temp.replace(folder / name)
 
 
+# The checks counted as holding a merge up, besides the ones GitHub says are required.
+BLOCKING = ("branch-freshness",)
+
+
 @dataclass(slots=True)
 class Settings:
     """What you've chosen in `oo ui`'s settings."""
@@ -58,19 +62,29 @@ class Settings:
     # Whether a pull request with unresolved review threads counts as held up by them.
     # GitHub merges with threads open, so they're only shown unless you say otherwise.
     threads_block: bool = False
+    # Checks that hold a merge up without GitHub calling them required, by name. They count
+    # along with the required ones, and no others do.
+    blocking: tuple[str, ...] = BLOCKING
 
     @classmethod
     def load(cls) -> Settings:
         kept = _read(SETTINGS)
+        named = kept.get("blocking")
         return cls(
             keep_bk=kept.get("keep_bk") is True,
             follow=kept.get("follow") is not False,
             threads_block=kept.get("threads_block") is True,
+            blocking=tuple(name for name in named if isinstance(name, str) and name.strip())
+            if isinstance(named, list)
+            else BLOCKING,
         )
 
     def save(self) -> None:
         kept = {"keep_bk": self.keep_bk, "follow": self.follow}
-        _write(SETTINGS, {**kept, "threads_block": self.threads_block})
+        _write(
+            SETTINGS,
+            {**kept, "threads_block": self.threads_block, "blocking": list(self.blocking)},
+        )
 
 
 def load_ignored() -> dict[str, int]:

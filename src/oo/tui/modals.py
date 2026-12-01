@@ -116,17 +116,33 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 classes="hint",
                 markup=False,
             )
+            yield Label("Checks that block a merge without being required")
+            yield Input(
+                ", ".join(self.settings.blocking),
+                placeholder="Their names, with commas between",
+                id="blocking",
+                compact=True,
+            )
+            yield Static(
+                "Only the checks a merge waits on are counted: the ones GitHub says are "
+                "required, and these. A pull request with none of either has all of its "
+                "checks counted.",
+                classes="hint",
+                markup=False,
+            )
             with Horizontal(classes="buttons"):
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
 
     @on(Button.Pressed, "#save")
     def _save(self) -> None:
+        named = self.query_one("#blocking", Input).value.split(",")
         self.dismiss(
             Settings(
                 keep_bk=self.query_one("#keep-bk", Checkbox).value,
                 follow=self.query_one("#follow", Checkbox).value,
                 threads_block=self.query_one("#threads-block", Checkbox).value,
+                blocking=tuple(name.strip() for name in named if name.strip()),
             )
         )
 

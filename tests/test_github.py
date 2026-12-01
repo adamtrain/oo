@@ -229,6 +229,38 @@ def test_ready_means_approved_passing_and_clear():
     assert PullRequest.from_json({**approved, **passing, **open_thread}).ready
 
 
+def test_only_the_checks_a_merge_waits_on_count():
+    def status(name: str, state: str, required: bool = False) -> dict:
+        return {
+            "__typename": "StatusContext",
+            "context": name,
+            "state": state,
+            "isRequired": required,
+        }
+
+    pr = checked(
+        {**run("label policy", "SUCCESS"), "isRequired": True},
+        {**run("flaky e2e", "FAILURE"), "isRequired": False},
+        status("buildkite/pr", "PENDING", required=True),
+        status("branch-freshness", "FAILURE"),
+        status("coverage", "FAILURE"),
+    )
+    # GitHub says which are required of it. The optional ones failing change nothing.
+    assert [(c.name, c.state) for c in github._checks(pr)] == [
+        ("buildkite/pr", "running"),
+        ("label policy", "passed"),
+    ]
+    assert github.Checks.from_json(pr) == github.Checks("running", passed=1, running=1)
+    # One that holds it up without being required is counted when it's named.
+    named = github.Checks.from_json(pr, blocking=["Branch-Freshness"])
+    assert named == github.Checks("failing", passed=1, failed=1, running=1)
+    # Where nothing is required and nothing named, they all count.
+    loose = checked(run("unit", "FAILURE"), status("coverage", "SUCCESS"))
+    assert github.Checks.from_json(loose, blocking=["branch-freshness"]) == github.Checks(
+        "failing", passed=1, failed=1
+    )
+
+
 def test_only_the_latest_run_of_each_check_counts():
     def checks(*contexts: dict) -> github.Checks | None:
         return PullRequest.from_json({"number": 1, "state": "OPEN", **checked(*contexts)}).checks
@@ -277,13 +309,18 @@ def test_an_ignored_thread_isnt_counted_until_more_is_said_in_it():
 
 
 def test_lookup_asks_for_more_only_when_told_to(gh):
-    gh.answer = {"data": {"repository": {"p0": {"nodes": [MORE]}}}}
+    brief = {"number": 7, "state": "OPEN", "url": "u"}
+    gh.answer = {"data": {"repository": {"p0": {"nodes": [brief]}, "q0": {**MORE, "number": 7}}}}
     env = Env.from_json(raw_env("1", "sam/feat"))
-    brief = github.lookup([env])["1"].pr
-    assert brief is not None and brief.checks is not None  # it reads whatever comes back
+    found = github.lookup([env])["1"].pr
+    assert found is not None and found.checks is None and len(gh.calls) == 1
     assert "statusCheckRollup" not in " ".join(gh.calls[0])
-    github.lookup([env], more=True)
-    assert "databaseId" in " ".join(gh.calls[1])
+    # The rest is asked once its number is known: which checks are required goes by that.
+    found = github.lookup([env], more=True)["1"].pr
+    assert found is not None and found.checks is not None
+    assert "statusCheckRollup" not in " ".join(gh.calls[1])
+    asked = " ".join(gh.calls[2])
+    assert "q0: pullRequest(number: 7)" in asked and "isRequired(pullRequestNumber: 7)" in asked
 
 
 def test_lookup_says_how_long_the_merge_queue_is(gh):
