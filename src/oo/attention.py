@@ -14,7 +14,7 @@ IDLE_AFTER = timedelta(hours=1)
 
 @dataclass(frozen=True, slots=True)
 class Flag:
-    kind: str  # idle, merged, unpushed, ci, changes, threads, conflicts, queued or ready
+    kind: str  # idle, merged, unpushed, ci, changes, threads, conflicts or ready
     short: str  # for the list, e.g. `idle 3h`
     detail: str  # a sentence saying what's up
     good: bool = False  # whether it's good news, like a pull request that's ready to merge
@@ -89,15 +89,15 @@ def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
     don't keep it from being ready, unless `threads_block` says to treat them as if they did.
     An approval gone stale isn't flagged either: the Review column says so, and that's enough.
 
-    A draft's failing checks aren't flagged: it's a draft because it isn't finished. Nor are
-    those of one in the merge queue, which has its checks in hand.
+    A draft's failing checks aren't flagged: it's a draft because it isn't finished. And
+    nothing at all is said of one in the merge queue: it's on its way, and wants nothing of
+    you.
     """
     found = []
-    if not pr.open:
+    if not pr.open or pr.queued is not None:
         return found
     checks, reviews = pr.checks, pr.reviews
-    waiting = pr.queued is not None
-    if checks and checks.state == "failing" and pr.state != "draft" and not waiting:
+    if checks and checks.state == "failing" and pr.state != "draft":
         found.append(
             Flag(
                 "ci",
@@ -121,16 +121,6 @@ def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
         )
     if pr.conflicts:
         found.append(Flag("conflicts", "conflicts", f"#{pr.number} conflicts with its base."))
-    if waiting:
-        of = f" of {pr.queue}" if pr.queue >= (pr.queued or 0) else ""
-        found.append(
-            Flag(
-                "queued",
-                "in merge queue",
-                f"#{pr.number} is in the merge queue: {pr.queued}{of}.",
-                good=True,
-            )
-        )
     if pr.ready and not held:
         found.append(
             Flag(

@@ -54,7 +54,8 @@ def checks(pr: PullRequest) -> Text:
 
 def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     """Where its reviews have got to: `changes: sam`, `approved`, `stale approval`, `in review`
-    or `2 commented`.
+    or `2 commented`. In the merge queue it's `queued`, and that's all: its reviews are done
+    with, and so are its threads.
 
     It's how things stand, not a tally: one approval of the work as it is makes it
     `approved`, and nobody is counted who's still to answer. An approval from before work
@@ -62,6 +63,8 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     counted quietly, unless `threads_block` says they hold it up.
     """
     found = pr.reviews
+    if pr.open and pr.queued is not None:
+        return Text("queued", style=render.GREEN)
     if not pr.open or found is None:
         return Text("")
     if found.changes:

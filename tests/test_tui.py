@@ -741,7 +741,7 @@ def test_in_the_merge_queue_a_pull_request_shows_its_place_not_its_checks(world)
 
     async def scenario(pilot: Pilot) -> None:
         busy = rows(pilot)[0]
-        assert busy[5] == "queued 3" and busy[0] == "" and busy[-1] == "in merge queue"
+        assert busy[5:7] == ["queued 3", "queued"] and busy[0] == "" and busy[-1] == ""
         # How long the queue is stays in the corner under the list, whatever the cursor is on.
         assert fleet(pilot).query_one("#detail", Static).border_title == ""
         waiting = BranchStatus(pr=queued, pushed=True, queue=22)

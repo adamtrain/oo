@@ -243,7 +243,7 @@ open in a browser to know:
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. `-` for a branch with no pull request. |
 | **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. |
-| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
+| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in green, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
 
 A check counts as its latest run. One that's run again leaves its earlier runs on the commit,
 often cancelled, and those say nothing about how things stand now.
@@ -254,8 +254,9 @@ make an approval stale.
 
 These add to what gets a `▲`: **CI failing** (not on a draft, or in the merge queue),
 **changes asked**, and **conflicts** with its base. A stale approval doesn't: the Review
-column says so, and that's all. In green, and not flagged, are **in merge queue** and **ready to merge**: an
-approved pull request that's passing and clear.
+column says so, and that's all. In green, and not flagged, is **ready to merge**: an
+approved pull request that's passing and clear. A pull request in the merge queue adds
+nothing to the Attention column: it's on its way.
 
 Unresolved review threads are counted but don't hold a pull request up, since GitHub merges
 with them open. A [setting](#settings) has them flagged as **2 threads** and kept out of

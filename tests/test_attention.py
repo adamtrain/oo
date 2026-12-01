@@ -114,12 +114,10 @@ def test_a_pull_request_thats_ready_is_good_news():
     assert (flag.kind, flag.short, flag.good) == ("ready", "ready to merge", True)
 
 
-def test_in_the_merge_queue_its_place_is_all_there_is_to_say():
-    failing, approved = Checks("failing", failed=1), Reviews(approved=("s",))
-    queued = pull("approved", checks=failing, reviews=approved, queued=3, queue=22)
-    [flag] = attention.review(queued)
-    assert (flag.kind, flag.short, flag.good) == ("queued", "in merge queue", True)
-    assert flag.detail == "#12 is in the merge queue: 3 of 22."
+def test_in_the_merge_queue_a_pull_request_wants_nothing_of_you():
+    failing, asked = Checks("failing", failed=1), Reviews(changes=("s",), threads=2)
+    queued = pull("approved", checks=failing, reviews=asked, conflicts=True, queued=3, queue=22)
+    assert attention.review(queued, threads_block=True) == []
 
 
 def test_an_approval_gone_stale_isnt_flagged_or_called_ready():

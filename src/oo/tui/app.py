@@ -655,7 +655,9 @@ class FleetScreen(Screen[None]):
         if pull is not None and pull.title:
             number = (f"#{pull.number}", links.to(pull.url, render.FAINT) if pull.url else "")
             lines.append(Text.assemble(number, " ", pull.title))
+            # In the merge queue its place there is all there is to say of it.
             reviews = pr.reviews(pull, self.settings.threads_block)
+            reviews = Text("") if pull.open and pull.queued is not None else reviews
             stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
             if stands:
                 lines.append(Text("  ").join(stands))

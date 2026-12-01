@@ -31,6 +31,9 @@ def test_checks_in_a_few_characters():
     queued = pull("approved", checks=Checks("running", running=4), queued=3, queue=22)
     assert pr.checks(queued).plain == "queued 3"
     assert pr.checks(pull(queued=1)).plain == "queued 1"
+    # And for its reviews: who approved it and what's still open are behind it.
+    waiting = pull("approved", reviews=Reviews(approved=("s",), threads=2), queued=3)
+    assert pr.reviews(waiting, threads_block=True).plain == "queued"
 
 
 def test_reviews_in_a_few_words():
