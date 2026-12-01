@@ -16,10 +16,12 @@ from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
+from textual.containers import Horizontal
 from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
 from textual.theme import Theme
+from textual.timer import Timer
 from textual.widgets import DataTable, Static
 
 from .. import attention, github, ona, prompts, render, store, tmux
@@ -47,6 +49,10 @@ QUEUED_EVERY = 30.0
 # the list on screen can get before it asks Ona what's running for itself.
 KEEP_EVERY = REFRESH
 STALE_AFTER = 2 * REFRESH
+
+# What turns at the end of the strip while Ona or GitHub is being asked, and how fast.
+SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
+SPIN_EVERY = 0.1
 
 FLAG = "▲"
 # What the PR column says for a branch that has no pull request.
@@ -150,6 +156,9 @@ class FleetScreen(Screen[None]):
         self._leaving = threading.Event()
         self._listed = 0.0  # when Ona last gave us the list, on the monotonic clock
         self._loading = False
+        self._asking = ""  # who's being asked just now, Ona or GitHub, if either is
+        self._spinner: Timer | None = None
+        self._frame = 0
         self._answered = False  # whether Ona has ever given us the list
         self._problem = ""  # why the list couldn't be refreshed, while it can't
         self._no_gh = False
@@ -176,7 +185,9 @@ class FleetScreen(Screen[None]):
         self._ssh_setup = threading.Lock()
 
     def compose(self) -> ComposeResult:
-        yield Static("", id="strip")
+        with Horizontal(id="top"):
+            yield Static("", id="strip")
+            yield Static("", id="asking")
         yield EnvTable(id="envs", cursor_type="row")
         yield Static("", id="detail")
         yield Static("", id="latest")
@@ -186,6 +197,7 @@ class FleetScreen(Screen[None]):
         self._home = threading.get_ident()
         self.query_one(EnvTable).focus()
         self.show_working("Asking Ona…")
+        self._spinner = self.set_interval(SPIN_EVERY, self._spin, pause=True)
         self.reload()
         self.set_interval(REFRESH, self.reload)
         self.keeping = threading.Thread(target=self._keep, daemon=True)
@@ -308,6 +320,7 @@ class FleetScreen(Screen[None]):
 
     def _load(self) -> None:
         try:
+            self.on_ui(self.asking, "Ona")
             try:
                 envs = by_branch(ona.list_envs(timeout=30))
             except OnaError as e:
@@ -316,7 +329,27 @@ class FleetScreen(Screen[None]):
             self.on_ui(self._loaded, envs)
             self._ask_github(envs)
         finally:
+            # Said before the next round can start, so that it can't unsay that one's.
+            self.on_ui(self.asking, "")
             self._loading = False
+
+    def asking(self, who: str) -> None:
+        """Say at the end of the strip that `who` is being asked, or with "" that nobody is."""
+        self._asking = who
+        if self._spinner:
+            (self._spinner.resume if who else self._spinner.pause)()
+        self._show_asking()
+
+    def _spin(self) -> None:
+        self._frame += 1
+        self._show_asking()
+
+    def _show_asking(self) -> None:
+        said = Text()
+        if self._asking:
+            turn = SPINNER[self._frame % len(SPINNER)]
+            said = Text.assemble((turn, render.ACCENT), (f" asking {self._asking}", render.FAINT))
+        self.query_one("#asking", Static).update(said)
 
     def _ask_github(self, envs: list[Env]) -> None:
         """Ask GitHub about the branches, if it's been a while or they've changed."""
@@ -327,6 +360,7 @@ class FleetScreen(Screen[None]):
         if self._no_gh or (about == self._github_about and waited < every):
             return
         self._github_asked, self._github_about = time.monotonic(), about
+        self.on_ui(self.asking, "GitHub")
         try:
             found = github.lookup(
                 envs, more=True, ignored=dict(self.oo.ignored), blocking=self.settings.blocking
@@ -1382,7 +1416,9 @@ class OoApp(App[None]):
     TITLE = "oo"
     ENABLE_COMMAND_PALETTE = False
     CSS = """
-    #strip { height: 1; background: $panel; }
+    #top { height: 1; background: $panel; }
+    #strip { width: 1fr; }
+    #asking { width: auto; padding: 0 1; }
     #envs { height: 1fr; }
     #detail {
         height: auto; max-height: 8; padding: 0 1; border-top: solid $panel;

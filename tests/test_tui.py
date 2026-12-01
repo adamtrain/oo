@@ -1244,6 +1244,49 @@ def test_says_when_ona_stops_answering_and_when_its_back(world):
     drive(scenario)
 
 
+def test_the_strip_says_who_is_being_asked_for_as_long_as_they_are(world, monkeypatch):
+    ona_answers, github_answers = threading.Event(), threading.Event()
+    listed = world.list_envs
+
+    def list_envs(timeout=None):
+        ona_answers.wait(5)
+        return listed(timeout)
+
+    def lookup(envs, more=False, ignored=None, blocking=()):
+        github_answers.wait(5)
+        return dict(world.github)
+
+    monkeypatch.setattr(ona, "list_envs", list_envs)
+    monkeypatch.setattr(github, "lookup", lookup)
+
+    async def go() -> None:
+        async with OoApp().run_test(size=(120, 40)) as pilot:
+
+            def asking() -> str:
+                return text_of(fleet(pilot), "#asking").strip()
+
+            # From the start, before there's a list to show.
+            await until(pilot, lambda: asking().endswith("asking Ona"), "Ona to be asked")
+            first = asking()
+            await until(pilot, lambda: asking() != first, "the spinner to turn")
+            assert asking().endswith("asking Ona")
+            ona_answers.set()
+            await until(pilot, lambda: asking().endswith("asking GitHub"), "GitHub to be asked")
+            assert len(rows(pilot)) == 4  # the list is up while GitHub is still being asked
+            github_answers.set()
+            await settle(pilot)
+            assert asking() == ""
+            # And each time it's asked again.
+            ona_answers.clear()
+            await pilot.press("r")
+            await until(pilot, lambda: asking().endswith("asking Ona"), "Ona to be asked again")
+            ona_answers.set()
+            await settle(pilot)
+            assert asking() == ""
+
+    asyncio.run(go())
+
+
 def test_no_environments_points_at_making_one(world):
     world.envs.clear()
 
