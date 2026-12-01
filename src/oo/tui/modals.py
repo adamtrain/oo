@@ -67,6 +67,94 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+# Where an environment can be opened, as OpenScreen gives each back.
+SESSION, DESKTOP, TERMINAL, EDITOR, PULL, TICKET = (
+    "session",
+    "desktop",
+    "terminal",
+    "editor",
+    "pull",
+    "ticket",
+)
+
+
+class OpenScreen(ModalScreen[str | None]):
+    """Where to open an environment: move to one and press Enter, or press its key.
+
+    `pull` and `ticket` say what its pull request and its ticket are called. One it doesn't
+    have is listed all the same, greyed out and saying so, and can't be chosen.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("n", f"choose('{SESSION}')", show=False),
+        Binding("c", f"choose('{DESKTOP}')", show=False),
+        Binding("t", f"choose('{TERMINAL}')", show=False),
+        Binding("e", f"choose('{EDITOR}')", show=False),
+        Binding("p,g", f"choose('{PULL}')", show=False),
+        Binding("j", f"choose('{TICKET}')", show=False),
+        Binding("escape,o,q", "cancel", show=False),
+    ]
+
+    def __init__(self, what: str, pull: str = "", ticket: str = ""):
+        super().__init__()
+        self.what = what
+        # The key for each, what it's called, and why it can't be chosen if it can't.
+        self.places: list[tuple[str, str, str, str]] = [
+            ("n", SESSION, "A new Claude Code session, here in oo", ""),
+            ("c", DESKTOP, "The Claude desktop app", ""),
+            ("t", TERMINAL, "A terminal, over SSH", ""),
+            ("e", EDITOR, "Your editor", ""),
+            (
+                "p",
+                PULL,
+                f"Pull request {pull} on GitHub" if pull else "Its pull request on GitHub",
+                "" if pull else "it has none",
+            ),
+            (
+                "j",
+                TICKET,
+                f"Ticket {ticket}" if ticket else "Its ticket",
+                "" if ticket else "its branch isn't named for one",
+            ),
+        ]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box fit"):
+            yield Label(f"Open {self.what} in", classes="title", markup=False)
+            yield OptionList(
+                *(
+                    Option(
+                        Text.assemble(
+                            (f"{key}  ", render.FAINT if missing else "bold"),
+                            (label, render.FAINT if missing else ""),
+                            (f"  {missing}" if missing else "", render.FAINT),
+                        ),
+                        id=place,
+                        disabled=bool(missing),
+                    )
+                    for key, place, label, missing in self.places
+                ),
+                id="places",
+            )
+            yield Static(
+                footer.line([("enter", "open"), ("p g", "pull request"), ("esc", "cancel")]),
+                classes="keys",
+            )
+
+    @on(OptionList.OptionSelected)
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_choose(self, place: str) -> None:
+        if any(missing for _, known, _, missing in self.places if known == place):
+            self.app.bell()  # it has no such thing to open
+        else:
+            self.dismiss(place)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class SettingsScreen(ModalScreen[Settings | None]):
     """What oo ui does of its own accord, for you to turn on or off. It's kept on this machine."""
 

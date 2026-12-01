@@ -50,7 +50,7 @@ QUEUED_EVERY = 30.0
 KEEP_EVERY = REFRESH
 STALE_AFTER = 2 * REFRESH
 
-# What turns at the end of the strip while Ona or GitHub is being asked, and how fast.
+# What turns at the end of the strip while something's under way, and how fast.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPIN_EVERY = 0.1
 
@@ -104,6 +104,7 @@ class _Say:
 
     def warn(self, message: str, detail: str | None = None) -> None:
         self.screen.on_ui(self.screen.log_line, render.warning_line(message), detail)
+        self.screen.on_ui(self.screen.toast, message, "warning")
 
     def fail(self, message: str, detail: str | None = None) -> None:
         self.screen.on_ui(self.screen.log_line, render.error_line(message), detail)
@@ -168,11 +169,9 @@ class FleetScreen(Screen[None]):
         self._headings: list[str] = []
         self._shown: list[str] = []  # the IDs in the table, top to bottom
         self._bk_warned: set[str] = set()
-        # Everything oo has said it did, a line each, oldest first. The last shows under the
-        # list, and L shows the lot.
+        # Everything oo has said it did, a line each, oldest first. L shows the lot.
         self.history: list[str] = []
-        self._latest: Text | None = None
-        self._working: Text | None = None
+        self._working: Text | None = None  # what's under way just now, if anything is
         self._deleting: set[str] = set()  # the environments you've had oo delete, till they go
         # The pull requests you've said to leave out when oo updates branches of its own
         # accord, by address. Then the commit each one's branch was last updated from, and
@@ -190,13 +189,11 @@ class FleetScreen(Screen[None]):
             yield Static("", id="asking")
         yield EnvTable(id="envs", cursor_type="row")
         yield Static("", id="detail")
-        yield Static("", id="latest")
         yield Static("", id="hints")
 
     def on_mount(self) -> None:
         self._home = threading.get_ident()
         self.query_one(EnvTable).focus()
-        self.show_working("Asking Ona…")
         self._spinner = self.set_interval(SPIN_EVERY, self._spin, pause=True)
         self.reload()
         self.set_interval(REFRESH, self.reload)
@@ -336,19 +333,30 @@ class FleetScreen(Screen[None]):
     def asking(self, who: str) -> None:
         """Say at the end of the strip that `who` is being asked, or with "" that nobody is."""
         self._asking = who
+        self._busy()
+
+    def show_working(self, message: str, seconds: float | None = None) -> None:
+        """Say at the end of the strip what's under way, or with "" that nothing is.
+
+        It shows in place of who's being asked, which happens every few seconds regardless.
+        """
+        self._working = render.working(message, seconds) if message else None
+        self._busy()
+
+    def _busy(self) -> None:
         if self._spinner:
-            (self._spinner.resume if who else self._spinner.pause)()
-        self._show_asking()
+            (self._spinner.resume if self._working or self._asking else self._spinner.pause)()
+        self._show_busy()
 
     def _spin(self) -> None:
         self._frame += 1
-        self._show_asking()
+        self._show_busy()
 
-    def _show_asking(self) -> None:
+    def _show_busy(self) -> None:
         said = Text()
-        if self._asking:
-            turn = SPINNER[self._frame % len(SPINNER)]
-            said = Text.assemble((turn, render.ACCENT), (f" asking {self._asking}", render.FAINT))
+        if self._working or self._asking:
+            said = Text(f"{SPINNER[self._frame % len(SPINNER)]} ", style=render.ACCENT)
+            said.append_text(self._working or Text(f"asking {self._asking}", style=render.FAINT))
         self.query_one("#asking", Static).update(said)
 
     def _ask_github(self, envs: list[Env]) -> None:
@@ -376,9 +384,7 @@ class FleetScreen(Screen[None]):
     def _loaded(self, envs: list[Env]) -> None:
         self.envs = envs
         self._expect()
-        if not self._answered:
-            self._answered = True
-            self.show_working("")
+        self._answered = True
         if self._problem:
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
@@ -406,8 +412,6 @@ class FleetScreen(Screen[None]):
                 self.app.uninstall_screen(details)
 
     def _load_failed(self, message: str, detail: str | None) -> None:
-        if not self._answered:
-            self.show_working("")
         if message != self._problem:
             self._problem = message
             self.log_line(render.error_line(message), detail)
@@ -456,7 +460,9 @@ class FleetScreen(Screen[None]):
     def _github_failed(self, why: str) -> None:
         if why != self._github_problem:
             self._github_problem = why
-            self.log_line(render.warning_line("Couldn't get pull requests from GitHub."), why)
+            said = "Couldn't get pull requests from GitHub."
+            self.log_line(render.warning_line(said), why)
+            self.toast(f"{said} {why}".strip(), "warning")
 
     # Keeping pull requests' branches up to date, so that failed checks run again.
 
@@ -636,10 +642,12 @@ class FleetScreen(Screen[None]):
 
     @on(Tended)
     def _kept(self, message: Tended) -> None:
-        """Say what the keeper did: in the log, and in a notification when it's news."""
+        """Say what the keeper did: in the log, and in a notification."""
         kept = message.kept
         if kept.problem:
-            self.log_line(render.warning_line(f"Not keeping bk signed in. {kept.problem}"))
+            said = f"Not keeping bk signed in. {kept.problem}"
+            self.log_line(render.warning_line(said))
+            self.toast(said, "warning", title="Buildkite")
             return
         by_id = {e.id: e for e in self.envs}
         if kept.signed_in and kept.login:
@@ -656,7 +664,9 @@ class FleetScreen(Screen[None]):
             if env_id not in self._bk_warned:
                 self._bk_warned.add(env_id)
                 name = render.names([by_id[env_id]]) if env_id in by_id else env_id
-                self.log_line(render.warning_line(f"Couldn't sign bk in on {name}."), why)
+                said = f"Couldn't sign bk in on {name}."
+                self.log_line(render.warning_line(said), why)
+                self.toast(f"{said} {why or ''}".strip(), "warning", title="Buildkite")
 
     # What's on the screen.
 
@@ -965,21 +975,11 @@ class FleetScreen(Screen[None]):
             ]
         self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
 
-    def show_working(self, message: str, seconds: float | None = None) -> None:
-        """Say what's under way, in place of the last thing done, for as long as it is."""
-        self._working = render.working(message, seconds) if message else None
-        self._show_latest()
-
     def log_line(self, line: Text, detail: str | None = None) -> None:
-        """Add to what oo has done. The newest line is what shows under the list."""
+        """Add to what oo has done, which L shows. What's worth knowing right away is a toast."""
         self.history.append(line.plain)
         if detail:
             self.history.append(f"  {detail}")
-        self._latest = line
-        self._show_latest()
-
-    def _show_latest(self) -> None:
-        self.query_one("#latest", Static).update(self._working or self._latest or "")
 
     def action_log(self) -> None:
         self.app.push_screen(LogScreen(self.history))
@@ -1424,7 +1424,6 @@ class OoApp(App[None]):
         height: auto; max-height: 8; padding: 0 1; border-top: solid $panel;
         border-title-align: right; border-title-color: $text-muted;
     }
-    #latest { height: 1; padding: 0 1; }
     #hints { height: 1; padding: 0 1; }
 
     /* One family of lines: light rules and round corners, and nothing drawn in blocks. */

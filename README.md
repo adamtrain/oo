@@ -212,7 +212,9 @@ Under the list is more about the environment the cursor is on: what it wants of 
 uncommitted files, its pull request's title with how its checks and reviews stand, and its
 ticket. Its top right corner says how long the repository's merge queue is, like
 `mq length 37`, whichever environment the cursor is on, for a repository that has one.
-Under that is the last thing oo did, or what it's doing now. `L` shows everything it
+
+What oo is doing right now shows at the end of the top line, by a spinner. News and anything
+that went wrong come up as notifications that go away by themselves. `L` shows everything oo
 has done since it opened, where most lines end with the command that does the same thing.
 
 Anything oo shows that has an address opens it when clicked: a pull request's number or

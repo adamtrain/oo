@@ -1287,6 +1287,35 @@ def test_the_strip_says_who_is_being_asked_for_as_long_as_they_are(world, monkey
     asyncio.run(go())
 
 
+def test_whats_under_way_shows_by_the_spinner_and_nothing_stays_under_the_list(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = fleet(pilot)
+
+        def told() -> list[str]:
+            return [notification.message for notification in pilot.app._notifications]
+
+        # Under the list there's what the cursor is on, then the keys, and no line of log.
+        assert [static.id for static in screen.query(Static)][-2:] == ["detail", "hints"]
+        screen.say.doing("Starting sam/work…", 12)
+        await pilot.pause()
+        first = text_of(screen, "#asking").strip()
+        assert first.endswith("Starting sam/work… · 12s")
+        await until(pilot, lambda: text_of(screen, "#asking").strip() != first, "it to turn")
+        screen.say.doing("")
+        await pilot.pause()
+        assert text_of(screen, "#asking").strip() == ""
+        # What's done goes in the log alone. What went wrong comes up as well, since nothing
+        # else on the screen would say so.
+        screen.say.ok("Started sam/work", "in 12s")
+        screen.say.warn("Couldn't tidy up the Claude desktop app.", "it's open")
+        await pilot.pause()
+        assert "✓ Started sam/work in 12s" in logged(pilot)
+        assert "Couldn't tidy up the Claude desktop app." in logged(pilot)
+        assert told() == ["Couldn't tidy up the Claude desktop app."]
+
+    drive(scenario)
+
+
 def test_no_environments_points_at_making_one(world):
     world.envs.clear()
 
