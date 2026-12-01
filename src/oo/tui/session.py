@@ -1,4 +1,4 @@
-"""One of a task's agents: Claude Code run by oo in an environment, and shown as it goes."""
+"""An agent of oo's own: Claude Code run by oo in an environment, and shown as it goes."""
 
 from __future__ import annotations
 
@@ -69,12 +69,15 @@ class ClaudePane(Vertical):
             self.ok = ok
             self.text = text
 
-    def __init__(self, env: Env, heading: str, prompt: str = ""):
+    def __init__(self, env: Env, heading: str, prompt: str = "", args: tuple[str, ...] = ()):
+        """`args` are what its Claude Code is given, after anything in $OO_CLAUDE_ARGS."""
         super().__init__()
         self.env = env
         self.heading = heading  # what its tab is called
         self.first = prompt
-        self.session = headless.Session(env.id, env.checkout)
+        self.session = headless.Session(
+            env.id, env.checkout, [*headless.extra_args(), *args] if args else None
+        )
         self.busy = False
         self.turns = 0  # how many it has finished
         self.failed = False  # whether the last one ended badly

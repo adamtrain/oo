@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
 from conftest import raw_env
 
 from oo import prompts
@@ -175,3 +176,177 @@ def test_a_task_as_one_prompt_asks_for_its_agents_as_subagents():
     assert reported.endswith("Tell me what each agent said, under its name.")
     # A plain prompt is itself.
     assert parse("Review {{pr}}.").run({"pr": "#12"}).orchestration == "Review #12."
+
+
+def test_a_file_can_say_where_its_sent_and_what_runs_it():
+    prompt = parse("---\nsend: Desktop\nmodel: Sonnet\nargs: --permission-mode plan\n---\nGo.")
+    assert (prompt.send, prompt.model, prompt.args) == (
+        "desktop",
+        "sonnet",
+        "--permission-mode plan",
+    )
+    assert prompt.run({}).args == ("--model", "sonnet", "--permission-mode", "plan")
+    # Yours for the once win, and no more arguments at all is a choice too.
+    assert prompt.run({}, "--effort 'very high'", "fable").args == (
+        "--model", "fable", "--effort", "very high",
+    )  # fmt: skip
+    assert prompt.run({}, "").args == ("--model", "sonnet")
+    # It's Opus unless a file says another of the four.
+    assert parse("Go.").run({}).args == ("--model", "opus")
+    assert parse("---\nmodel: gpt\n---\nGo.").model == ""
+    assert parse(TASK + "\n").run({"branch": "b"}, model="haiku").args == ("--model", "haiku")
+    # Somewhere oo doesn't know is nowhere in particular, and the old name for one still works.
+    assert parse("---\nsend: the moon\n---\nGo.").send == ""
+    assert parse("---\nsend: agents\n---\nGo.").send == "background"
+    with pytest.raises(prompts.Unusable, match="never closed"):
+        prompt.run({}, "--effort 'high")
+
+
+def test_a_prompt_is_sent_where_it_says():
+    assert parse("Go.").goes() == "run"
+    assert parse(TASK).goes() == "background"
+    assert parse("---\nsend: copy\n---\nGo.").goes() == "copy"
+    assert parse("---\nsend: background\n---\nGo.").goes() == "background"
+    assert parse(f"---\nsend: run\n---\n{TASK}").goes() == "run"
+    # With no environment there's only the clipboard.
+    assert parse("---\nsend: desktop\n---\nGo.").goes(anywhere=False) == "copy"
+
+
+def test_a_swarm_is_put_together_from_its_parts_and_comes_apart_again():
+    agents = [prompts.Agent(" bugs ", "Look for bugs.\n"), prompts.Agent("tests", "Find gaps.", 2)]
+    text = prompts.swarm("Review {{branch}}.\n", agents, "Merge them.")
+    assert text == (
+        "Review {{branch}}.\n\n## agent: bugs\nLook for bugs.\n\n"
+        "## agent: tests x2\nFind gaps.\n\n## then\nMerge them."
+    )
+    made = parse(text)
+    assert (made.preamble, made.then) == ("Review {{branch}}.", "Merge them.")
+    assert made.agents == (
+        prompts.Agent("bugs", "Look for bugs."),
+        prompts.Agent("tests", "Find gaps.", 2),
+    )
+    # The job and what's then are both optional. An agent, and what it's for, aren't.
+    assert prompts.swarm("", [prompts.Agent("one", "Go.")]) == "## agent: one\nGo."
+    for task, crew, then, why in (
+        ("Job.", [], "", "needs an agent"),
+        ("Job.", [prompts.Agent("", "Go.")], "", "needs a name"),
+        ("Job.", [prompts.Agent("tests x2", "Go.")], "", "ends in a count"),
+        ("Job.", [prompts.Agent("idle", " ")], "", "Say what idle is for."),
+        ("Job.", [prompts.Agent("a", "Go.\n## agent: b\nStop.")], "", "No line in it"),
+        ("Job.", [prompts.Agent("a", "Go.")], "First.\n## then\nSecond.", "No line in it"),
+    ):
+        with pytest.raises(prompts.Unusable, match=why):
+            prompts.swarm(task, crew, then)
+
+
+def test_the_starters_are_two_prompts_and_a_swarm_that_say_where_theyre_sent(tmp_path):
+    for draft in prompts.starters():
+        prompts.save(draft, tmp_path)
+    found = prompts.library(tmp_path)
+    assert [(p.name, p.count) for p in found] == [
+        ("review-pr", 1), ("self-review", 3), ("whats-changed", 1),
+    ]  # fmt: skip
+    assert all(p.send and p.model for p in found)
+
+
+def written(root: Path, name: str) -> str:
+    return (root / name).read_text()
+
+
+def test_a_draft_is_what_a_file_says_and_makes_the_same_file_again(tmp_path):
+    text = (
+        "---\ntitle: Review a PR\nowner: sam\ndescription: read the diff\nsend: copy\n"
+        "model: haiku\nargs: --verbose\nnot a setting\n---\n# A heading\n\nReview {{pr}}.\n"
+    )
+    (tmp_path / "review").mkdir()
+    (tmp_path / "review" / "pr.md").write_text(text)
+    (tmp_path / "notes.txt").write_text("# Not a title\n\nJot.\n")
+    notes, review = prompts.library(tmp_path)
+    draft = prompts.Draft.of(review)
+    assert draft == prompts.Draft(
+        name="review/pr",
+        title="Review a PR",
+        description="read the diff",
+        send="copy",
+        model="haiku",
+        args="--verbose",
+        body="# A heading\n\nReview {{pr}}.",
+        other=("owner: sam", "not a setting"),
+    )
+    # What oo reads comes first, and what it doesn't is kept as it was written.
+    assert draft.text == (
+        "---\ntitle: Review a PR\ndescription: read the diff\nsend: copy\nmodel: haiku\n"
+        "args: --verbose\nowner: sam\nnot a setting\n---\n# A heading\n\nReview {{pr}}.\n"
+    )
+    # A title that's only a heading, or the file's name, isn't one the file says.
+    plain = prompts.Draft.of(notes)
+    assert (plain.name, plain.title, plain.text) == ("notes.txt", "", "# Not a title\n\nJot.\n")
+    # A body that opens like those lines is kept from being taken for them.
+    ruled = prompts.Draft(name="ruled", body="---\nabove: the line\n---\nBelow it.")
+    assert parse(ruled.text).body == ruled.body
+
+
+def test_a_name_says_which_folder_and_what_kind_of_file():
+    assert prompts.place("review/pr") == ("review/pr", ".md")
+    assert prompts.place(" review / pr.md ") == ("review/pr", ".md")
+    assert prompts.place("/standup.txt") == ("standup", ".txt")
+    assert prompts.place("v1.2 notes") == ("v1.2 notes", ".md")
+    for bad in ("", " / ", ".md", "review/.hidden", "../elsewhere", "a/../b"):
+        with pytest.raises(prompts.Unusable):
+            prompts.place(bad)
+
+
+def test_saving_writes_the_file_and_making_its_folder(tmp_path):
+    root = tmp_path / "lib"  # not there yet
+    draft = prompts.Draft(name="review/pr", title="Review", body="\nReview {{pr}}.\n\n")
+    saved = prompts.save(draft, root)
+    assert (saved.name, saved.title, saved.path) == ("review/pr", "Review", root / "review/pr.md")
+    assert written(root, "review/pr.md") == "---\ntitle: Review\n---\nReview {{pr}}.\n"
+    assert [p.name for p in prompts.library(root)] == ["review/pr"]
+    assert [p.name for p in root.rglob("*") if p.is_file()] == ["pr.md"]  # nothing left over
+
+
+def test_saving_refuses_what_it_cant_keep(tmp_path):
+    (tmp_path / "standup.txt").write_text("What changed?")
+    for draft, why in (
+        (prompts.Draft(name="", body="Go."), "needs a name"),
+        (prompts.Draft(name="empty", body=" \n"), "nothing in it"),
+        (prompts.Draft(name="standup", body="Go."), "already one called standup"),
+        (prompts.Draft(name="standup.txt", body="Go."), "already one called standup"),
+        (prompts.Draft(name="quoted", body="Go.", args="--model 'opus"), "never closed"),
+        (prompts.Draft(name="standup.txt/inside", body="Go."), "Couldn't keep it"),
+    ):
+        with pytest.raises(prompts.Unusable, match=why):
+            prompts.save(draft, tmp_path)
+    assert written(tmp_path, "standup.txt") == "What changed?"
+    assert [p.name for p in tmp_path.iterdir()] == ["standup.txt"]
+
+
+def test_saving_a_change_replaces_the_file_and_a_new_name_moves_it(tmp_path):
+    first = prompts.save(prompts.Draft(name="review/pr", body="Review."), tmp_path)
+    same = prompts.save(prompts.Draft(name="review/pr", body="Review it."), tmp_path, first.path)
+    assert same.path == first.path and written(tmp_path, "review/pr.md") == "Review it.\n"
+    # Plain text now, somewhere else: the old file goes, and so does the folder it emptied.
+    moved = prompts.save(prompts.Draft(name="pulls.txt", body="Review it."), tmp_path, same.path)
+    assert moved.path == tmp_path / "pulls.txt"
+    assert sorted(p.name for p in tmp_path.iterdir()) == ["pulls.txt"]
+    # The same name in other capitals is the same file where capitals don't count.
+    again = prompts.save(prompts.Draft(name="Pulls.txt", body="Review it!"), tmp_path, moved.path)
+    assert again.path.read_text() == "Review it!\n"
+    assert len(prompts.library(tmp_path)) == 1
+
+
+def test_removing_a_prompt_takes_its_empty_folders_with_it(tmp_path):
+    for name in ("a/b/deep", "a/shallow", "top"):
+        prompts.save(prompts.Draft(name=name, body="Go."), tmp_path)
+    by_name = {p.name: p for p in prompts.library(tmp_path)}
+    prompts.remove(by_name["a/b/deep"], tmp_path)
+    assert not (tmp_path / "a" / "b").exists() and (tmp_path / "a" / "shallow.md").exists()
+    prompts.remove(by_name["top"], tmp_path)
+    prompts.remove(by_name["top"], tmp_path)  # already gone is gone
+    assert tmp_path.exists() and [p.name for p in prompts.library(tmp_path)] == ["a/shallow"]
+
+
+def test_a_copy_gets_a_name_nothing_has():
+    assert prompts.spare("review/pr", {"review/pr"}) == "review/pr-copy"
+    assert prompts.spare("standup.txt", {"standup", "Standup-Copy"}) == "standup-copy-2.txt"

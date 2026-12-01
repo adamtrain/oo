@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, ClassVar
@@ -26,15 +26,16 @@ from .. import attention, github, ona, prompts, render, store, tmux
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
 from ..envs import Env, branch_prefix, by_branch
-from ..github import BranchStatus, GitHubError, NoGh
+from ..github import BranchStatus, GitHubError, NoGh, PullRequest
 from ..ona import OnaError
-from ..store import Groups, Settings
+from ..store import Groups, Ran, Settings
 from . import clipboard, footer, links, ops, pr
 from .details import DetailsScreen
 from .help import HelpScreen
-from .library import AGENTS, COPY, DESKTOP, RUN, Chosen, LibraryScreen
+from .library import BACKGROUND, COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import ConfirmScreen, GroupScreen, LogScreen, NameScreen, SettingsScreen
 from .new import NewScreen
+from .results import ResultsScreen
 from .terminal import TerminalScreen
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
@@ -53,7 +54,7 @@ NO_PR = "-"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
 # The columns a narrow pane does without, in the order they go.
-SPARE = ("Attention", "Review", "Active", "CI", "Changes")
+SPARE = ("Agents", "Attention", "Review", "Active", "CI", "Changes")
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
 BRANCH, LAST = "├─ ", "└─ "
 
@@ -61,6 +62,15 @@ BRANCH, LAST = "├─ ", "└─ "
 def ssh_command(env: Env) -> list[str]:
     """The command that connects to `env`. ona starts it first if it's stopped, and says so."""
     return ["ona", "environment", "ssh", env.id]
+
+
+@dataclass(slots=True, eq=False)
+class Arriving:
+    """An environment Ona is making, which is to go in a group of yours."""
+
+    group: str
+    known: frozenset[str]  # the ones that were listed when it was asked for
+    guess: str | None = None  # the one that's turned up since, taken for it until Ona says
 
 
 class EnvTable(DataTable):
@@ -103,9 +113,12 @@ class FleetScreen(Screen[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("t", "connect", show=False),
         Binding("l", "library", show=False),
+        Binding("b", "results", show=False),
         Binding("c", "claude", show=False),
         Binding("o", "open", show=False),
         Binding("p", "pull_request", show=False),
+        Binding("m", "update_branch", show=False),
+        Binding("M", "auto_update", show=False),
         Binding("s", "start_stop", show=False),
         Binding("d", "delete", show=False),
         Binding("n", "new", show=False),
@@ -125,9 +138,12 @@ class FleetScreen(Screen[None]):
         self.say = _Say(self)
         self.settings = Settings.load()
         self.groups = Groups.load()
+        self._arriving: list[Arriving] = []
         self.keeper = Keeper()
         self.keeper.off = not self.settings.keep_bk
         self.threads: list[threading.Thread] = []
+        # What's been sent to the background, oldest first, here and in earlier sittings.
+        self.ran: list[Ran] = store.load_ran()
         self._home = threading.get_ident()
         self.keeping: threading.Thread | None = None  # what keeps bk signed in, when it's on
         self._nudge = threading.Event()  # set to have the keeper look now
@@ -149,6 +165,15 @@ class FleetScreen(Screen[None]):
         self._latest: Text | None = None
         self._working: Text | None = None
         self._deleting: set[str] = set()  # the environments you've had oo delete, till they go
+        # The pull requests you've said to leave out when oo updates branches of its own
+        # accord, by address. Then the commit each one's branch was last updated from, and
+        # how many times running oo has updated each without being asked.
+        self.manual: set[str] = store.load_manual()
+        self._updated: dict[str, str] = {}
+        self._tries: dict[str, int] = {}
+        # The watch kept on the Claude Code sessions of each running environment, by its ID.
+        self._watches: dict[str, tmux.Watch] = {}
+        self._ssh_setup = threading.Lock()
 
     def compose(self) -> ComposeResult:
         yield Static("", id="strip")
@@ -169,6 +194,8 @@ class FleetScreen(Screen[None]):
     def on_unmount(self) -> None:
         self._leaving.set()
         self._nudge.set()
+        for watch in self._watches.values():
+            watch.stop()
 
     # Threads: everything that waits on ona, gh, bk or ssh runs off to one side, and comes
     # back through `on_ui` to touch the screen.
@@ -221,33 +248,63 @@ class FleetScreen(Screen[None]):
     def action_reload(self) -> None:
         self._github_asked = 0.0
         self.reload()
-        self.spawn(self._find_kept)
 
-    def _find_kept(self) -> None:
-        """Ask each running environment which Claude Code sessions it has going.
+    def _watch_sessions(self) -> None:
+        """Keep a watch on the Claude Code sessions of each running environment, and no other.
 
-        That's how sessions an earlier oo left running show up in this one. Runs off to one
-        side, since it's an ssh connection apiece.
+        That's how sessions an earlier oo left running show up in this one, and how the list
+        hears what each session's hooks say, as they say it. A watch that has ended, because
+        the connection dropped or couldn't be made, is started again the next time Ona
+        answers.
         """
-        running = [env for env in self.envs if env.running]
-        if not running:
-            return
+        running = {env.id: env for env in self.envs if env.running}
+        for env_id in [env_id for env_id in self._watches if env_id not in running]:
+            self._watches.pop(env_id).stop()
+            self.oo.found.pop(env_id, None)  # its sessions ended when it stopped
+        for env_id, env in running.items():
+            if env_id not in self._watches:
+                watch = self._watches[env_id] = tmux.Watch(env_id)
+                # It's there for as long as the environment runs, so it isn't one of the
+                # threads the list is waiting to hear back from.
+                threading.Thread(target=self._watch, args=(env, watch), daemon=True).start()
+
+    def _watch(self, env: Env, watch: tmux.Watch) -> None:
+        """Pass on what a watch says for as long as it lasts. Runs off to one side."""
         try:
-            ops.ensure_ssh(running[0].id)
+            with self._ssh_setup:
+                ops.ensure_ssh(env.id)
+            for found in watch.listings():
+                self.on_ui(self.sessions_heard, env, found)
         except ops.ERRORS:
-            return
+            pass  # what was known about it stands
+        finally:
+            self.on_ui(self._watch_over, env.id, watch)
 
-        def look(env: Env) -> tuple[str, list[tmux.Kept] | None]:
-            try:
-                return env.id, tmux.listing(env.id)
-            except ops.ERRORS:
-                return env.id, None  # what was known about it stands
+    def _watch_over(self, env_id: str, watch: tmux.Watch) -> None:
+        if self._watches.get(env_id) is watch:
+            del self._watches[env_id]
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
-            for env_id, found in pool.map(look, running):
-                if found is not None:
-                    self.oo.found[env_id] = found
-        self.on_ui(self.draw)
+    def sessions_heard(self, env: Env, found: list[tmux.Kept]) -> None:
+        """Take in what `env` has just said of its sessions, and say so if one newly wants you."""
+        was = self.oo.found.get(env.id, [])
+        before = {kept.name: kept.state for kept in was}
+        self.oo.found[env.id] = found
+        details = self.oo.details.get(env.id)
+        for kept in found:
+            newly = kept.state == tmux.WAITING and before.get(kept.name) != tmux.WAITING
+            if newly and not (details and details.in_kept(kept.name)):
+                self.toast(f"{kept.label} wants you in {render.names([env])}.", "warning")
+        if details:
+            details.take(found)
+        # Most looks find nothing new, and the list needn't be drawn again for those.
+        if [(k.name, k.label, k.state) for k in found] != [(k.name, k.label, k.state) for k in was]:
+            self.draw()
+
+    def session_gone(self, env: Env, name: str) -> None:
+        """A session in `env` has ended, so it has nothing more to say."""
+        found = self.oo.found.get(env.id, [])
+        self.oo.found[env.id] = [kept for kept in found if kept.name != name]
+        self.draw()
 
     def _load(self) -> None:
         try:
@@ -284,15 +341,16 @@ class FleetScreen(Screen[None]):
 
     def _loaded(self, envs: list[Env]) -> None:
         self.envs = envs
+        self._expect()
         if not self._answered:
             self._answered = True
             self.show_working("")
-            self.spawn(self._find_kept)
         if self._problem:
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
         self.draw()
         self._tidy()
+        self._watch_sessions()
         # Something may have started running, so the keeper looks now rather than in a while.
         self._listed = time.monotonic()
         self._nudge.set()
@@ -325,6 +383,7 @@ class FleetScreen(Screen[None]):
         before, self.github, self._github_problem = self.github, found, ""
         if before is not None:
             self._news(before, found)  # the first answer is how things stand, not news
+        self._keep_up()
         self.draw()
 
     def _news(self, before: dict[str, BranchStatus], now: dict[str, BranchStatus]) -> None:
@@ -364,6 +423,145 @@ class FleetScreen(Screen[None]):
         if why != self._github_problem:
             self._github_problem = why
             self.log_line(render.warning_line("Couldn't get pull requests from GitHub."), why)
+
+    # Keeping pull requests' branches up to date, so that failed checks run again.
+
+    def _pull(self, env: Env) -> PullRequest | None:
+        status = self._status(env)
+        return status.pr if status else None
+
+    @staticmethod
+    def _address(env: Env, pull: PullRequest) -> str:
+        """What a pull request is remembered by: where it is on GitHub."""
+        return pull.url or f"{env.repo_url}#{pull.number}"
+
+    def _keep_up(self) -> None:
+        """Update the branch of each pull request of yours whose checks have failed, if the
+        settings say to.
+
+        Only yours: an environment can be on someone else's branch. Not a draft, which is
+        one because it isn't finished, nor one with conflicts, which GitHub can't update,
+        nor one you've said to leave out. Each is updated once from any one commit, and
+        left to you once it's been updated as many times running as the settings allow,
+        and still fails.
+        """
+        seen = set()
+        for env in self.envs:
+            pull = self._pull(env)
+            if pull is None or (key := self._address(env, pull)) in seen:
+                continue
+            seen.add(key)
+            if not pull.open and key in self.manual:
+                self.manual.discard(key)  # merged or closed, so there's nothing to leave out
+                store.save_manual(self.manual)
+            if pull.checks and pull.checks.state == "passing":
+                self._tries.pop(key, None)
+            wanted = self.settings.auto_update and pull.mine and pull.failing
+            fit = pull.state != "draft" and not pull.conflicts and key not in self.manual
+            if not (wanted and fit) or self._updated.get(key) == pull.head:
+                continue
+            most = self.settings.max_updates
+            if most and self._tries.get(key, 0) >= most:
+                self._updated[key] = pull.head  # so that it's only said once
+                where = f"#{pull.number} on {render.names([env])}"
+                made = "1 update" if most == 1 else f"{most} updates running"
+                gave_up = f"{where} still fails after {made}, so it's yours."
+                self.log_line(render.warning_line(gave_up))
+                self.toast(gave_up, "warning", title="Pull request")
+                continue
+            self.update_branch(env, auto=True)
+
+    def update_branch(self, env: Env, auto: bool = False) -> None:
+        """Bring `env`'s pull request up to date with its base, as GitHub's Update branch
+        button does, which has its checks run again. Only once some have failed.
+
+        `auto` is oo doing it of its own accord, which it says less about when it can't.
+        """
+        pull = self._pull(env)
+        if pull is None or not pull.open:
+            self.toast(f"{render.names([env])} has no open pull request.", "warning")
+        elif pull.queued is not None:
+            self.toast(f"#{pull.number} is in the merge queue, which sees to that.", "warning")
+        elif not pull.failing:
+            self.toast(f"#{pull.number}'s checks haven't failed.", "warning")
+        else:
+            key = self._address(env, pull)
+            self._updated[key] = pull.head
+            # Asking for it yourself starts the count again.
+            self._tries[key] = self._tries.get(key, 0) + 1 if auto else 0
+            self.spawn(partial(self._update, env, pull, auto))
+
+    def _update(self, env: Env, pull: PullRequest, auto: bool) -> None:
+        """Have GitHub update the branch, and say how it went. Runs off to one side."""
+        where = f"#{pull.number} on {render.names([env])}"
+        self.say.doing(f"Updating the branch of {where}…")
+        try:
+            github.update_branch(pull.id, pull.head, self.settings.update_method)
+        except github.UpToDate:
+            nothing = f"{where} already has all of its base, so there's nothing to update it with."
+            self.on_ui(self._not_updated, nothing, auto)
+        except GitHubError as e:
+            self.on_ui(self._not_updated, f"Couldn't update the branch of {where}.", auto, str(e))
+        else:
+            self.on_ui(self._branch_updated, where, auto)
+        finally:
+            self.say.doing("")
+
+    def _not_updated(self, said: str, auto: bool, why: str | None = None) -> None:
+        self.log_line(render.warning_line(said), why)
+        if not auto:
+            self.toast(f"{said} {why or ''}".strip(), "warning", title="Pull request")
+
+    def _branch_updated(self, where: str, auto: bool) -> None:
+        if self.settings.update_method == github.REBASE:
+            line = f"Rebased the branch of {where} onto its base"
+        else:
+            line = f"Merged its base into the branch of {where}"
+        note = "since its checks failed" if auto else ""
+        self.log_line(render.success_line(line, note))
+        self.toast(f"{line}{', ' + note if note else ''}.", title="Pull request")
+        # Its checks are starting again, so GitHub is asked about it next time round.
+        self._github_asked = 0.0
+
+    def auto_key(self, env: Env) -> footer.Key:
+        """The key that leaves `env`'s pull request out of the updates oo makes of its own
+        accord, or puts it back. It's only there while they're on, for one they'd reach."""
+        pull = self._pull(env)
+        if not self.settings.auto_update or pull is None or not (pull.open and pull.mine):
+            return None
+        return ("M", "auto-update again" if self._left_out(env) else "stop auto-update")
+
+    def _left_out(self, env: Env) -> bool:
+        """Whether `env`'s pull request is one oo would update itself, had you not said to
+        leave it out. That only means anything while those updates are on."""
+        pull = self._pull(env)
+        reached = self.settings.auto_update and pull is not None and pull.open and pull.mine
+        return bool(reached and pull and self._address(env, pull) in self.manual)
+
+    def auto_update(self, env: Env) -> None:
+        """Leave `env`'s pull request out of the updates oo makes of its own accord, or put
+        it back. It's remembered until the pull request is merged or closed."""
+        pull = self._pull(env)
+        if not self.settings.auto_update:
+            self.toast("oo isn't updating branches of its own accord: see the settings.", "warning")
+        elif pull is None or not pull.open:
+            self.toast(f"{render.names([env])} has no open pull request.", "warning")
+        elif not pull.mine:
+            self.toast(f"#{pull.number} isn't yours, so oo leaves its branch alone as it is.")
+        else:
+            key = self._address(env, pull)
+            self.manual ^= {key}
+            store.save_manual(self.manual)
+            where = f"#{pull.number} on {render.names([env])}"
+            if key in self.manual:
+                said = f"Leaving the branch of {where} for you to update"
+            else:
+                said = f"Updating the branch of {where} again when its checks fail"
+                self._tries.pop(key, None)
+            self.log_line(render.success_line(said))
+            self.toast(f"{said}.", title="Pull request")
+            self._keep_up()
+            self.draw()
 
     # Keeping bk signed in.
 
@@ -460,11 +658,15 @@ class FleetScreen(Screen[None]):
         if "Changes" in headings:
             at = headings.index("Changes")
             cells = [[*row[:at], Text(row[at].plain), *row[at + 1 :]] for row in cells]
-        headings = ["flag", *headings, "Attention"]
+        # What Claude Code is up to gets a column of its own, once it's up to anything anywhere.
+        agents = {env.id: self._agents(env) for env in envs}
+        going = any(cell.plain for cell in agents.values())
+        headings = ["flag", *headings, *(["Agents"] if going else []), "Attention"]
         by_id = {
             env.id: [
                 Text(FLAG if self._wants_you(env, flagged[env.id]) else "", style=render.AMBER),
                 *row,
+                *([agents[env.id]] if going else []),
                 self._attention(env, flagged[env.id]),
             ]
             for env, row in zip(envs, cells, strict=True)
@@ -551,12 +753,13 @@ class FleetScreen(Screen[None]):
             return headings, cells
         headings = [*headings[: at + 1], "CI", "Review", *headings[at + 1 :]]
         rows = []
-        for pull, row in zip(pulls, cells, strict=True):
+        for env, pull, row in zip(envs, pulls, cells, strict=True):
             if pull is None:
                 rows.append([*row[: at + 1], Text(""), Text(""), *row[at + 1 :]])
                 continue
             blocking = self.settings.threads_block
-            shown = [pr.number(pull), pr.checks(pull), pr.reviews(pull, blocking)]
+            checks = pr.checks(pull, manual=self._left_out(env))
+            shown = [pr.number(pull), checks, pr.reviews(pull, blocking)]
             rows.append([*row[:at], *shown, *row[at + 1 :]])
         return headings, rows
 
@@ -564,39 +767,47 @@ class FleetScreen(Screen[None]):
         self, env: Env, status: BranchStatus | None, now: datetime | None = None
     ) -> list[attention.Flag]:
         """What's worth a look about `env`, going by your settings."""
-        return attention.flags(env, status, now, self.settings.threads_block)
+        return attention.flags(env, status, now, self.settings.threads)
 
     def _wants_you(self, env: Env, flags: list[attention.Flag]) -> bool:
         """Whether `env` gets the flag: there's something for you to do about it."""
         return any(not flag.good for flag in flags) or bool(self._waiting(env))
 
     def _attention(self, env: Env, flags: list[attention.Flag]) -> Text:
-        """Why `env` wants a look, and what Claude is up to in it."""
+        """Why `env` wants a look. Of what Claude is up to there, only that it's waiting on you."""
         parts = [
             Text(flag.short, style=render.GREEN if flag.good else render.AMBER) for flag in flags
         ]
-        if sessions := self._sessions(env):
-            parts.append(sessions)
+        if self._waiting(env):
+            parts.append(Text("Claude needs you", style=render.AMBER))
         return Text(", ").join(parts)
 
-    def _waiting(self, env: Env) -> int:
-        """How many Claude Code sessions in `env` are waiting on an answer from you."""
-        details = self.oo.details.get(env.id)
-        return details.waiting if details else 0
+    def _states(self, env: Env) -> list[str]:
+        """What each Claude Code session in `env` last said it was doing, through its hooks.
 
-    def _sessions(self, env: Env) -> Text | None:
-        """What Claude Code is up to in `env`: its own sessions there, and a task's agents."""
+        One with no hooks says nothing, and oo doesn't guess.
+        """
+        return [kept.state for kept in self.oo.found.get(env.id, [])] if env.running else []
+
+    def _waiting(self, env: Env) -> int:
+        """How many agents and Claude Code sessions in `env` are waiting on an answer from you."""
         details = self.oo.details.get(env.id)
-        if details and details.waiting:
-            return Text("Claude needs you", style=render.AMBER)
-        if working := (details.working + details.lively if details else 0):
+        return (details.waiting if details else 0) + self._states(env).count(tmux.WAITING)
+
+    def _agents(self, env: Env) -> Text:
+        """What Claude Code is up to in `env`: its own sessions there, and oo's agents."""
+        details = self.oo.details.get(env.id)
+        if waiting := self._waiting(env):
+            return Text(f"{waiting} waiting", style=render.AMBER)
+        agents = details.working if details else 0
+        if working := agents + self._states(env).count(tmux.WORKING):
             return Text(f"{working} working", style=render.ACCENT)
         sessions = self.sessions_in(env)
         if sessions and env.running:
             return Text(f"{sessions} session{'' if sessions == 1 else 's'}", style=render.FAINT)
         if details and any(pane.turns for pane in details.panes):
-            return Text("agents done", style=render.GREEN)
-        return None
+            return Text("done", style=render.GREEN)
+        return Text("")
 
     def on_resize(self) -> None:
         if self._answered:
@@ -661,6 +872,8 @@ class FleetScreen(Screen[None]):
             reviews = pr.reviews(pull, self.settings.threads_block)
             reviews = Text("") if pull.open and pull.queued is not None else reviews
             stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
+            if self._left_out(env):
+                stands.append(Text("left for you to update", style=render.FAINT))
             if stands:
                 lines.append(Text("  ").join(stands))
         if env.ticket:
@@ -685,25 +898,35 @@ class FleetScreen(Screen[None]):
     def _keys(self) -> None:
         """Name, along the bottom, the keys that do something where the cursor is."""
         env = self.selected
+        results = ("b", "background") if self.ran else None
         rest = [("n", "new"), ("r", "refresh"), ("L", "log"), (",", "settings"), ("?", "all keys")]
         if self.selected_group:
-            shown = [("g", "rename group"), ("d", "delete group"), *rest]
+            shown = [
+                ("g", "rename group"),
+                ("d", "delete group"),
+                results,
+                ("n", "new in it"),
+                *rest[1:],
+            ]
         elif env is None:
-            shown = rest
+            shown = [results, *rest]
         else:
-            status = self._status(env)
+            pull = self._pull(env)
             stopped = env.phase == "stopped"
             shown = [
                 ("enter", "details"),
+                ("m", "update branch") if pull and pull.failing else None,
                 ("t", "terminal"),
                 ("s", "start" if stopped else "stop"),
-                ("p", "pull request") if status and status.pr else None,
+                ("p", "pull request") if pull else None,
                 ("l", "library"),
+                results,
                 ("c", "Claude app"),
                 ("o", "editor"),
                 ("d", "delete"),
                 ("g", "group"),
                 ("j", "ticket") if env.ticket_url else None,
+                self.auto_key(env),
                 *rest,
             ]
         self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
@@ -804,6 +1027,14 @@ class FleetScreen(Screen[None]):
         else:
             self.toast(f"{render.names([env])} has no pull request.", "warning")
 
+    def action_update_branch(self) -> None:
+        if env := self._chosen():
+            self.update_branch(env)
+
+    def action_auto_update(self) -> None:
+        if env := self._chosen():
+            self.auto_update(env)
+
     def sessions_in(self, env: Env) -> int:
         """How many Claude Code sessions are going in `env`, as far as oo knows."""
         details = self.oo.details.get(env.id)
@@ -895,6 +1126,9 @@ class FleetScreen(Screen[None]):
                     self.toast(f"There's already a group called {name.strip()}.", "warning")
                     return
                 self.groups.save()
+                for due in self._arriving:
+                    if due.group == group:
+                        due.group = name.strip()  # what's on its way goes where the group went
                 self.draw()
                 # The heading has a new name, and the cursor stays on it.
                 heading = f"{GROUP}{name.strip()}"
@@ -945,6 +1179,13 @@ class FleetScreen(Screen[None]):
                 self.draw()  # what counts as wanting you may have changed
             if settings.blocking != was.blocking:
                 self.action_reload()  # which checks count has changed, so GitHub is asked now
+            if settings.auto_update and not was.auto_update:
+                self.log_line(
+                    render.success_line("Updating your pull requests' branches when checks fail")
+                )
+                self._keep_up()
+            elif was.auto_update and not settings.auto_update:
+                self.log_line(render.success_line("No longer updating branches of its own accord"))
             if settings.keep_bk == was.keep_bk:
                 return
             if settings.keep_bk:
@@ -959,11 +1200,17 @@ class FleetScreen(Screen[None]):
         self.app.push_screen(SettingsScreen(self.settings), chosen)
 
     def action_new(self) -> None:
-        self.app.push_screen(NewScreen(), self._create)
+        # The form starts on the group the cursor is on, or the one the environment it's on is in.
+        group = self.selected_group
+        if not group and (env := self.selected):
+            group = self.groups.of.get(env.id)
+        names = sorted(self.groups.names, key=str.lower)
+        self.app.push_screen(NewScreen(names, group), self._create)
 
     def _create(self, request: ops.NewRequest | None) -> None:
         if request is None:
             return
+        group = request.group
         line = Text.assemble(
             ("→ Creating an environment from ", render.ACCENT),
             (request.project.name or request.project.id, "bold"),
@@ -971,7 +1218,58 @@ class FleetScreen(Screen[None]):
         if request.env_class:
             line.append(f" · {request.env_class}", style=render.FAINT)
         self.log_line(line)
-        self.job(partial(ops.create, request, self.say))
+        if not group:
+            self.job(partial(ops.create, request, self.say))
+            return
+        due = Arriving(group, frozenset(env.id for env in self.envs))
+        self._arriving.append(due)
+
+        def work() -> Env:
+            try:
+                return ops.create(request, self.say, partial(self.on_ui, self._joined, due))
+            finally:
+                self.on_ui(self._arrived, due)  # whether or not Ona made it
+
+        self.job(work)
+
+    def _expect(self) -> None:
+        """Take a newcomer to the list for the one Ona is making for a group.
+
+        Ona lists an environment well before it's done making it, and only says which one it
+        made once it's done. So that it isn't under "No group" in between, the only one that's
+        turned up since is put in the group now, and `_joined` puts that right if it's wrong.
+        """
+        for due in self._arriving:
+            if due.guess or due.group not in self.groups.names:
+                continue
+            new = [e.id for e in self.envs if e.id not in due.known | self.groups.of.keys()]
+            if len(new) == 1:
+                due.guess = new[0]
+                self.groups.assign(due.guess, due.group)
+                self.groups.save()
+
+    def _arrived(self, due: Arriving) -> None:
+        if due in self._arriving:
+            self._arriving.remove(due)
+
+    def _joined(self, due: Arriving, env: Env) -> None:
+        """Ona has said which environment it made: it goes in the group chosen for it.
+
+        That's as soon as it exists, not once it's set up. A group deleted meanwhile is left
+        deleted.
+        """
+        self._arrived(due)
+        if due.guess != env.id and due.guess and self.groups.of.get(due.guess) == due.group:
+            self.groups.forget(due.guess)  # something else's, made alongside
+        for other in self._arriving:
+            if other.guess == env.id:
+                other.guess = None  # not theirs after all, so they keep looking
+        if due.group in self.groups.names:
+            self.groups.assign(env.id, due.group)
+            self.log_line(render.success_line(f"Put {render.names([env])} in {due.group}"))
+        self.groups.save()
+        self.draw()
+        self.reload()
 
     def action_library(self) -> None:
         self.open_library(self.selected)
@@ -986,11 +1284,11 @@ class FleetScreen(Screen[None]):
         )
 
     def _use(self, env: Env | None, chosen: Chosen | None) -> None:
-        """Send a filled-in prompt or task where the library said to."""
+        """Send a filled-in prompt or swarm where the library said to."""
         if chosen is None:
             return
         where = chosen.where
-        # One session is given a task as instructions to run its agents itself.
+        # One session is given a swarm as instructions to run its agents itself.
         prompt = chosen.run.orchestration
         if where == COPY or env is None:
             clipboard.copy(self.app, chosen.run.text)
@@ -1003,24 +1301,62 @@ class FleetScreen(Screen[None]):
                     self.toast("It's on your clipboard to paste instead.")
 
             self.job(partial(ops.open_in_claude, env, list(self.envs), self.say, prompt), opened)
-        elif where in (RUN, AGENTS):
-            self._start(env, chosen, agents=where == AGENTS)
+        elif where in (RUN, BACKGROUND):
+            self._start(env, chosen, background=where == BACKGROUND)
 
-    def _start(self, env: Env, chosen: Chosen, agents: bool) -> None:
-        """Start what was chosen in `env`, and go to it, or stay put if that's the setting."""
-        was_at = self.app.screen
+    def _start(self, env: Env, chosen: Chosen, background: bool) -> None:
+        """Start what was chosen in `env`.
+
+        A session is somewhere you're taken, unless the setting says to stay put. What's
+        sent to the background leaves you where you are, which is the point of it.
+        """
+        here = self.app.screen is self.oo.details.get(env.id)
         details = self.open_details(env)
-        follow = self.settings.follow or was_at is details
-        details.start(chosen.run, agents=agents, show=follow)
-        if not follow:
-            # Its details had to open for it to have somewhere to run. They close again.
-            details.call_after_refresh(details.dismiss, None)
-            self.log_line(
-                render.success_line(f"Started {chosen.run.title} in {render.names([env])}")
-            )
+        show = not background and (self.settings.follow or here)
+        details.start(chosen.run, background=background, show=show)
+        if show or here:
+            return
+        # Its details had to open for it to have somewhere to run. They close again.
+        details.call_after_refresh(details.dismiss, None)
+        how = "in the background " if background else ""
+        started = f"Started {chosen.run.title} {how}in {render.names([env])}"
+        self.log_line(render.success_line(started))
+        if background:
+            self.toast(f"{chosen.run.title} is running in the background.")
+
+    # What's run in the background.
+
+    def began(self, title: str, env: Env, agents: int = 1) -> Ran:
+        """Remember something that's starting in the background on `env`."""
+        ran = store.began(title, env, agents)
+        self.ran.append(ran)
+        store.save_ran(self.ran)
+        return ran
+
+    def ended(self, ran: Ran, ok: bool, result: str) -> None:
+        """Keep what something in the background came to, and show it if that's on screen."""
+        ran.end(ok, result)
+        store.save_ran(self.ran)
+        if isinstance(self.app.screen, ResultsScreen):
+            self.app.screen.relist()
+
+    def _reachable(self, ran: Ran) -> bool:
+        """Whether what was run still has a tab, in the details of an environment that's there."""
+        there = any(env.id == ran.env_id for env in self.envs)
+        return bool(ran.tab) and there and ran.env_id in self.oo.details
+
+    def action_results(self) -> None:
+        def go(ran: Ran | None) -> None:
+            env = next((e for e in self.envs if ran and e.id == ran.env_id), None)
+            if ran is None or env is None:
+                return
+            details = self.open_details(env)
+            details.call_after_refresh(details.show_tab, ran.tab)
+
+        self.app.push_screen(ResultsScreen(self.ran, self._reachable), go)
 
     def action_leave(self) -> None:
-        """Quit, once you've agreed to cut short any task's agents that are still working.
+        """Quit, once you've agreed to cut short any of oo's agents that are still working.
 
         Sessions of Claude Code itself need no asking: they carry on in their environments.
         """
@@ -1063,6 +1399,12 @@ class OoApp(App[None]):
     Checkbox > .toggle--button { color: $panel; background: $panel; }
     Checkbox.-on > .toggle--button { color: $success; background: $panel; }
     SettingsScreen Checkbox, SettingsScreen Label { margin-top: 1; }
+    /* A field is a well, as a tick's box is, so what's in it can't be taken for its heading. */
+    SettingsScreen Input, SettingsScreen Select > SelectCurrent {
+        background: $panel; padding: 0 1;
+    }
+    SettingsScreen #all { height: auto; }
+    SettingsScreen #keep-bk { margin-top: 0; }
 
     ModalScreen { align: center middle; }
     .box {
@@ -1073,6 +1415,7 @@ class OoApp(App[None]):
     .box.form { width: 78; }
     .box.wide { width: 110; height: 90%; }
     .box.help { width: 84; }
+    .box.settings { width: 96; }
     .box.help .section { margin-top: 1; }
     .box.terminal { width: 96%; height: 96%; padding: 0 1; }
     .box.terminal #bar, .box.terminal #under { height: 1; color: $text-muted; }
@@ -1091,11 +1434,34 @@ class OoApp(App[None]):
     #names { width: 2fr; height: 100%; }
     #preview { width: 3fr; height: 1fr; padding: 0 1; border-left: solid $panel; }
     FillScreen #preview { border-left: none; border-top: solid $panel; margin-top: 1; }
+    FillScreen #given { margin: 1 0 0 0; }
+    #none { height: 1fr; align: center middle; }
+    #none Static { width: 72; max-width: 100%; text-align: center; }
+    #none .headline { text-style: bold; margin-bottom: 1; }
+    #none .buttons { width: auto; margin-top: 2; }
+    LibraryScreen #facts, ResultsScreen #facts { height: auto; margin-bottom: 1; }
+    .write .row { margin-bottom: 0; }
+    .write .also { width: 11; padding-left: 2; }
+    .write #model { width: 16; }
+    .write #agent-copies { width: 6; }
+    .write TextArea, .write #crew {
+        height: 1fr; min-height: 3; margin-top: 1; padding: 0; background: transparent;
+        border-top: solid $panel; border-title-color: $text-muted;
+    }
+    .write #crew { height: 2fr; min-height: 5; }
+    .write #agents { width: 36; height: 100%; }
+    .write #agent { width: 1fr; height: 100%; padding-left: 1; border-left: solid $panel; }
+    .write #agent TextArea { margin-top: 0; border-top: none; }
+    .write #then { height: 4; }
+    .write #reads { height: auto; max-height: 4; margin-top: 1; }
+    FillScreen #model { width: 16; }
 
     DetailsScreen KeptTab Terminal { height: 1fr; }
     DetailsScreen TabbedContent, DetailsScreen ContentSwitcher { height: 1fr; }
     DetailsScreen TabPane { height: 1fr; padding: 0; }
-    DetailsScreen #page, DetailsScreen .report, DetailsScreen #pull-scroll { padding: 0 1; }
+    DetailsScreen #page, DetailsScreen .report { padding: 0 1; }
+    DetailsScreen Threads, DetailsScreen ThreadRow, DetailsScreen #pull-problem { height: auto; }
+    DetailsScreen ThreadRow.-cursor { background: $primary 15%; }
     DetailsScreen .section { text-style: bold; color: $primary; margin-top: 1; }
     DetailsScreen #facts, DetailsScreen #changes, DetailsScreen #summary { height: auto; }
     DetailsScreen #flags { height: auto; margin-top: 1; }

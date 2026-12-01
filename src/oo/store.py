@@ -1,4 +1,5 @@
-"""What oo keeps on this machine between runs: your settings for `oo ui`, and your groups.
+"""What oo keeps on this machine between runs: your settings for `oo ui`, your groups, and
+what it has run in the background for you.
 
 They live as JSON files in the same folder as your library, which reads only .md and .txt
 files, so they stay out of its way.
@@ -8,16 +9,20 @@ from __future__ import annotations
 
 import json
 import tempfile
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
-from . import prompts
+from . import attention, prompts
 from .envs import Env, by_branch
+from .github import MERGE, REBASE
 
 SETTINGS = "settings.json"
 GROUPS = "groups.json"
 IGNORED = "ignored.json"
+MANUAL = "manual.json"
+RAN = "ran.json"
 
 
 def _read(name: str) -> dict[str, Any]:
@@ -47,6 +52,9 @@ def _write(name: str, data: dict[str, Any]) -> None:
 
 # The checks counted as holding a merge up, besides the ones GitHub says are required.
 BLOCKING = ("branch-freshness",)
+# How many times running oo updates a pull request's branch of its own accord, with its
+# checks failing again after each, before it leaves the pull request to you. Yours to change.
+UPDATES = 5
 
 
 @dataclass(slots=True)
@@ -59,32 +67,70 @@ class Settings:
     # Whether starting something from the library takes you to it, rather than leaving you
     # where you were while it gets going.
     follow: bool = True
-    # Whether a pull request with unresolved review threads counts as held up by them.
-    # GitHub merges with threads open, so they're only shown unless you say otherwise.
-    threads_block: bool = False
+    # What a pull request's unresolved review threads are to you: only counted, flagged for
+    # the comments in them that are new to you, or holding it up. GitHub merges with threads
+    # open, so they hold nothing up unless you say they do.
+    threads: str = attention.NEW
     # Checks that hold a merge up without GitHub calling them required, by name. They count
     # along with the required ones, and no others do.
     blocking: tuple[str, ...] = BLOCKING
+    # Arguments every Claude Code that oo ui runs in an environment is given, as you'd type
+    # them, after any in $OO_CLAUDE_ARGS. What comes from the library can add its own.
+    claude_args: str = ""
+    # Whether oo ui updates the branch of a pull request of yours whose checks have failed,
+    # as GitHub's Update branch button does, to have them run again. It pushes to your
+    # branches without asking each time, so it's yours to turn on.
+    auto_update: bool = False
+    # How a branch is updated, by oo ui of its own accord or when you ask it to: by merging
+    # its base in, or by rebasing onto it. GitHub has no setting of a repository's to go by.
+    update_method: str = MERGE
+    # How many of those updates running oo ui makes to one pull request, with its checks
+    # failing again after each, before it leaves it to you. None is no limit at all.
+    max_updates: int = UPDATES
 
     @classmethod
     def load(cls) -> Settings:
         kept = _read(SETTINGS)
         named = kept.get("blocking")
+        args = kept.get("claude_args")
+        most = kept.get("max_updates")
+        threads = kept.get("threads")
+        if threads not in attention.THREADS:
+            # What was kept before there were three to choose from: whether they hold it up.
+            threads = attention.BLOCK if kept.get("threads_block") is True else attention.NEW
         return cls(
             keep_bk=kept.get("keep_bk") is True,
             follow=kept.get("follow") is not False,
-            threads_block=kept.get("threads_block") is True,
+            threads=threads,
             blocking=tuple(name for name in named if isinstance(name, str) and name.strip())
             if isinstance(named, list)
             else BLOCKING,
+            claude_args=args.strip() if isinstance(args, str) else "",
+            auto_update=kept.get("auto_update") is True,
+            update_method=REBASE if kept.get("update_method") == REBASE else MERGE,
+            # True is a whole number to Python, and isn't one here.
+            max_updates=most if type(most) is int and most >= 0 else UPDATES,
         )
 
     def save(self) -> None:
         kept = {"keep_bk": self.keep_bk, "follow": self.follow}
-        _write(
-            SETTINGS,
-            {**kept, "threads_block": self.threads_block, "blocking": list(self.blocking)},
-        )
+        checks = {"threads": self.threads, "blocking": list(self.blocking)}
+        updates = {"auto_update": self.auto_update, "update_method": self.update_method}
+        updates["max_updates"] = self.max_updates
+        _write(SETTINGS, {**kept, **checks, "claude_args": self.claude_args, **updates})
+
+    @property
+    def threads_block(self) -> bool:
+        """Whether a pull request with unresolved review threads counts as held up by them."""
+        return self.threads == attention.BLOCK
+
+    @property
+    def args(self) -> tuple[str, ...]:
+        """Those arguments, one by one. Ones that can't be made sense of are none at all."""
+        try:
+            return prompts.arguments(self.claude_args)
+        except prompts.Unusable:
+            return ()
 
 
 def load_ignored() -> dict[str, int]:
@@ -101,6 +147,93 @@ def load_ignored() -> dict[str, int]:
 
 def save_ignored(ignored: dict[str, int]) -> None:
     _write(IGNORED, dict(ignored))
+
+
+def load_manual() -> set[str]:
+    """The pull requests you've said to leave out when oo updates branches of its own accord,
+    by their addresses."""
+    kept = _read(MANUAL).get("pulls")
+    return {pull for pull in kept if isinstance(pull, str)} if isinstance(kept, list) else set()
+
+
+def save_manual(manual: set[str]) -> None:
+    _write(MANUAL, {"pulls": sorted(manual)})
+
+
+# How something run in the background stands: still at it, finished, ended badly, or cut
+# short by oo closing, which is what ends an agent of oo's own.
+WORKING, DONE, FAILED, CUT = "working", "done", "failed", "cut short"
+# How many of them are remembered, and the most of what one came to that's kept.
+REMEMBERED, LONGEST = 50, 100_000
+
+
+@dataclass(slots=True, eq=False)
+class Ran:
+    """Something oo ran in the background: what, on which environment, and what came of it."""
+
+    title: str
+    env: str  # what the environment was called then
+    env_id: str
+    started: str  # when, as ISO 8601
+    agents: int = 1
+    state: str = WORKING
+    ended: str = ""
+    result: str = ""  # what it said at the end, or what each of a swarm's agents said
+    # Where it is while the oo that ran it is open: a tab in the environment's details.
+    tab: str = ""
+
+    @property
+    def when(self) -> datetime | None:
+        """When it ended, or else when it started."""
+        try:
+            return datetime.fromisoformat(self.ended or self.started)
+        except ValueError:
+            return None
+
+    def end(self, ok: bool, result: str) -> None:
+        self.state = DONE if ok else FAILED
+        self.ended = datetime.now(UTC).isoformat(timespec="seconds")
+        self.result = result
+
+
+def began(title: str, env: Env, agents: int = 1) -> Ran:
+    """A record of something that's starting now on `env`."""
+    name = env.name or env.branch or env.id
+    started = datetime.now(UTC).isoformat(timespec="seconds")
+    return Ran(title=title, env=name, env_id=env.id, started=started, agents=agents)
+
+
+def load_ran() -> list[Ran]:
+    """What's been run in the background, oldest first. What was still going was cut short."""
+    found = []
+    for kept in _read(RAN).get("ran") or []:
+        if not isinstance(kept, dict):
+            continue
+        text = {key: kept.get(key) for key in ("title", "env", "env_id", "started", "state")}
+        if not all(isinstance(value, str) and value for value in text.values()):
+            continue
+        agents, ended, result = kept.get("agents"), kept.get("ended"), kept.get("result")
+        found.append(
+            Ran(
+                **text,
+                agents=agents if isinstance(agents, int) and agents > 0 else 1,
+                ended=ended if isinstance(ended, str) else "",
+                result=result if isinstance(result, str) else "",
+            )
+        )
+        if found[-1].state == WORKING:
+            found[-1].state = CUT
+    return found
+
+
+def save_ran(ran: list[Ran]) -> None:
+    """Keep the latest of what's been run, without where each is on the screen."""
+    kept = []
+    for each in ran[-REMEMBERED:]:
+        said = asdict(each) | {"result": each.result[:LONGEST]}
+        del said["tab"]
+        kept.append(said)
+    _write(RAN, {"ran": kept})
 
 
 @dataclass(slots=True)

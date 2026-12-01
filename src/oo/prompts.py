@@ -1,12 +1,17 @@
-"""Your library: a folder of .md and .txt files, each a prompt, or a task for several agents.
+"""Your library: a folder of .md and .txt files, each a prompt, or a swarm of several agents.
 
-Either can have blanks to fill in each time it's used.
+Either can have blanks to fill in each time it's used, and says where it's sent and which
+model runs it. They're yours to write in `oo ui`, or by hand.
 """
 
 from __future__ import annotations
 
+import contextlib
 import os
 import re
+import shlex
+import tempfile
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -22,12 +27,39 @@ BLANK = re.compile(r"\{\{\s*([A-Za-z_][A-Za-z0-9_-]*)\s*(?:=\s*([^{}]*?)\s*)?\}\
 # A file can open with a few `key: value` lines between two lines of dashes.
 FRONT_MATTER = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
 HEADING = re.compile(r"^#\s+(.+?)\s*#*\s*$", re.MULTILINE)
-# What makes a file a task: a `## agent: name` heading over each agent's prompt, with `x3` after
-# the name for three of them, and perhaps a `## then` over what to do with their answers.
+# What makes a file a swarm: a `## agent: name` heading over what each agent is for, with `x3`
+# after the name for three of them, and perhaps a `## then` over what to do with their answers.
 SECTION = re.compile(r"^##[ \t]+(?:agent[ \t]*:[ \t]*(.*?)|(then))[ \t]*$", re.I | re.MULTILINE)
 COPIES = re.compile(r"^(.*?)\s+x\s*(\d+)$", re.I)
 # More agents than this from one heading is surely a slip of the keyboard.
 MAX_COPIES = 20
+# Where something can be sent. To the background, where oo runs it and keeps what comes of
+# it: a prompt as one agent, a swarm as all of its agents at once. To a session of Claude
+# Code itself in the environment. To the Claude desktop app. Or to your clipboard.
+BACKGROUND, RUN, DESKTOP, COPY = "background", "run", "desktop", "copy"
+SENDS = (BACKGROUND, RUN, DESKTOP, COPY)
+# What the background used to be called in a file, when only a swarm could go there.
+ONCE = {"agents": BACKGROUND}
+# The models Claude Code can be asked for, best first, and the one it's asked for unless a
+# file says another.
+MODELS = ("fable", "opus", "sonnet", "haiku")
+MODEL = "opus"
+# The blanks oo can fill in by itself, from the environment something is used on.
+KNOWN = ("branch", "repo", "env", "pr", "pr_url")
+# What oo reads from the lines a file can open with. Any others are kept as they're written.
+SETTINGS = ("title", "description", "send", "model", "args")
+
+
+class Unusable(ValueError):
+    """Why something can't be kept in the library as it stands, in words for whoever wrote it."""
+
+
+def arguments(text: str) -> tuple[str, ...]:
+    """Arguments for Claude Code, from how they'd be typed in a shell."""
+    try:
+        return tuple(shlex.split(text))
+    except ValueError:
+        raise Unusable("Those arguments have a quote that's never closed.") from None
 
 
 def folder() -> Path:
@@ -46,7 +78,7 @@ class Blank:
 
 @dataclass(frozen=True, slots=True)
 class Agent:
-    """One agent in a task: what to call it, what to ask it, and how many of it to run."""
+    """One agent in a swarm: what to call it, what it's for, and how many of it to run."""
 
     name: str
     body: str
@@ -55,11 +87,12 @@ class Agent:
 
 @dataclass(frozen=True, slots=True)
 class Run:
-    """A prompt or task with its blanks filled in: who to start, and what to do afterwards."""
+    """A prompt or swarm with its blanks filled in: who to start, and what to do afterwards."""
 
     title: str
     agents: tuple[tuple[str, str], ...]  # each one's name, and its prompt
     then: str = ""  # what to ask of one more session, given what they all said
+    args: tuple[str, ...] = ()  # what Claude Code is given besides, in every session it starts
 
     @property
     def alone(self) -> bool:
@@ -70,8 +103,8 @@ class Run:
     def orchestration(self) -> str:
         """It all as one prompt, for a single session of Claude Code to carry out.
 
-        A task becomes instructions to run its agents as subagents, all at once, and then do
-        what follows `## then`, or failing that report what each one said.
+        A swarm becomes instructions to run its agents as subagents, all at once, and then
+        do what follows `## then`, or failing that report what each one said.
         """
         if self.alone:
             return self.agents[0][1]
@@ -101,16 +134,32 @@ class Prompt:
     description: str
     body: str
     path: Path
-    # A task's agents, the text above them that each one's prompt starts with, and what
+    # A swarm's agents, the job they share, which each one's prompt starts with, and what
     # follows `## then`. A plain prompt has none of these.
     agents: tuple[Agent, ...] = ()
     preamble: str = ""
     then: str = ""
+    # Where it's sent, one of SENDS, the model that runs it, one of MODELS, and any more
+    # arguments for Claude Code. Each is only what the file says, and yours to change when
+    # you use it.
+    send: str = ""
+    model: str = ""
+    args: str = ""
 
     @property
     def count(self) -> int:
         """How many agents it starts."""
         return sum(agent.copies for agent in self.agents) or 1
+
+    def goes(self, anywhere: bool = True) -> str:
+        """Where it's sent unless you say otherwise: where its file says.
+
+        A file that doesn't say sends a swarm to the background and a prompt to Claude Code.
+        With nowhere to run them, which is `anywhere` being False, it can only be copied.
+        """
+        if not anywhere:
+            return COPY
+        return self.send or (BACKGROUND if self.agents else RUN)
 
     @property
     def blanks(self) -> list[Blank]:
@@ -134,32 +183,47 @@ class Prompt:
         asked = self.body if text is None else text
         return BLANK.sub(lambda m: values.get(m[1]) or defaults[m[1]], asked)
 
-    def run(self, values: dict[str, str]) -> Run:
-        """What to start, with the blanks filled in: one agent for a prompt, or a task's lot."""
+    def run(self, values: dict[str, str], args: str | None = None, model: str | None = None) -> Run:
+        """What to start, with the blanks filled in: one agent for a prompt, or a swarm's lot.
+
+        Claude Code is asked for `model`, or else the file's, and given `args`, or else the
+        file's, after that. Raises Unusable if they can't be made sense of.
+        """
+        asked = model if model in MODELS else self.model or MODEL
+        given = ("--model", asked, *arguments(self.args if args is None else args))
         if not self.agents:
-            return Run(self.title, ((self.title, self.fill(values)),))
+            return Run(self.title, ((self.title, self.fill(values)),), args=given)
         agents = []
         for agent in self.agents:
             asked = "\n\n".join(part for part in (self.preamble, agent.body) if part)
             for i in range(agent.copies):
                 name = agent.name if agent.copies == 1 else f"{agent.name} {i + 1}"
                 agents.append((name, self.fill(values, asked)))
-        return Run(self.title, tuple(agents), self.fill(values, self.then))
+        return Run(self.title, tuple(agents), self.fill(values, self.then), given)
+
+
+def _opening(text: str) -> tuple[list[str], str]:
+    """The lines a file opens with between its two lines of dashes, and the rest of it."""
+    if front := FRONT_MATTER.match(text):
+        return front[1].splitlines(), text[front.end() :]
+    return [], text
+
+
+def _setting(line: str) -> tuple[str, str]:
+    """What one of those lines sets, and to what. A line that sets nothing has no key."""
+    key, colon, value = line.partition(":")
+    return (key.strip().lower(), value.strip().strip("\"'")) if colon else ("", "")
 
 
 def parse(text: str, name: str, path: Path) -> Prompt:
     """A prompt from a file's text. Its title is `title:` up top, its first heading, or its name."""
-    settings: dict[str, str] = {}
-    if front := FRONT_MATTER.match(text):
-        for line in front[1].splitlines():
-            key, colon, value = line.partition(":")
-            if colon and key.strip():
-                settings[key.strip().lower()] = value.strip().strip("\"'")
-        text = text[front.end() :]
+    lines, text = _opening(text)
+    settings = {key: value for key, value in map(_setting, lines) if key}
     body = text.strip()
     heading = HEADING.search(body) if path.suffix == ".md" else None
     title = settings.get("title") or (heading[1] if heading else "") or name
     agents, preamble, then = _sections(body)
+    sent = settings.get("send", "").lower()
     return Prompt(
         name=name,
         title=title,
@@ -169,13 +233,16 @@ def parse(text: str, name: str, path: Path) -> Prompt:
         agents=agents,
         preamble=preamble,
         then=then,
+        send=send if (send := ONCE.get(sent, sent)) in SENDS else "",
+        model=model if (model := settings.get("model", "").lower()) in MODELS else "",
+        args=settings.get("args", ""),
     )
 
 
 def _sections(body: str) -> tuple[tuple[Agent, ...], str, str]:
-    """A task's agents, what comes above them, and what follows `## then`.
+    """A swarm's agents, what comes above them, and what follows `## then`.
 
-    A body with no `## agent:` heading isn't a task, and has none of them.
+    A body with no `## agent:` heading isn't a swarm, and has none of them.
     """
     found = list(SECTION.finditer(body))
     if all(match[2] for match in found):
@@ -211,6 +278,207 @@ def library(root: Path | None = None) -> list[Prompt]:
         if prompt.body:
             found.append(prompt)
     return sorted(found, key=lambda p: p.name.lower())
+
+
+@dataclass(frozen=True, slots=True)
+class Draft:
+    """A prompt or swarm as it's written: where it's kept, what it says of itself, and its text.
+
+    `name` is its path in the library, like `review/pr`, with `.txt` on the end for a file of
+    plain text rather than markdown. `title` is only what the file says its title is.
+    """
+
+    name: str = ""
+    title: str = ""
+    description: str = ""
+    send: str = ""
+    model: str = ""
+    args: str = ""
+    body: str = ""
+    other: tuple[str, ...] = ()  # the opening lines oo doesn't read, kept as they were written
+
+    @classmethod
+    def of(cls, prompt: Prompt) -> Draft:
+        """What's written in a prompt's file. One that can't be read again is as it was read."""
+        try:
+            lines, _ = _opening(prompt.path.read_text())
+        except (OSError, UnicodeDecodeError):
+            lines = []
+        settings = {key: value for key, value in map(_setting, lines) if key}
+        markdown = prompt.path.suffix == ".md" and not prompt.name.endswith(SUFFIXES)
+        return cls(
+            name=prompt.name if markdown else f"{prompt.name}{prompt.path.suffix}",
+            title=settings.get("title", ""),
+            description=prompt.description,
+            send=prompt.send,
+            model=prompt.model,
+            args=prompt.args,
+            body=prompt.body,
+            other=tuple(line for line in lines if _setting(line)[0] not in SETTINGS),
+        )
+
+    @property
+    def text(self) -> str:
+        """The file it makes."""
+        said = {"title": self.title, "description": self.description}
+        said |= {"send": self.send if self.send in SENDS else ""}
+        said |= {"model": self.model if self.model in MODELS else "", "args": self.args}
+        lines = [f"{key}: {' '.join(said[key].split())}" for key in said if said[key].strip()]
+        lines += self.other
+        body = self.body.strip()
+        if not lines and _opening(f"{body}\n")[0]:
+            lines = [""]  # so that what the body opens with isn't taken for these lines
+        return ("---\n" + "\n".join(lines) + "\n---\n" if lines else "") + body + "\n"
+
+
+def swarm(task: str, agents: Iterable[Agent], then: str = "") -> str:
+    """A swarm's text: the job its agents share, what each of them is for, and what's then.
+
+    Raises Unusable if there's something in it that a file couldn't say.
+    """
+    agents = list(agents)
+    if not agents:
+        raise Unusable("A swarm needs an agent.")
+    parts = [task.strip()] if task.strip() else []
+    for agent in agents:
+        name = " ".join(agent.name.split())
+        if not name or COPIES.match(name):
+            raise Unusable("Each agent needs a name, and not one that ends in a count.")
+        if not agent.body.strip():
+            raise Unusable(f"Say what {name} is for.")
+        copies = max(1, min(agent.copies, MAX_COPIES))
+        heading = f"## agent: {name}{f' x{copies}' if copies > 1 else ''}"
+        parts.append(f"{heading}\n{agent.body.strip()}")
+    if any(SECTION.search(text) for text in (task, then, *(agent.body for agent in agents))):
+        raise Unusable("No line in it can start with '## agent:', or be '## then'.")
+    return "\n\n".join([*parts, *([f"## then\n{then.strip()}"] if then.strip() else [])])
+
+
+def starters() -> list[Draft]:
+    """A few prompts and a swarm to start a library from, and to see how they're made."""
+    review = swarm(
+        "You're reviewing the changes on {{branch}} against main. Don't change anything.",
+        [
+            Agent("correctness", "Look for bugs and edge cases."),
+            Agent("tests", "Look for behaviour that has no test.", 2),
+        ],
+        "Merge these reviews into one list, most important first.",
+    )
+    return [
+        Draft(
+            name="review-pr",
+            title="Review a pull request",
+            description="read the diff, then the tests",
+            send=RUN,
+            model=MODEL,
+            body="Review pull request {{pr}} on {{branch}}.\n\n"
+            "Focus on {{focus=correctness and missing tests}}.",
+        ),
+        Draft(
+            name="whats-changed",
+            title="What has changed",
+            description="a summary to read later",
+            send=BACKGROUND,
+            model="sonnet",
+            body="Summarize what {{branch}} changes against main, and what's left to do. "
+            "Don't change anything.",
+        ),
+        Draft(
+            name="self-review",
+            title="Self-review",
+            description="three reviewers, then one verdict",
+            send=BACKGROUND,
+            model=MODEL,
+            body=review,
+        ),
+    ]
+
+
+def place(typed: str) -> tuple[str, str]:
+    """A prompt's name in the library and its file's suffix, from what was typed for them.
+
+    A `/` puts it in a folder. It's markdown unless `.txt` is on the end.
+    """
+    parts = [part.strip() for part in typed.replace("\\", "/").split("/")]
+    parts = [part for part in parts if part]
+    suffix = ".md"
+    if parts and parts[-1].endswith(SUFFIXES):
+        suffix = Path(parts[-1]).suffix
+        parts[-1] = parts[-1].removesuffix(suffix).strip()
+    if not parts or not parts[-1]:
+        raise Unusable("It needs a name.")
+    if any(part.startswith(".") for part in parts):
+        raise Unusable("No part of its name can start with a dot: oo leaves hidden files out.")
+    if any(ord(c) < 32 for part in parts for c in part):
+        raise Unusable("Its name can't have that in it.")
+    return "/".join(parts), suffix
+
+
+def _tidy(emptied: Path, root: Path) -> None:
+    """Remove the folders above a file that's gone, as far as the first with anything in it."""
+    while emptied != root and root in emptied.parents:
+        try:
+            emptied.rmdir()
+        except OSError:
+            return
+        emptied = emptied.parent
+
+
+def save(draft: Draft, root: Path | None = None, was: Path | None = None) -> Prompt:
+    """Keep `draft` in the library, in place of the file at `was` if it's that one changed.
+
+    A changed name moves the file. Raises Unusable, saying why, if it can't be kept.
+    """
+    root = root or folder()
+    name, suffix = place(draft.name)
+    if not draft.body.strip():
+        raise Unusable("It has nothing in it to ask.")
+    arguments(draft.args)
+    path = root / f"{name}{suffix}"
+    try:
+        replacing = was is not None and was.exists()
+        for other in (root / f"{name}{each}" for each in SUFFIXES):
+            if other.exists() and not (replacing and was and other.samefile(was)):
+                raise Unusable(f"There's already one called {name}.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # All at once, by way of a hidden file, which the library leaves out.
+        with tempfile.NamedTemporaryFile(
+            "w", dir=path.parent, prefix=".", suffix=".tmp", delete=False
+        ) as f:
+            temp = Path(f.name)
+            try:
+                f.write(draft.text)
+            except BaseException:
+                f.close()
+                temp.unlink(missing_ok=True)
+                raise
+        temp.replace(path)
+        # Not when the old name is the new one in other capitals, where those are all one.
+        if replacing and was and was.exists() and not was.samefile(path):
+            was.unlink()
+            _tidy(was.parent, root)
+    except OSError as e:
+        raise Unusable(f"Couldn't keep it: {e.strerror or e}.") from e
+    return parse(draft.text, name, path)
+
+
+def remove(prompt: Prompt, root: Path | None = None) -> None:
+    """Delete a prompt's file, and any folder that leaves empty. Raises Unusable if it can't."""
+    try:
+        with contextlib.suppress(FileNotFoundError):
+            prompt.path.unlink()
+    except OSError as e:
+        raise Unusable(f"Couldn't delete it: {e.strerror or e}.") from e
+    _tidy(prompt.path.parent, root or folder())
+
+
+def spare(name: str, taken: set[str]) -> str:
+    """A name for a copy of the prompt called `name` that none of `taken` has."""
+    base = name.removesuffix(".txt")
+    suffix = name[len(base) :]
+    have = {each.lower() for each in taken}
+    tried = (f"{base}-copy{f'-{i}' if i > 1 else ''}" for i in range(1, len(have) + 3))
+    return next(each for each in tried if each.lower() not in have) + suffix
 
 
 def about(env: Env, status: BranchStatus | None) -> dict[str, str]:

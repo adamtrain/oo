@@ -11,11 +11,11 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Checkbox, Input, Label, OptionList, Static
+from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
-from .. import render
-from ..github import Remark
+from .. import attention, prompts, render
+from ..github import MERGE, REBASE, Remark
 from ..store import Settings
 from . import footer
 
@@ -72,77 +72,186 @@ class SettingsScreen(ModalScreen[Settings | None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Cancel")]
 
+    # What each drop-down offers: what a choice is called, and what choosing it does. Only the
+    # chosen one's is shown under it, so it says what you've got and not what you might have.
+    CHOICES: ClassVar[dict[str, dict[str, tuple[str, str]]]] = {
+        "review-threads": {
+            attention.COUNT: (
+                "Only count them",
+                "A pull request's unresolved threads show in its Review column and that's "
+                "all: they never flag it as wanting you.",
+            ),
+            attention.NEW: (
+                "Flag comments that are new to me",
+                "A pull request is flagged as wanting you when its threads have comments "
+                "new to you: someone else's, made since you last commented on it, with no "
+                "reaction of yours. So is one with comments like those under it, unless a "
+                "bot wrote them.",
+            ),
+            attention.BLOCK: (
+                "Treat them as blocking",
+                "Any unresolved thread flags a pull request as wanting you, and it isn't "
+                "called ready to merge until they're resolved.",
+            ),
+        },
+    }
+
     def __init__(self, settings: Settings):
         super().__init__()
         self.settings = settings
 
+    def _choice(self, name: str, value: str) -> ComposeResult:
+        """A drop-down, and under it what the choice made in it does."""
+        offered = self.CHOICES[name]
+        yield Select[str](
+            [(label, key) for key, (label, _) in offered.items()],
+            value=value,
+            allow_blank=False,
+            id=name,
+            compact=True,
+        )
+        yield Static(offered[value][1], id=f"{name}-about", classes="hint", markup=False)
+
+    @on(Select.Changed)
+    def _chosen(self, event: Select.Changed) -> None:
+        name = event.select.id
+        if name in self.CHOICES and event.value in self.CHOICES[name]:
+            self.query_one(f"#{name}-about", Static).update(self.CHOICES[name][event.value][1])
+
     def compose(self) -> ComposeResult:
-        with Vertical(classes="box"):
+        with Vertical(classes="box settings"):
             yield Label("Settings", classes="title")
-            yield Checkbox(
-                "Keep bk signed in on every running environment",
-                value=self.settings.keep_bk,
-                id="keep-bk",
-                compact=True,
-            )
-            about = (
-                "oo copies your Buildkite CLI token into each running environment, and again "
-                "whenever it runs out and bk here has renewed it."
-            )
-            if not shutil.which("bk"):
-                about += " bk isn't installed on this machine, so this does nothing until it is."
-            yield Static(about, classes="hint", markup=False)
-            yield Checkbox(
-                "Go to what I start from the library",
-                value=self.settings.follow,
-                id="follow",
-                compact=True,
-            )
-            yield Static(
-                "On, starting a prompt or task takes you to it. Off, you stay where you "
-                "were, and the list shows it running.",
-                classes="hint",
-                markup=False,
-            )
-            yield Checkbox(
-                "Treat unresolved review threads as blocking",
-                value=self.settings.threads_block,
-                id="threads-block",
-                compact=True,
-            )
-            yield Static(
-                "Off, a pull request's unresolved threads are only shown. On, they flag it "
-                "as wanting you, and it isn't called ready to merge until they're resolved.",
-                classes="hint",
-                markup=False,
-            )
-            yield Label("Checks that block a merge without being required")
-            yield Input(
-                ", ".join(self.settings.blocking),
-                placeholder="Their names, with commas between",
-                id="blocking",
-                compact=True,
-            )
-            yield Static(
-                "Only the checks a merge waits on are counted: the ones GitHub says are "
-                "required, and these. A pull request with none of either has all of its "
-                "checks counted.",
-                classes="hint",
-                markup=False,
-            )
+            with VerticalScroll(id="all", can_focus=False):
+                yield Checkbox(
+                    "Keep bk signed in on every running environment",
+                    value=self.settings.keep_bk,
+                    id="keep-bk",
+                    compact=True,
+                )
+                about = (
+                    "oo copies your Buildkite CLI token into each running environment, and again "
+                    "whenever it runs out and bk here has renewed it."
+                )
+                if not shutil.which("bk"):
+                    about += (
+                        " bk isn't installed on this machine, so this does nothing until it is."
+                    )
+                yield Static(about, classes="hint", markup=False)
+                yield Checkbox(
+                    "Go to what I start from the library",
+                    value=self.settings.follow,
+                    id="follow",
+                    compact=True,
+                )
+                yield Static(
+                    "On, starting a Claude Code session from your library takes you to it. "
+                    "Off, you stay where you were, and the list shows it running.",
+                    classes="hint",
+                    markup=False,
+                )
+                yield Label("Unresolved review threads")
+                yield from self._choice("review-threads", self.settings.threads)
+                yield Label("Checks that block a merge without being required")
+                yield Input(
+                    ", ".join(self.settings.blocking),
+                    placeholder="Their names, with commas between",
+                    id="blocking",
+                    compact=True,
+                )
+                yield Static(
+                    "Their names, with commas between. Only the checks a merge waits on are "
+                    "counted: the ones GitHub says are required, and these. A pull request "
+                    "with none of either has all of its checks counted.",
+                    classes="hint",
+                    markup=False,
+                )
+                yield Checkbox(
+                    "Update a pull request's branch when its checks fail",
+                    value=self.settings.auto_update,
+                    id="auto-update",
+                    compact=True,
+                )
+                yield Static(
+                    "On, when a check its merge waits on fails on a pull request of yours, oo "
+                    "has GitHub update its branch from its base, which runs its checks again. "
+                    "A draft is left alone, and so is one with conflicts, and one you've said "
+                    "to leave out.",
+                    classes="hint",
+                    markup=False,
+                )
+                yield Label("Updates running before a pull request is left to you")
+                yield Input(
+                    str(self.settings.max_updates),
+                    placeholder="A whole number",
+                    id="max-updates",
+                    compact=True,
+                )
+                yield Static(
+                    "How many times oo updates one pull request's branch itself, with its "
+                    "checks failing again after each, before it stops. 0 is as many as it "
+                    "takes.",
+                    classes="hint",
+                    markup=False,
+                )
+                yield Checkbox(
+                    "Rebase to update a branch, rather than merge",
+                    value=self.settings.update_method == REBASE,
+                    id="rebase",
+                    compact=True,
+                )
+                yield Static(
+                    "Off, its base is merged in, which leaves approvals standing. On, it's "
+                    "rebased onto its base, which rewrites its commits: approvals from before "
+                    "count as stale here, and GitHub may dismiss them.",
+                    classes="hint",
+                    markup=False,
+                )
+                yield Label("Arguments for Claude Code")
+                yield Input(
+                    self.settings.claude_args,
+                    placeholder="Like --permission-mode acceptEdits",
+                    id="claude-args",
+                    compact=True,
+                )
+                yield Static(
+                    "Given to every Claude Code oo ui runs in an environment, after any in "
+                    "$OO_CLAUDE_ARGS.",
+                    classes="hint",
+                    markup=False,
+                )
+            yield Static("", id="problem")
             with Horizontal(classes="buttons"):
                 yield Button("Save", variant="primary", id="save")
                 yield Button("Cancel", id="cancel")
 
+    def on_resize(self) -> None:
+        # The settings scroll when there are more than fit, with the buttons always in sight.
+        self.query_one("#all").styles.max_height = max(3, self.size.height * 95 // 100 - 9)
+
     @on(Button.Pressed, "#save")
     def _save(self) -> None:
         named = self.query_one("#blocking", Input).value.split(",")
+        args = self.query_one("#claude-args", Input).value.strip()
+        try:
+            prompts.arguments(args)
+        except prompts.Unusable as e:
+            self.query_one("#problem", Static).update(str(e))
+            return
+        most = self.query_one("#max-updates", Input).value.strip()
+        if not (most.isascii() and most.isdigit()):
+            said = "How many updates to make before stopping wants a whole number, 0 or more."
+            self.query_one("#problem", Static).update(said)
+            return
         self.dismiss(
             Settings(
                 keep_bk=self.query_one("#keep-bk", Checkbox).value,
                 follow=self.query_one("#follow", Checkbox).value,
-                threads_block=self.query_one("#threads-block", Checkbox).value,
+                threads=str(self.query_one("#review-threads", Select).value),
                 blocking=tuple(name.strip() for name in named if name.strip()),
+                claude_args=args,
+                auto_update=self.query_one("#auto-update", Checkbox).value,
+                update_method=REBASE if self.query_one("#rebase", Checkbox).value else MERGE,
+                max_updates=int(most),
             )
         )
 

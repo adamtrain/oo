@@ -17,6 +17,7 @@ from textual.widgets import (
     Button,
     Checkbox,
     Input,
+    Label,
     OptionList,
     RichLog,
     Select,
@@ -24,10 +25,24 @@ from textual.widgets import (
     Tab,
     TabbedContent,
     Tabs,
+    TextArea,
 )
 from typer.testing import CliRunner
 
-from oo import buildkite, changes, claude, cli, github, headless, ona, render, ssh, summary, tmux
+from oo import (
+    attention,
+    buildkite,
+    changes,
+    claude,
+    cli,
+    github,
+    headless,
+    ona,
+    render,
+    ssh,
+    summary,
+    tmux,
+)
 from oo.buildkite import Login
 from oo.changes import Changes
 from oo.envs import Env
@@ -40,6 +55,7 @@ from oo.tui import details as details_module
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
+from oo.tui.help import HelpScreen
 from oo.tui.kept import KeptTab
 from oo.tui.library import FillScreen, LibraryScreen
 from oo.tui.modals import (
@@ -50,8 +66,11 @@ from oo.tui.modals import (
     ThreadsScreen,
 )
 from oo.tui.new import NewScreen
+from oo.tui.results import ResultsScreen
 from oo.tui.session import ClaudePane
 from oo.tui.terminal import Terminal, TerminalScreen, typed
+from oo.tui.threads import ThreadRow, Threads
+from oo.tui.writing import PromptScreen, SwarmScreen
 
 NOW = datetime.now(UTC)
 
@@ -101,6 +120,7 @@ class FakeSession:
         # What the next turns say, instead of the usual answer.
         self.turns: list[list[headless.Event]] = []
         self.answered: list[tuple] = []  # each answer oo gave, in order
+        self.extra: list[str] | None = None  # the arguments its Claude Code was given
 
     def send(self, prompt: str):
         self.sent.append(prompt)
@@ -133,6 +153,28 @@ class FakeSession:
     def stop(self) -> None:
         self.stopped = True
         self.go.set()
+
+
+class FakeWatch:
+    """A watch on an environment's sessions: what the world has there, each time it changes."""
+
+    def __init__(self, world: World, env_id: str):
+        self.world = world
+        self.env_id = env_id
+        self.stopped = threading.Event()
+        world.watches.append(self)
+
+    def listings(self):
+        last = None
+        while not self.stopped.is_set():
+            now = list(self.world.kept.get(self.env_id, []))
+            if now != last:
+                last = now
+                yield now
+            self.stopped.wait(0.02)
+
+    def stop(self) -> None:
+        self.stopped.set()
 
 
 class World:
@@ -168,17 +210,27 @@ class World:
         self.script: list[list[headless.Event]] = []  # what the next agent started says
         # The Claude Code sessions running in each environment, and the ones oo has ended.
         self.kept: dict[str, list[tmux.Kept]] = {}
-        # The pull request GitHub describes in full when asked, and the numbers asked about.
-        self.pull = github.Detail(7, "Add the export", PR_URL, "open", base="main")
+        # What GitHub says of a pull request's checks and threads, and the numbers asked about.
+        self.pull = github.Detail(7, PR_URL, "open")
         self.asked_github: list[int] = []
         self.ended: list[tuple[str, str]] = []
+        # Each branch GitHub was asked to update, and why it won't, when it won't.
+        self.updated: list[tuple[str, str, str]] = []
+        self.wont_update: github.GitHubError | None = None
+        self.watches: list[FakeWatch] = []  # every watch oo has set on an environment's sessions
 
     def detail(self, repo_url, number, ignored=None, blocking=()):
         self.asked_github.append(number)
         return self.pull
 
-    def listing(self, env_id, timeout=30):
-        return list(self.kept.get(env_id, []))
+    def update_branch(self, id, head="", method="merge"):
+        """Stands in for GitHub being asked to update a branch, which it may not want to."""
+        self.updated.append((id, head, method))
+        if self.wont_update:
+            raise self.wont_update
+
+    def watch(self, env_id):
+        return FakeWatch(self, env_id)
 
     def end(self, env_id, name, timeout=30):
         self.ended.append((env_id, name))
@@ -191,8 +243,9 @@ class World:
         self.summaries.append(text)
         return f"It adds a **billing export**. (take {len(self.summaries)})"
 
-    def session(self, env_id, checkout=""):
+    def session(self, env_id, checkout="", extra=None):
         made = FakeSession(env_id, checkout, hold=self.hold)
+        made.extra = extra
         made.turns, self.script = self.script, []
         self.sessions.append(made)
         return made
@@ -223,6 +276,7 @@ def world(monkeypatch, tmp_path):
         github, "lookup", lambda envs, more=False, ignored=None, blocking=(): dict(world.github)
     )
     monkeypatch.setattr(github, "detail", world.detail)
+    monkeypatch.setattr(github, "update_branch", world.update_branch)
     monkeypatch.setattr(ssh, "configured", lambda env_id: True)
     monkeypatch.setattr(
         buildkite, "login", lambda: Login("tok-1", "acme", NOW + timedelta(minutes=50))
@@ -234,13 +288,19 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(summary, "generate", world.generate)
     monkeypatch.setattr(headless, "Session", world.session)
     monkeypatch.setattr(asking, "BEAT", 0)  # nobody here types before they've read
-    monkeypatch.setattr(tmux, "listing", world.listing)
+    monkeypatch.setattr(tmux, "Watch", world.watch)
     monkeypatch.setattr(tmux, "end", world.end)
     # Claude Code itself is a real command on a real pseudo-terminal too.
     monkeypatch.setattr(
         tmux,
         "command",
-        lambda env_id, checkout, name, label, prompt="": ["sh", "-c", CLAUDE, name, prompt],
+        lambda env_id, checkout, name, label, prompt="", args=(): [
+            "sh",
+            "-c",
+            CLAUDE,
+            name,
+            " ".join([*args, prompt]),
+        ],
     )
     monkeypatch.setattr(claude, "check_installed", lambda: None)
     monkeypatch.setattr(claude, "set_up_host", lambda env_id, live: claude.own_host(env_id))
@@ -643,41 +703,71 @@ def test_bad_news_on_a_pull_request_is_a_warning(world):
     drive(scenario)
 
 
-def test_an_environments_details_have_its_pull_request_in_full(world, monkeypatch):
-    copied: list[str] = []
-    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+def test_an_environments_overview_lists_its_pull_requests_unresolved_threads(world):
+    world.github["1111-busy"] = BranchStatus(
+        pr=PullRequest(7, "open", PR_URL, checks=github.Checks("failing", failed=1)), pushed=True
+    )
+    long = "\n".join(f"line {i}" for i in range(10))
+    reply = github.Remark("comment", "sam", "It can't be: see b.py.")
     world.pull = github.Detail(
         7,
-        "Add the export",
         PR_URL,
         "open",
-        base="main",
-        additions=335,
-        deletions=53,
-        files=4,
-        checks=(github.Check("buildkite/web", "failed"), github.Check("unit", "passed")),
-        reviewers=(github.Reviewer("platform", "asked"),),
-        remarks=(github.Remark("thread", "alex", "Why not reuse?", where="src/a.py:12"),),
+        threads=(
+            github.Remark(
+                "thread", "alex", "Why not reuse?", where="src/a.py:12", replies=1, follows=(reply,)
+            ),
+            github.Remark("thread", "kim", long, where="b.py:2"),
+            github.Remark("thread", "lee", "Done.", where="c.py:3", resolved=True),
+        ),
     )
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await until(pilot, lambda: 7 in world.asked_github, "GitHub to be asked")
         await until(pilot, lambda: screen.pull is not None, "its answer")
-        tabs = screen.query_one(TabbedContent)
-        await pilot.press("right_square_bracket")
-        assert tabs.active == "pull"
-        page = text_of(screen, "#pull-page")
-        assert "#7 Add the export" in page and "+335 -53 in 4 files" in page
-        assert "Not ready to merge: 1 check failed; a review is needed from platform" in page
-        assert "✕ buildkite/web" in page and "platform  asked" in page
-        assert "alex" in page and "src/a.py:12 · unresolved" in page and "Why not reuse?" in page
-        # u copies its link, and r asks GitHub again.
-        await pilot.press("u")
-        assert copied == [PR_URL]
+        await pilot.pause()
+        # It has no tab of its own: what's unresolved is listed in the overview, cut short.
+        assert tab_names(screen) == ["Overview"]
+        assert f"Pull request  {PR_URL}  open ✕" in text_of(screen, "#facts")
+        assert text_of(screen, "#threads-title").strip() == "Unresolved threads  2"
+        assert thread_rows(screen) == [
+            "▸ alex · src/a.py:12 · 1 reply\n    Why not reuse?",
+            "▸ kim · b.py:2\n"
+            + "".join(f"    line {i}\n" for i in range(6))
+            + "    and 4 more lines",
+        ]
+        said = " ".join(thread_rows(screen))
+        assert "Done." not in said and "see b.py" not in said
+        assert "↑↓ threads  ·  enter expand  ·  a have Claude address threads" in keys(screen)
+        # Enter opens the one the cursor is on, to all that was said in it, and closes it again.
+        listed = screen.query_one(Threads)
+        await pilot.press("enter")
+        assert thread_rows(screen)[0] == (
+            "▾ alex · src/a.py:12 · 1 reply\n    Why not reuse?\n\n"
+            "  sam\n    It can't be: see b.py."
+        )
+        assert "enter collapse" in keys(screen)
+        await pilot.press("down")
+        assert listed.cursor == 1 and "enter expand" in keys(screen)
+        await pilot.press("enter")
+        assert (
+            thread_rows(screen)[1].endswith("    line 9")
+            and "more lines" not in thread_rows(screen)[1]
+        )
+        await pilot.press("down", "up")  # there's nothing past the last of them
+        assert listed.cursor == 0
+        await pilot.press("enter")
+        assert thread_rows(screen)[0] == "▸ alex · src/a.py:12 · 1 reply\n    Why not reuse?"
+        # r asks GitHub again, and what was open stays open, with the cursor where it was.
         asked = len(world.asked_github)
-        await pilot.press("r")
+        await pilot.press("down", "r")
         await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
+        await pilot.pause()
+        assert listed.cursor == 1 and thread_rows(screen)[1].endswith("    line 9")
+        # A click on one puts the cursor there, and opens it.
+        await pilot.click(ThreadRow)
+        assert listed.cursor == 0 and thread_rows(screen)[0].startswith("▾ alex")
 
     drive(scenario)
 
@@ -691,7 +781,9 @@ def test_unresolved_threads_only_flag_a_pull_request_once_you_say_they_block(wor
         await pilot.pause()
         settings = pilot.app.screen
         assert isinstance(settings, SettingsScreen)
-        settings.query_one("#threads-block", Checkbox).value = True
+        choice = settings.query_one("#review-threads", Select)
+        assert choice.value == attention.NEW
+        choice.value = attention.BLOCK
         settings.query_one("#save", Button).press()
         await pilot.pause()
         assert rows(pilot)[0][-1] == "CI failing, 2 threads"
@@ -699,12 +791,57 @@ def test_unresolved_threads_only_flag_a_pull_request_once_you_say_they_block(wor
     drive(scenario, size=(140, 40))
 
 
+def test_comments_new_to_you_are_flagged_unless_threads_are_only_counted(world):
+    reviewed(world)
+    said = github.Reviews(waiting=4, threads=2, new=3)
+    passing = github.Checks("passing", passed=27)
+    world.github["1111-busy"] = BranchStatus(
+        pr=PullRequest(7, "open", PR_URL, checks=passing, reviews=said, updated=NOW), pushed=True
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        busy = rows(pilot)[0]
+        assert busy[0] == "▲" and busy[-1] == "3 new comments"
+        assert busy[6] == "in review · 2 open"
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        settings.query_one("#review-threads", Select).value = attention.COUNT
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        busy = rows(pilot)[0]
+        assert busy[0] == "" and busy[-1] == ""
+        assert busy[6] == "in review · 2 open"
+
+    drive(scenario, size=(140, 40))
+
+
+def test_a_drop_down_in_the_settings_says_what_the_choice_made_in_it_does(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        about = settings.query_one("#review-threads-about", Static)
+        # Only what's chosen is described, not everything that could be.
+        assert "new to you" in shown(about) and "ready to merge" not in shown(about)
+        settings.query_one("#review-threads", Select).value = attention.BLOCK
+        await pilot.pause()
+        assert "ready to merge" in shown(about) and "new to you" not in shown(about)
+        settings.query_one("#review-threads", Select).value = attention.COUNT
+        await pilot.pause()
+        assert "that's all" in shown(about) and "ready to merge" not in shown(about)
+
+    drive(scenario)
+
+
 def test_a_thread_can_be_ignored_until_more_is_said_in_it(world, tmp_path):
     def pull(*, ignored: bool = False, replies: int = 0) -> github.Detail:
         thread = github.Remark(
             "thread", "kim", "FYI only.", where="b.py:2", id="T1", ignored=ignored, replies=replies
         )
-        return github.Detail(7, "Add the export", PR_URL, "open", remarks=(thread,))
+        return github.Detail(7, PR_URL, "open", threads=(thread,))
 
     world.pull = pull()
     kept = tmp_path / "prompts" / "ignored.json"
@@ -712,8 +849,8 @@ def test_a_thread_can_be_ignored_until_more_is_said_in_it(world, tmp_path):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.press("right_square_bracket")
-        assert "Unresolved threads  1" in text_of(screen, "#pull-page")
+        await pilot.pause()
+        assert thread_rows(screen) == ["▸ kim · b.py:2\n    FYI only."]
         assert "i ignore threads" in keys(screen)
         await pilot.press("i")
         await pilot.pause()
@@ -724,14 +861,15 @@ def test_a_thread_can_be_ignored_until_more_is_said_in_it(world, tmp_path):
         await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
         await until(pilot, lambda: screen.pull is world.pull, "its answer")
         assert json.loads(kept.read_text()) == {"T1": 1}
-        page = text_of(screen, "#pull-page")
-        assert "Unresolved threads" not in page and "b.py:2 · ignored" in page
+        # It's no longer listed, but it's still there to stop ignoring.
+        assert thread_rows(screen) == [] and not screen.query_one("#threads-title").display
+        assert "i ignore threads" in keys(screen) and "address threads" not in keys(screen)
         # Someone replies, so it's a thread to answer again, and no longer one to ignore.
         world.pull = pull(replies=1)
         await pilot.press("r")
         await until(pilot, lambda: screen.pull is world.pull, "GitHub's next answer")
         assert json.loads(kept.read_text()) == {}
-        assert "Unresolved threads  1" in text_of(screen, "#pull-page")
+        assert thread_rows(screen) == ["▸ kim · b.py:2 · 1 reply\n    FYI only."]
 
     drive(scenario)
 
@@ -752,13 +890,14 @@ def test_in_the_merge_queue_a_pull_request_shows_its_place_not_its_checks(world)
         corner = lambda: str(fleet(pilot).query_one("#detail", Static).border_title)  # noqa: E731
         await until(pilot, lambda: corner() == "mq length 22", "GitHub's answer")
         screen = await open_details(pilot)
-        assert top(screen) == "sam/busy · running  #7 queued 3 of 22"
+        assert top(screen) == "sam/busy · running"
+        assert f"Pull request  {PR_URL}  queued 3 of 22" in text_of(screen, "#facts")
 
     drive(scenario, size=(140, 40))
 
 
 def test_an_environments_details_keep_themselves_up_to_date(world, monkeypatch):
-    world.pull = github.Detail(7, "Add the export", PR_URL, "open")
+    world.pull = github.Detail(7, PR_URL, "open")
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
@@ -777,11 +916,10 @@ def test_an_environments_details_keep_themselves_up_to_date(world, monkeypatch):
 def test_a_pull_requests_loose_ends_can_be_handed_to_claude(world):
     world.pull = github.Detail(
         7,
-        "Add the export",
         PR_URL,
         "open",
         checks=(github.Check("buildkite/web", "failed", "https://buildkite.com/b/1"),),
-        remarks=(
+        threads=(
             github.Remark("thread", "alex", "Why not reuse?\nSee b.py.", where="src/a.py:12"),
             github.Remark("thread", "kim", "Done.", where="b.py:2", resolved=True),
         ),
@@ -790,13 +928,10 @@ def test_a_pull_requests_loose_ends_can_be_handed_to_claude(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.press("a")  # only from its pull request's tab
         await pilot.pause()
-        assert not screen.kept
-        await pilot.press("right_square_bracket")
         # The keys for it are along the bottom, and nowhere in the page itself.
         assert "a have Claude address threads  ·  f have Claude fix checks" in keys(screen)
-        assert "Claude" not in text_of(screen, "#pull-page")
+        assert "Claude" not in " ".join(thread_rows(screen))
         await pilot.press("a")
         threads = await kept_tab(pilot, screen, "oo-1")
         assert threads.heading == "Threads on #7"
@@ -817,10 +952,194 @@ def test_theres_nothing_to_hand_on_from_a_tidy_pull_request(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.press("right_square_bracket", "a", "f")
+        await pilot.press("a", "f", "enter", "down")
         await pilot.pause()
-        assert not screen.kept
-        assert "has Claude" not in text_of(screen, "#pull-page")
+        assert not screen.kept and thread_rows(screen) == []
+        assert not screen.query_one("#threads-title").display
+        assert "have Claude" not in keys(screen) and "threads" not in keys(screen)
+
+    drive(scenario)
+
+
+def failing(world: World, head: str = "c" * 40, state: str = "open", **more) -> None:
+    """Have checks fail on sam/busy's pull request, which is yours unless `more` says not."""
+    failed = github.Checks("failing", passed=26, failed=1)
+    about = {"checks": failed, "id": "PR_7", "head": head, "mine": True, **more}
+    world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, state, PR_URL, **about), pushed=True)
+
+
+async def asked_again(pilot: Pilot) -> None:
+    """Have GitHub asked again, and wait for all that follows from its answer."""
+    fleet(pilot).action_reload()
+    await settle(pilot)
+
+
+@pytest.fixture
+def updating(world, tmp_path):
+    """The setting that has oo update branches when checks fail, on before oo starts."""
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "settings.json").write_text('{"auto_update": true}')
+
+
+def test_m_updates_a_pull_requests_branch_once_its_checks_have_failed(world):
+    async def scenario(pilot: Pilot) -> None:
+        # With nothing failed there's nothing to run again, so there's no key for it.
+        assert "update branch" not in keys(fleet(pilot))
+        await pilot.press("m")
+        await settle(pilot)
+        assert world.updated == []
+        failing(world)
+        await asked_again(pilot)
+        # It's yours to ask for: nothing is updated until the settings say so.
+        assert world.updated == [] and "m update branch" in keys(fleet(pilot))
+        await pilot.press("m")
+        await until(pilot, lambda: world.updated, "GitHub to be asked")
+        await settle(pilot)
+        # Only if its branch is still where oo last saw it, and by merging unless told not to.
+        assert world.updated == [("PR_7", "c" * 40, "merge")]
+        assert "✓ Merged its base into the branch of #7 on sam/busy" in logged(pilot)
+        # The same key does the same in its details. What GitHub won't do, it says.
+        screen = await open_details(pilot)
+        assert "m update branch" in keys(screen)
+        world.wont_update = github.UpToDate("There are no new commits on the base branch.")
+        await pilot.press("m")
+        await until(pilot, lambda: len(world.updated) == 2, "GitHub to be asked")
+        await settle(pilot)
+        assert "! #7 on sam/busy already has all of its base" in logged(pilot)
+        world.wont_update = github.GitHubError("merge conflict between base and head")
+        await pilot.press("m")
+        await until(pilot, lambda: len(world.updated) == 3, "GitHub to be asked")
+        await settle(pilot)
+        said = "! Couldn't update the branch of #7 on sam/busy.\n  merge conflict between"
+        assert said in logged(pilot)
+
+    drive(scenario)
+
+
+def test_failed_checks_have_the_branch_updated_until_they_pass_or_its_given_up(world, tmp_path):
+    failing(world)
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    settings = tmp_path / "prompts" / "settings.json"
+    settings.write_text('{"auto_update": true, "max_updates": 3}')
+
+    async def scenario(pilot: Pilot) -> None:
+        assert world.updated == [("PR_7", "c" * 40, "merge")]
+        line = "✓ Merged its base into the branch of #7 on sam/busy since its checks failed"
+        assert line in logged(pilot)
+        # Once from any one commit: GitHub takes a moment to catch up with what it's done.
+        await asked_again(pilot)
+        assert len(world.updated) == 1
+        # Failing again on what came of that, it's updated again, and then once more.
+        for count, head in enumerate("de", 2):
+            failing(world, head=head * 40)
+            await asked_again(pilot)
+            assert world.updated[-1][1] == head * 40 and len(world.updated) == count
+        # As many running as the settings allow is enough: it's said once, and left to you.
+        failing(world, head="f" * 40)
+        await asked_again(pilot)
+        await asked_again(pilot)
+        assert len(world.updated) == 3
+        assert logged(pilot).count("! #7 on sam/busy still fails after 3 updates running") == 1
+        # Once it's passed, the count starts again.
+        passed = PullRequest(7, "open", PR_URL, checks=github.Checks("passing", passed=27))
+        world.github["1111-busy"] = BranchStatus(pr=passed, pushed=True)
+        await asked_again(pilot)
+        failing(world, head="1" * 40)
+        await asked_again(pilot)
+        assert len(world.updated) == 4
+        # How many is yours to say, in the settings. None at all is as many as it takes.
+        await pilot.press("comma")
+        await pilot.pause()
+        most = pilot.app.screen.query_one("#max-updates", Input)
+        assert most.value == "3"
+        most.value = "a few"
+        pilot.app.screen.query_one("#save", Button).press()
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, SettingsScreen)
+        assert "whole number" in shown(pilot.app.screen.query_one("#problem", Static))
+        most.value = "0"
+        pilot.app.screen.query_one("#save", Button).press()
+        await pilot.pause()
+        assert json.loads(settings.read_text())["max_updates"] == 0
+        for count, head in enumerate("23456", 5):
+            failing(world, head=head * 40)
+            await asked_again(pilot)
+            assert len(world.updated) == count
+
+    drive(scenario)
+
+
+@pytest.mark.parametrize(
+    "about",
+    [{"mine": False}, {"state": "draft"}, {"conflicts": True}, {"queued": 2}, {"state": "merged"}],
+)
+def test_some_pull_requests_are_never_updated_without_being_asked(world, updating, about):
+    failing(world, **about)
+
+    async def scenario(pilot: Pilot) -> None:
+        await asked_again(pilot)
+        assert world.updated == []
+
+    drive(scenario)
+
+
+def test_a_pull_request_can_be_left_out_of_the_updates_oo_makes_itself(world, updating, tmp_path):
+    passed = github.Checks("passing", passed=27)
+    yours = PullRequest(7, "open", PR_URL, title="Add it", checks=passed, id="PR_7", mine=True)
+    world.github["1111-busy"] = BranchStatus(pr=yours, pushed=True)
+    kept = tmp_path / "prompts" / "manual.json"
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "M stop auto-update" in keys(fleet(pilot))
+        await pilot.press("M")
+        await pilot.pause()
+        assert json.loads(kept.read_text()) == {"pulls": [PR_URL]}
+        assert "✓ Leaving the branch of #7 on sam/busy for you to update" in logged(pilot)
+        assert "M auto-update again" in keys(fleet(pilot))
+        # The list says so beside its checks, since that's what it changes.
+        assert rows(pilot)[0][5] == "✓ · manual"
+        failing(world, title="Add it")
+        await asked_again(pilot)
+        assert world.updated == []
+        assert rows(pilot)[0][5] == "✕ 1 · manual"
+        assert "left for you to update" in shown(fleet(pilot).query_one("#detail", Static))
+        # Put back, it's updated there and then: its checks have failed already.
+        await pilot.press("M")
+        await until(pilot, lambda: world.updated, "GitHub to be asked")
+        await settle(pilot)
+        assert world.updated == [("PR_7", "c" * 40, "merge")]
+        assert json.loads(kept.read_text()) == {"pulls": []}
+        assert rows(pilot)[0][5] == "✕ 1"
+        # One left out is forgotten once it's merged.
+        await pilot.press("M")
+        world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, "merged", PR_URL), pushed=True)
+        await asked_again(pilot)
+        assert json.loads(kept.read_text()) == {"pulls": []}
+
+    drive(scenario, size=(220, 40))
+
+
+def test_the_settings_turn_updating_on_and_say_whether_to_rebase(world, tmp_path):
+    failing(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert world.updated == []
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        assert settings.query_one("#auto-update", Checkbox).value is False
+        settings.query_one("#auto-update", Checkbox).value = True
+        settings.query_one("#rebase", Checkbox).value = True
+        settings.query_one("#save", Button).press()
+        await until(pilot, lambda: world.updated, "GitHub to be asked")
+        await settle(pilot)
+        assert world.updated == [("PR_7", "c" * 40, "rebase")]
+        assert "✓ Updating your pull requests' branches when checks fail" in logged(pilot)
+        line = "✓ Rebased the branch of #7 on sam/busy onto its base since its checks failed"
+        assert line in logged(pilot)
+        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
+        assert (kept["auto_update"], kept["update_method"]) == (True, "rebase")
 
     drive(scenario)
 
@@ -868,12 +1187,12 @@ def test_whats_under_the_list_stays_under_it_however_wide_the_screen(world):
     drive(scenario, size=(200, 40))
 
 
-def test_an_environment_without_a_pull_request_has_no_tab_for_one(world):
+def test_an_environment_without_a_pull_request_asks_github_nothing(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot, "down")
         assert world.asked_github == []
-        tab = screen.query_one(TabbedContent).get_tab("pull")
-        assert not tab.display
+        assert not screen.query_one("#threads-title").display
+        assert "Pull request" not in text_of(screen, "#facts")
 
     drive(scenario)
 
@@ -936,6 +1255,25 @@ def test_no_environments_points_at_making_one(world):
         await pilot.press("s", "d", "c", "t", "enter")  # nothing to act on, and nothing breaks
         await settle(pilot)
         assert world.calls == []
+
+    drive(scenario)
+
+
+def test_every_key_in_the_keys_fits_on_a_line_of_its_own(world):
+    async def scenario(pilot: Pilot) -> None:
+        async def fits() -> None:
+            await pilot.press("question_mark")
+            await until(pilot, lambda: isinstance(pilot.app.screen, HelpScreen), "the keys")
+            await pilot.pause()
+            for listed in pilot.app.screen.query(Static):
+                said = shown(listed)
+                assert listed.region.height == said.count("\n") + 1, said
+            await pilot.press("escape")
+            await pilot.pause()
+
+        await fits()
+        await open_details(pilot)
+        await fits()
 
     drive(scenario)
 
@@ -1302,8 +1640,12 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
         assert json.loads((tmp_path / "prompts" / "settings.json").read_text()) == {
             "keep_bk": True,
             "follow": True,
-            "threads_block": False,
+            "threads": "new",
             "blocking": ["branch-freshness"],
+            "claude_args": "",
+            "auto_update": False,
+            "update_method": "merge",
+            "max_updates": 5,
         }
         # And off again: nothing more is copied anywhere.
         await pilot.press("comma")
@@ -1415,6 +1757,215 @@ def test_the_form_creates_an_environment_the_way_oo_new_does(world):
     drive(scenario)
 
 
+def test_one_made_from_a_groups_heading_goes_in_that_group(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("up")
+        assert fleet(pilot).selected_group == "Inventory"
+        form = await open_form(pilot)
+        assert shown(form.query_one(".title", Label)) == "New environment"
+        assert form.query_one("#group", Select).value == "Inventory"
+        await pilot.press("enter")
+        await settle(pilot)
+        assert branches(pilot)[:3] == ["Inventory  2", "├─ main", "└─ sam/idle"]
+        assert "✓ Put main in Inventory" in logged(pilot)
+        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        assert saved["groups"][0]["environments"] == ["2222-idle", "9999-new"]
+
+    drive(scenario)
+
+
+def slow_to_create(world, monkeypatch, first: str = "9999-new") -> threading.Event:
+    """Have Ona list `first` as soon as it's asked to create one, and only answer once let go."""
+    done = threading.Event()
+
+    def quietly(*args, failed, on_tick=None):
+        if args[:2] != ("environment", "create"):
+            return world.quietly(*args, failed=failed)
+        if first != "9999-new":
+            world.envs.append(Env.from_json(raw_env(first, "sam/other", "running", active=ago())))
+            done.wait(10)
+            return world.quietly(*args, failed=failed)
+        answer = world.quietly(*args, failed=failed)
+        done.wait(10)
+        return answer
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+    return done
+
+
+def test_one_ona_is_still_making_is_under_its_group_already(world, tmp_path, monkeypatch):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+    done = slow_to_create(world, monkeypatch)
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("up")
+        await open_form(pilot)
+        await pilot.press("enter")
+        await until(pilot, lambda: world.calls, "Ona to be asked")
+        # Ona lists it long before it's done making it, and it's never under No group.
+        await pilot.press("r")
+        await until(pilot, lambda: "├─ main" in branches(pilot), "it to be listed")
+        assert branches(pilot)[:4] == ["Inventory  2", "├─ main", "└─ sam/idle", "No group  3"]
+        assert "Put main in Inventory" not in logged(pilot)
+        done.set()
+        await settle(pilot)
+        assert branches(pilot)[:4] == ["Inventory  2", "├─ main", "└─ sam/idle", "No group  3"]
+        assert "✓ Put main in Inventory" in logged(pilot)
+        assert fleet(pilot)._arriving == []
+
+    drive(scenario)
+
+
+def test_another_made_alongside_doesnt_stay_in_the_group(world, tmp_path, monkeypatch):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+    done = slow_to_create(world, monkeypatch, first="8888-other")
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("up")
+        await open_form(pilot)
+        await pilot.press("enter")
+        await until(pilot, lambda: world.envs[-1].id == "8888-other", "the other one")
+        await pilot.press("r")
+        await until(pilot, lambda: "├─ sam/other" in branches(pilot), "it to be listed")
+        assert branches(pilot)[0] == "Inventory  2"  # taken for the one being made
+        done.set()
+        await settle(pilot)
+        # Ona said which it made, and that's the one in the group.
+        assert branches(pilot)[:4] == ["Inventory  2", "├─ main", "└─ sam/idle", "No group  4"]
+        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        assert saved["groups"][0]["environments"] == ["2222-idle", "9999-new"]
+
+    drive(scenario)
+
+
+def test_one_on_its_way_follows_its_group_to_a_new_name(world, tmp_path, monkeypatch):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+    done = slow_to_create(world, monkeypatch)
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("up")
+        await open_form(pilot)
+        await pilot.press("enter")
+        await until(pilot, lambda: world.calls, "Ona to be asked")
+        await pilot.press("g")
+        await pilot.pause()
+        await pilot.press(*"Stock", "enter")  # typed over the name it had
+        await pilot.pause()
+        done.set()
+        await settle(pilot)
+        assert branches(pilot)[:3] == ["Stock  2", "├─ main", "└─ sam/idle"]
+
+    drive(scenario)
+
+
+TWO_GROUPS = {
+    "groups": [
+        {"name": "Stock [wip]", "environments": []},
+        {"name": "Inventory", "environments": ["2222-idle"]},
+    ]
+}
+
+
+def test_one_made_from_an_environment_in_a_group_starts_on_its_group(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(json.dumps(TWO_GROUPS))
+
+    async def scenario(pilot: Pilot) -> None:
+        assert chosen(pilot) == "2222-idle"  # on an environment in the group, not its heading
+        form = await open_form(pilot)
+        select = form.query_one("#group", Select)
+        assert select.value == "Inventory"
+        # Every group of yours is there to choose, A to Z, after no group at all.
+        offered = [(str(prompt), value) for prompt, value in select._options]
+        assert offered == [("No group", ""), ("Inventory",) * 2, ("Stock [wip]",) * 2]
+        await pilot.press("enter")
+        await settle(pilot)
+        assert branches(pilot)[:3] == ["Inventory  2", "├─ main", "└─ sam/idle"]
+
+    drive(scenario)
+
+
+def test_the_form_says_which_group_it_goes_in(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(json.dumps(TWO_GROUPS))
+
+    async def scenario(pilot: Pilot) -> None:
+        form = await open_form(pilot)
+        form.query_one("#group", Select).value = "Stock [wip]"  # not the one it started on
+        await pilot.press("enter")
+        await settle(pilot)
+        assert branches(pilot)[:4] == ["Inventory  1", "└─ sam/idle", "Stock [wip]  1", "└─ main"]
+        assert "✓ Put main in Stock [wip]" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_one_made_with_no_group_chosen_goes_in_none(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("up")  # on the group's heading, so that's what the form starts on
+        form = await open_form(pilot)
+        form.query_one("#group", Select).value = ""
+        await pilot.press("enter")
+        await settle(pilot)
+        assert branches(pilot)[:4] == ["Inventory  1", "└─ sam/idle", "No group  4", "├─ main"]
+        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
+        assert saved["groups"][0]["environments"] == ["2222-idle"]
+
+    drive(scenario)
+
+
+def test_one_made_from_an_environment_in_no_group_starts_on_none(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "groups.json").write_text(
+        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down", "down")  # past the heading for what's in no group
+        assert fleet(pilot).groups.of.get(chosen(pilot)) is None
+        form = await open_form(pilot)
+        assert form.query_one("#group", Select).value == ""
+
+    drive(scenario)
+
+
+def test_the_form_asks_for_no_group_when_you_have_none(world):
+    async def scenario(pilot: Pilot) -> None:
+        form = await open_form(pilot)
+        assert not form.query("#group")
+
+    drive(scenario)
+
+
+def test_create_tells_of_the_environment_before_setting_it_up(world):
+    heard: list[tuple[str, int]] = []
+    ops.create(
+        ops.NewRequest(project=WIDGETS),
+        Lines(),
+        lambda env: heard.append((env.id, len(world.calls))),
+    )
+    assert heard == [("9999-new", 1)]  # only the creating had been done
+
+
 def test_the_form_wont_take_a_branch_git_would_misread(world):
     async def scenario(pilot: Pilot) -> None:
         form = await open_form(pilot)
@@ -1506,15 +2057,27 @@ async def open_library(pilot: Pilot) -> LibraryScreen:
 
 
 def titles(screen: LibraryScreen) -> list[str]:
+    """What's listed, by name, without the headings they're under."""
     names = screen.query_one("#names", OptionList)
-    return [str(names.get_option_at_index(i).id) for i in range(names.option_count)]
+    listed = [names.get_option_at_index(i) for i in range(names.option_count)]
+    return [str(option.id) for option in listed if not option.disabled]
+
+
+def headings(screen: LibraryScreen) -> list[str]:
+    names = screen.query_one("#names", OptionList)
+    listed = [names.get_option_at_index(i) for i in range(names.option_count)]
+    return [str(option.prompt) for option in listed if option.disabled]
 
 
 def test_the_library_lists_your_prompts_and_narrows_as_you_type(library):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_library(pilot)
         assert titles(screen) == ["fix-ci", "review/pr", "standup"]
+        assert headings(screen) == ["Prompts"]  # there's no swarm to have a list of
         assert "Fix the build for {{branch}}." in shown(screen.query_one("#body", Static))
+        assert "Sent to a Claude Code session, on Opus." in shown(
+            screen.query_one("#facts", Static)
+        )
         await pilot.press("down")
         assert "Review {{pr}}" in shown(screen.query_one("#body", Static))
         await pilot.press(*"diff")
@@ -1525,10 +2088,33 @@ def test_the_library_lists_your_prompts_and_narrows_as_you_type(library):
     drive(scenario)
 
 
-def test_an_empty_library_says_where_to_put_prompts(world):
+def test_an_empty_library_offers_to_start_one(world, tmp_path):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_library(pilot)
-        assert "Put .md or .txt files in that folder" in shown(screen.query_one("#empty", Static))
+        assert screen.query_one("#none").display and not screen.query_one("#shelves").display
+        offered = [str(b.label) for b in screen.query("#none Button").results(Button)]
+        assert offered == ["New prompt", "New swarm", "Add a few to start from"]
+        assert screen.focused is screen.query_one("#new-prompt")
+        keys = shown(screen.query_one(".keys", Static))
+        assert keys == "ctrl+n new prompt  ·  ctrl+g new swarm  ·  esc close"
+        # Either can be started from here, by its button.
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, PromptScreen)
+        await pilot.press("escape")
+        screen.query_one("#new-swarm", Button).press()
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, SwarmScreen)
+        await pilot.press("escape")
+        await pilot.pause()
+        # Or a few can be put there to start from: prompts in one list, swarms in another.
+        screen.query_one("#starters", Button).press()
+        await pilot.pause()
+        assert not screen.query_one("#none").display
+        assert headings(screen) == ["Prompts", "Swarms"]
+        assert titles(screen) == ["review-pr", "whats-changed", "self-review"]
+        assert screen.focused is screen.query_one("#filter")
+        assert len(list((tmp_path / "prompts").glob("*.md"))) == 3
         await pilot.press("escape")
 
     drive(scenario)
@@ -1605,6 +2191,506 @@ def test_without_an_environment_a_prompt_can_only_be_copied(library, world):
     drive(scenario)
 
 
+async def writing(pilot: Pilot, key: str, kind: type = PromptScreen):
+    """Press one of the library's keys for writing, and wait for somewhere to write."""
+    await pilot.press(key)
+    await pilot.pause()
+    screen = pilot.app.screen
+    assert isinstance(screen, kind)
+    return screen
+
+
+def field(screen, name: str) -> Input:
+    return screen.query_one(f"#{name}", Input)
+
+
+def area(screen, name: str) -> TextArea:
+    return screen.query_one(f"#{name}", TextArea)
+
+
+def test_a_prompt_can_be_written_where_there_were_none(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        library = await open_library(pilot)
+        write = await writing(pilot, "ctrl+n")
+        assert write.focused is field(write, "name")
+        await pilot.press(*"review/pr", "enter", *"Review", "enter", *"diff", "enter")
+        area(write, "text").text = "Review {{pr}} on {{branch}}.\nFocus on {{focus=tests}}."
+        await pilot.pause()
+        reads = shown(write.query_one("#reads", Static))
+        assert "review/pr.md. A prompt. Blanks: pr, branch, focus=tests." in reads
+        assert "oo fills in pr and branch from the environment." in reads
+        # Where it's sent is yours to say, and it isn't saved until you have. Opus runs it
+        # unless you say another, and more arguments are out of the way until wanted.
+        sends = write.query_one("#send", Select)
+        assert sends.is_blank() and write.query_one("#model", Select).value == "opus"
+        assert not write.query_one("#more").display
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert shown(write.query_one("#problem", Static)) == "Choose where it's sent."
+        sends.value = "background"
+        await pilot.pause()
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        # Back in the library, which now has it, under the cursor and ready to use.
+        assert pilot.app.screen is library
+        assert titles(library) == ["review/pr"]
+        assert not library.query_one("#none").display
+        assert library.focused is field(library, "filter")
+        assert "review/pr.md" in shown(library.query_one("#facts", Static))
+        assert "ctrl+e change it" in shown(library.query_one(".keys", Static))
+        assert (tmp_path / "prompts" / "review" / "pr.md").read_text() == (
+            "---\ntitle: Review\ndescription: diff\nsend: background\nmodel: opus\n---\n"
+            "Review {{pr}} on {{branch}}.\nFocus on {{focus=tests}}.\n"
+        )
+        await pilot.press("enter")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FillScreen)
+
+    drive(scenario)
+
+
+def test_a_blank_goes_in_where_the_cursor_is_and_arguments_come_out_when_wanted(world):
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        write = await writing(pilot, "ctrl+n")
+        text = area(write, "text")
+        text.focus()
+        await pilot.press(*"Review", "space", "ctrl+f", *"branch")
+        assert text.text == "Review {{branch}}"  # its name was picked out, to type over
+        assert "ctrl+o arguments" in shown(write.query_one(".keys", Static))
+        await pilot.press("ctrl+o", *"--verbose")
+        assert write.query_one("#more").display and field(write, "args").value == "--verbose"
+        assert "ctrl+o" not in shown(write.query_one(".keys", Static))
+
+    drive(scenario)
+
+
+SWARM = (
+    "---\nsend: background\nmodel: sonnet\n---\nReview {{branch}}.\n\n"
+    "## agent: bugs\nLook for bugs.\n\n## agent: tests x2\nLook for missing tests.\n\n"
+    "## then\nMerge them.\n"
+)
+
+
+def agents_listed(screen: SwarmScreen) -> list[str]:
+    listed = screen.query_one("#agents", OptionList)
+    return [str(listed.get_option_at_index(i).prompt) for i in range(listed.option_count)]
+
+
+def test_a_swarm_is_put_together_from_its_job_its_agents_and_whats_then(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        library = await open_library(pilot)
+        swarm = await writing(pilot, "ctrl+g", SwarmScreen)
+        assert shown(swarm.query_one(".title", Static)) == "A new swarm"
+        assert agents_listed(swarm) == ["agent 1"]  # it starts with one, to say something about
+        field(swarm, "name").value = "self-review"
+        swarm.query_one("#send", Select).value = "background"
+        swarm.query_one("#model", Select).value = "sonnet"
+        area(swarm, "job").text = "Review {{branch}}."
+        field(swarm, "agent-name").value = "bugs"
+        area(swarm, "agent-body").text = "Look for bugs."
+        await pilot.pause()
+        assert agents_listed(swarm) == ["bugs  Look for bugs."]
+        # Another agent comes with its name picked out, to type over.
+        await pilot.press("ctrl+g", *"tests")
+        field(swarm, "agent-copies").value = "2"
+        area(swarm, "agent-body").text = "Look for missing tests."
+        await pilot.pause()
+        assert agents_listed(swarm) == [
+            "bugs  Look for bugs.",
+            "tests  x2  Look for missing tests.",
+        ]
+        reads = shown(swarm.query_one("#reads", Static))
+        assert "A swarm of 3 agents: bugs, tests x2. Their answers go in a report." in reads
+        assert "Blanks: branch." in reads
+        # One with nothing to do can't be kept, and can be taken out again.
+        await pilot.press("ctrl+g")
+        await pilot.pause()
+        assert agents_listed(swarm)[2:] == ["agent 3"]
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert shown(swarm.query_one("#problem", Static)) == "Say what agent 3 is for."
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert len(agents_listed(swarm)) == 2 and field(swarm, "agent-name").value == "tests"
+        area(swarm, "then").text = "Merge them."
+        await pilot.pause()
+        assert "Then one more session is given their answers." in shown(
+            swarm.query_one("#reads", Static)
+        )
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert pilot.app.screen is library
+        assert (tmp_path / "prompts" / "self-review.md").read_text() == SWARM
+        assert headings(library) == ["Swarms"] and titles(library) == ["self-review"]
+        assert "3 agents" in str(
+            library.query_one("#names", OptionList).get_option("self-review").prompt
+        )
+
+    drive(scenario)
+
+
+def test_changing_a_swarm_shows_each_agent_to_change_or_take_out(world, tmp_path):
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "self-review.md").write_text(SWARM)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        swarm = await writing(pilot, "ctrl+e", SwarmScreen)
+        assert swarm.focused is area(swarm, "job")
+        assert (area(swarm, "job").text, area(swarm, "then").text) == (
+            "Review {{branch}}.", "Merge them.",
+        )  # fmt: skip
+        assert swarm.query_one("#send", Select).value == "background"
+        assert swarm.query_one("#model", Select).value == "sonnet"
+        assert agents_listed(swarm) == [
+            "bugs  Look for bugs.",
+            "tests  x2  Look for missing tests.",
+        ]
+        assert field(swarm, "agent-name").value == "bugs"
+        # Nothing has changed yet, so there's nothing to lose by leaving.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, LibraryScreen)
+        swarm = await writing(pilot, "ctrl+e", SwarmScreen)
+        swarm.query_one("#agents", OptionList).highlighted = 1
+        await pilot.pause()
+        assert (field(swarm, "agent-name").value, field(swarm, "agent-copies").value) == (
+            "tests", "2",
+        )  # fmt: skip
+        assert area(swarm, "agent-body").text == "Look for missing tests."
+        field(swarm, "agent-copies").value = "1"
+        await pilot.pause()
+        swarm.query_one("#agents", OptionList).highlighted = 0
+        await pilot.pause()
+        await pilot.press("ctrl+r")
+        await pilot.pause()
+        assert agents_listed(swarm) == ["tests  Look for missing tests."]
+        await pilot.press("ctrl+r")  # the last one stays: a swarm needs an agent
+        assert len(agents_listed(swarm)) == 1
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert (tmp_path / "prompts" / "self-review.md").read_text() == (
+            "---\nsend: background\nmodel: sonnet\n---\nReview {{branch}}.\n\n"
+            "## agent: tests\nLook for missing tests.\n\n## then\nMerge them.\n"
+        )
+
+    drive(scenario)
+
+
+def test_changing_a_prompt_can_move_it_and_say_how_its_run(library, tmp_path):
+    folder = tmp_path / "prompts"
+    (folder / "review" / "pr.md").write_text(
+        "---\ntitle: Review a pull request\nowner: sam\nargs: --verbose\n---\nReview {{pr}}."
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_library(pilot)
+        await pilot.press(*"pr")
+        assert titles(screen) == ["review/pr"]
+        write = await writing(pilot, "ctrl+e")
+        assert shown(write.query_one(".title", Static)) == "Changing Review a pull request"
+        assert write.focused is area(write, "text")
+        assert [field(write, name).value for name in ("name", "title", "description", "args")] == [
+            "review/pr", "Review a pull request", "", "--verbose",
+        ]  # fmt: skip
+        # One that has more arguments shows them. One that doesn't say where it's sent has
+        # that to say before it's saved again.
+        assert write.query_one("#more").display and write.query_one("#send", Select).is_blank()
+        field(write, "name").value = "reviews/pull.txt"
+        field(write, "description").value = "the whole diff"
+        write.query_one("#send", Select).value = "desktop"
+        write.query_one("#model", Select).value = "haiku"
+        area(write, "text").text = "Review {{pr}} closely."
+        await pilot.pause()
+        assert "reviews/pull.txt. A prompt." in shown(write.query_one("#reads", Static))
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        # It's found again whatever had been typed, and what oo doesn't read is still there.
+        assert pilot.app.screen is screen
+        assert titles(screen) == ["fix-ci", "reviews/pull", "standup"]
+        assert field(screen, "filter").value == ""
+        assert screen.query_one("#names", OptionList).highlighted_option.id == "reviews/pull"
+        facts = shown(screen.query_one("#facts", Static))
+        assert "Sent to the Claude app, on Haiku." in facts
+        assert "Claude Code is also given --verbose." in facts
+        assert (folder / "reviews" / "pull.txt").read_text() == (
+            "---\ntitle: Review a pull request\ndescription: the whole diff\nsend: desktop\n"
+            "model: haiku\nargs: --verbose\nowner: sam\n---\nReview {{pr}} closely.\n"
+        )
+        assert not (folder / "review").exists()
+
+    drive(scenario)
+
+
+def test_what_cant_be_saved_says_why_and_stays_to_be_put_right(library, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        write = await writing(pilot, "ctrl+n")
+        write.query_one("#send", Select).value = "run"
+        problem = write.query_one("#problem", Static)
+        for name, text, args, why in (
+            ("", "Go.", "", "It needs a name."),
+            ("standup", "Go.", "", "There's already one called standup."),
+            ("mine", "", "", "It has nothing in it to ask."),
+            ("mine", "Go.", "--effort 'high", "Those arguments have a quote that's never closed."),
+        ):
+            field(write, "name").value = name
+            field(write, "args").value = args
+            area(write, "text").text = text
+            await pilot.pause()
+            assert shown(problem) == ""  # a change takes the last complaint away
+            await pilot.press("ctrl+s")
+            await pilot.pause()
+            assert pilot.app.screen is write and shown(problem) == why
+        assert sorted(p.name for p in (tmp_path / "prompts").iterdir()) == [
+            "fix-ci.md", "review", "standup.txt",
+        ]  # fmt: skip
+
+    drive(scenario)
+
+
+def test_leaving_something_youve_changed_takes_a_capital_y(library, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_library(pilot)
+        write = await writing(pilot, "ctrl+e")
+        await pilot.press("escape")  # nothing changed, so there's nothing to ask
+        await pilot.pause()
+        assert pilot.app.screen is screen
+        write = await writing(pilot, "ctrl+e")
+        await pilot.press(*"More")
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, ConfirmScreen)
+        await pilot.press("n")
+        await pilot.pause()
+        assert pilot.app.screen is write
+        write.query_one("#cancel", Button).press()
+        await pilot.pause()
+        await pilot.press("y")
+        assert isinstance(pilot.app.screen, ConfirmScreen)
+        await pilot.press("Y")
+        await pilot.pause()
+        assert pilot.app.screen is screen
+        assert (tmp_path / "prompts" / "fix-ci.md").read_text().startswith("# Fix the build")
+
+    drive(scenario)
+
+
+def test_a_copy_starts_from_the_prompt_under_a_name_thats_free(library, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_library(pilot)
+        await pilot.press(*"standup")
+        write = await writing(pilot, "ctrl+y")
+        assert shown(write.query_one(".title", Static)) == "A copy of standup"
+        assert field(write, "name").value == "standup-copy.txt"
+        assert area(write, "text").text == "What changed since yesterday?"
+        write.query_one("#send", Select).value = "copy"
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert titles(screen) == ["standup", "standup-copy"]
+        assert screen.query_one("#names", OptionList).highlighted_option.id == "standup-copy"
+        folder = tmp_path / "prompts"
+        assert (folder / "standup-copy.txt").read_text() == (
+            "---\nsend: copy\nmodel: opus\n---\nWhat changed since yesterday?\n"
+        )
+        assert (folder / "standup.txt").read_text() == "What changed since yesterday?"
+
+    drive(scenario)
+
+
+def test_deleting_a_prompt_takes_a_capital_y_and_its_file(library, tmp_path):
+    folder = tmp_path / "prompts"
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_library(pilot)
+        names = screen.query_one("#names", OptionList)
+        await pilot.press("down", "ctrl+d")
+        await pilot.pause()
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen)
+        assert asked.question == "Delete Review a pull request from your library?"
+        assert asked.caution == "Its file, review/pr.md, goes for good."
+        await pilot.press("y", "n")
+        await pilot.pause()
+        assert (folder / "review" / "pr.md").exists() and len(titles(screen)) == 3
+        await pilot.press("ctrl+d", "Y")
+        await pilot.pause()
+        assert not (folder / "review").exists()
+        assert titles(screen) == ["fix-ci", "standup"]
+        # The cursor stays where it was, on what has taken its place.
+        assert names.highlighted_option.id == "standup"
+        for _ in range(2):
+            await pilot.press("ctrl+d")
+            await pilot.pause()
+            await pilot.press("Y")
+            await pilot.pause()
+        assert titles(screen) == [] and screen.query_one("#none").display
+        assert list((tmp_path / "prompts").iterdir()) == []
+        await pilot.press("ctrl+d", "ctrl+e", "ctrl+y")  # nothing there to do it to
+        await pilot.pause()
+        assert pilot.app.screen is screen
+
+    drive(scenario)
+
+
+def test_where_a_prompt_is_sent_comes_first_and_its_model_and_arguments_reach_claude_code(
+    library, world, tmp_path
+):
+    (tmp_path / "prompts" / "settings.json").write_text('{"claude_args": "--verbose"}')
+    (tmp_path / "prompts" / "standup.txt").write_text(
+        "---\nsend: desktop\nmodel: haiku\nargs: --effort low\n---\nWhat changed since yesterday?"
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        buttons = list(fill.query(Button).results(Button))
+        assert [b.id for b in buttons] == ["desktop", "background", "run", "copy"]
+        assert [b.variant for b in buttons] == ["primary", "default", "default", "default"]
+        assert fill.focused is buttons[0]
+        # The model and what else Claude Code is given are yours to change for the once.
+        model = fill.query_one("#model", Select)
+        assert (model.value, field(fill, "args").value) == ("haiku", "--effort low")
+        field(fill, "args").value = "--effort 'hi"
+        fill.query_one("#run", Button).press()
+        await pilot.pause()
+        assert pilot.app.screen is fill
+        assert "never closed" in shown(fill.query_one("#problem", Static))
+        field(fill, "args").value = "--effort high"
+        model.value = "sonnet"
+        await pilot.pause()
+        assert shown(fill.query_one("#problem", Static)) == ""
+        fill.query_one("#run", Button).press()
+        await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
+        screen = pilot.app.screen
+        assert isinstance(screen, DetailsScreen)
+        tab = await kept_tab(pilot, screen, "oo-1")
+        # After the ones in your settings, which every session gets.
+        said = "claude oo-1: --verbose --model sonnet --effort high What changed since yesterday?"
+        assert said in terminal_of(tab).text
+
+    drive(scenario)
+
+
+def test_a_prompt_with_no_more_arguments_shows_only_its_model(library, world):
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert [str(b.label) for b in fill.query(Button).results(Button)] == [
+            "Claude Code session", "Run in background", "Type into Claude app", "Copy",
+        ]  # fmt: skip
+        assert fill.query_one("#model", Select).value == "opus"
+        assert not fill.query("#args")
+
+    drive(scenario)
+
+
+async def results(pilot: Pilot) -> ResultsScreen:
+    await pilot.press("b")
+    await pilot.pause()
+    screen = pilot.app.screen
+    assert isinstance(screen, ResultsScreen)
+    return screen
+
+
+def test_a_prompt_sent_to_the_background_leaves_you_be_and_keeps_what_it_says(
+    library, world, tmp_path
+):
+    world.hold = True
+
+    async def scenario(pilot: Pilot) -> None:
+        nothing = await results(pilot)
+        assert nothing.query_one("#none").display
+        await pilot.press("escape")
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#background", Button).press()
+        await until(pilot, lambda: world.sessions and world.sessions[0].sent, "it to start")
+        await pilot.pause()
+        # You're where you were, and the list says it's under way.
+        assert isinstance(pilot.app.screen, FleetScreen)
+        assert "Started standup in the background in sam/busy" in logged(pilot)
+        assert world.sessions[0].sent == ["What changed since yesterday?"]
+        assert world.sessions[0].extra == ["--model", "opus"]
+        (ran,) = fleet(pilot).ran
+        assert (ran.title, ran.env, ran.state) == ("standup", "sam/busy", "working")
+        screen = await results(pilot)
+        assert "» standup  sam/busy" in str(
+            screen.query_one("#names", OptionList).get_option_at_index(0).prompt
+        )
+        assert "still working" in shown(screen.query_one("#facts", Static))
+        # It's shown as done the moment it is, with what it said beside it.
+        world.sessions[0].go.set()
+        await until(pilot, lambda: ran.state == "done", "it to finish")
+        await pilot.pause()
+        assert "✓ standup" in str(
+            screen.query_one("#names", OptionList).get_option_at_index(0).prompt
+        )
+        assert "Answer to: What changed since yesterday?" in text_of(screen, "#body")
+        await pilot.press("u")
+        assert library == ["Answer to: What changed since yesterday?"]
+        kept = json.loads((tmp_path / "prompts" / "ran.json").read_text())["ran"]
+        assert [(k["title"], k["state"], k["result"]) for k in kept] == [
+            ("standup", "done", "Answer to: What changed since yesterday?")
+        ]
+        # Enter goes to it in its environment, where the agent that ran it still is.
+        await pilot.press("enter")
+        await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
+        details = pilot.app.screen
+        assert isinstance(details, DetailsScreen)
+        await until(pilot, lambda: details.query_one(TabbedContent).active == "agent-1", "its tab")
+        assert tab_names(details) == ["Overview", "standup"]
+        await pilot.press("escape")
+        screen = await results(pilot)
+        await pilot.press("d")
+        await pilot.pause()
+        assert fleet(pilot).ran == [] and screen.query_one("#none").display
+        assert json.loads((tmp_path / "prompts" / "ran.json").read_text()) == {"ran": []}
+
+    drive(scenario)
+
+
+def test_what_an_earlier_oo_ran_is_still_there_to_read(world, tmp_path):
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "ran.json").write_text(
+        json.dumps(
+            {
+                "ran": [
+                    {"title": "Standup", "env": "sam/gone", "env_id": "0000-gone",
+                     "started": ago(hours=2), "ended": ago(hours=1), "state": "done",
+                     "result": "Nothing much."},
+                    {"title": "Self-review", "env": "sam/busy", "env_id": "1111-busy",
+                     "started": ago(minutes=30), "state": "working", "agents": 3},
+                ]
+            }
+        )
+    )  # fmt: skip
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "b background" in shown(fleet(pilot).query_one("#hints", Static))
+        screen = await results(pilot)
+        listed = screen.query_one("#names", OptionList)
+        said = [str(listed.get_option_at_index(i).prompt) for i in range(listed.option_count)]
+        assert said == ["- Self-review  sam/busy", "✓ Standup  sam/gone"]  # newest first
+        assert "3 agents · cut short when oo closed" in shown(screen.query_one("#facts", Static))
+        await pilot.press("down")
+        assert "finished 1h ago" in shown(screen.query_one("#facts", Static))
+        assert "Nothing much." in text_of(screen, "#body")
+        # Neither has anywhere to go to now.
+        assert "go to it" not in shown(screen.query_one(".keys", Static))
+        await pilot.press("enter")
+        assert pilot.app.screen is screen
+
+    drive(scenario)
+
+
 async def open_details(pilot: Pilot, *moves: str) -> DetailsScreen:
     """Move the cursor, press Enter, and wait for the close-up to have asked what it asks."""
     await pilot.press(*moves, "enter")
@@ -1635,18 +2721,25 @@ def said_in(pane: ClaudePane) -> str:
 
 
 def tab_names(screen: DetailsScreen) -> list[str]:
-    # The first tab is named for the environment, and is "Overview" here. Its pull request's
-    # tab is always there when it has one, and is left out.
+    # The first tab is named for the environment, and is "Overview" here.
     tabs = list(screen.query_one(Tabs).query(Tab).results(Tab))
-    names = [str(tab.label) for tab in tabs if not (tab.id or "").endswith("-pull")]
-    return ["Overview", *names[1:]]
+    return ["Overview", *[str(tab.label) for tab in tabs][1:]]
 
 
 def top(screen: DetailsScreen) -> str:
-    """What the first two tabs are called: the environment, and its pull request."""
-    tabs = screen.query_one(TabbedContent)
-    shown = [tabs.get_tab("overview"), tabs.get_tab("pull")]
-    return "  ".join(str(tab.label) for tab in shown if tab.display)
+    """What the first tab is called: the environment."""
+    return str(screen.query_one(TabbedContent).get_tab("overview").label)
+
+
+def thread_rows(screen: DetailsScreen) -> list[str]:
+    """Each unresolved thread listed in the overview, as it reads."""
+    console = Console(width=200, color_system=None)
+    said = []
+    for row in screen.query(ThreadRow):
+        with console.capture() as capture:
+            console.print(row.content)
+        said.append("\n".join(line.rstrip() for line in capture.get().rstrip().splitlines()))
+    return said
 
 
 def pane_of(screen: DetailsScreen, heading: str) -> ClaudePane:
@@ -1661,7 +2754,7 @@ async def answered(pilot: Pilot, *panes: ClaudePane) -> None:
 def test_enter_shows_an_environment_up_close(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        assert top(screen) == "sam/busy · running  #7 open"
+        assert top(screen) == "sam/busy · running"
         # What it is, a line each, with what each line is lined up down the left.
         facts = text_of(screen, "#facts").splitlines()
         assert facts[:3] == [
@@ -1669,7 +2762,7 @@ def test_enter_shows_an_environment_up_close(world):
             "Branch        sam/busy",
             "Folder        /workspaces/widgets",
         ]
-        assert f"Pull request  {PR_URL}" in facts and "ID            1111-busy" in facts
+        assert f"Pull request  {PR_URL}  open" in facts and "ID            1111-busy" in facts
         found = text_of(screen, "#changes")
         assert "2 commits" in found and "1a2b3c4 add the export" in found
         assert "1 uncommitted" in found and "M a.py" in found and "a.py | 4 ++--" in found
@@ -1982,12 +3075,12 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
 
     async def scenario(pilot: Pilot) -> None:
         # The list knows about them before you've opened anything.
-        await until(pilot, lambda: rows(pilot)[0][-1] == "2 sessions", "the list to say so")
+        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
         screen = await open_details(pilot)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
         assert tab_names(screen) == ["Overview", "Self-review", "oo-5"]
         assert all(tab.terminal is None for tab in screen.kept)
-        await pilot.press("right_square_bracket", "right_square_bracket")  # past its pull request
+        await pilot.press("right_square_bracket")
         tab = await kept_tab(pilot, screen, "oo-3")
         assert screen.kept[1].terminal is None
         # A new one takes the next number up from what's there.
@@ -2005,20 +3098,87 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
     drive(scenario)
 
 
-def test_a_session_drawing_shows_as_working_on_its_tab_and_in_the_list(world, monkeypatch):
+def test_a_sessions_hooks_say_what_its_doing_on_its_tab_and_in_the_list(world):
+    def kept(state: str) -> list[tmux.Kept]:
+        # The second is one an earlier oo started, without hooks, so it has nothing to say.
+        return [tmux.Kept("oo-1", "Self-review", state=state), tmux.Kept("oo-2", "Claude 2")]
+
+    world.kept["1111-busy"] = kept("working")
+
+    async def scenario(pilot: Pilot) -> None:
+        def told() -> list[str]:
+            return [notification.message for notification in pilot.app._notifications]
+
+        # The list goes by what the hooks say, before you've opened anything.
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        fleet = pilot.app.screen
+        assert isinstance(fleet, FleetScreen)
+        screen = await open_details(pilot)
+        marked = ["Overview", "» Self-review", "Claude 2"]
+        await until(pilot, lambda: tab_names(screen) == marked, "its tab to say so")
+        assert all(tab.terminal is None for tab in screen.kept)  # all without looking at them
+
+        # It stops at something only you can answer, and oo says so, unasked and once.
+        world.kept["1111-busy"] = kept("waiting")
+        await until(pilot, lambda: tab_names(screen)[1] == "▲ Self-review", "its tab to say so")
+        assert len(told()) == 1 and told()[0].startswith("Self-review wants you in ")
+        await pilot.press("escape")
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
+        assert rows(pilot)[0][0] == "▲"
+        assert rows(pilot)[0][-2:] == ["1 waiting", "Claude needs you"]
+
+        # Back at its prompt, it's one more session, and nothing that wants a look.
+        world.kept["1111-busy"] = kept("idle")
+        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        assert rows(pilot)[0][0] != "▲" and rows(pilot)[0][-1] == "" and len(told()) == 1
+        assert tab_names(screen) == ["Overview", "Self-review", "Claude 2"]
+        assert fleet is pilot.app.screen
+
+    drive(scenario)
+
+
+def test_each_running_environment_has_one_watch_on_its_sessions_for_as_long_as_it_runs(world):
+    async def scenario(pilot: Pilot) -> None:
+        fleet = pilot.app.screen
+        assert isinstance(fleet, FleetScreen)
+        await until(pilot, lambda: world.watches, "the watches")
+        running = {env.id for env in fleet.envs if env.running}
+        assert {watch.env_id for watch in world.watches} == running and "1111-busy" in running
+        # Asking Ona again starts no more of them.
+        await pilot.press("r")
+        await until(pilot, lambda: not fleet._loading, "Ona to answer")
+        await pilot.pause()
+        assert len(world.watches) == len(running)
+
+        # One whose connection drops is replaced the next time Ona answers.
+        dropped = next(watch for watch in world.watches if watch.env_id == "1111-busy")
+        dropped.stop()
+        await until(pilot, lambda: "1111-busy" not in fleet._watches, "it to be noticed")
+        await pilot.press("r")
+        await until(pilot, lambda: len(world.watches) == len(running) + 1, "another")
+        assert world.watches[-1].env_id == "1111-busy"
+        world.kept["1111-busy"] = [tmux.Kept("oo-1", "Claude 1", state="working")]
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+
+    drive(scenario)
+    # Quitting hangs them all up.
+    assert world.watches and all(watch.stopped.is_set() for watch in world.watches)
+
+
+def test_a_session_without_hooks_is_never_said_to_be_doing_anything(world, monkeypatch):
+    script = "echo claude oo-1; while :; do printf 'drawing\\007'; sleep 0.05; done"
+    monkeypatch.setattr(tmux, "command", lambda *args, **kwargs: ["sh", "-c", script])
+
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await pilot.press("n")
         tab = await kept_tab(pilot, screen, "oo-1")
-        assert tab.terminal is not None
-        tab.terminal.heard = time.monotonic() + 60  # as if it won't stop drawing
-        screen._pulse()
-        assert tab_names(screen) == ["Overview", "» Claude 1"]
-        assert rows(pilot)[0][-1] == "1 working"
-        tab.terminal.heard = 0
-        screen._pulse()
+        await until(pilot, lambda: "drawing" in terminal_of(tab).text, "it to draw")
+        # It's drawing, and ringing the bell, and oo reads nothing into either.
+        await pilot.press("ctrl+backslash")
+        await pilot.pause()
         assert tab_names(screen) == ["Overview", "Claude 1"]
-        assert rows(pilot)[0][-1] == "1 session"
+        assert rows(pilot)[0][-2] == "1 session" and not list(pilot.app._notifications)
 
     drive(scenario)
 
@@ -2090,11 +3250,11 @@ def test_agents_carry_on_while_youre_elsewhere_and_the_list_says_so(world):
         assert tab_names(screen) == ["Overview", "» bugs"]
         await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        assert rows(pilot)[0][-1] == "1 working"
+        assert rows(pilot)[0][-2] == "1 working"
 
         world.sessions[0].go.set()
         await answered(pilot, pane)
-        assert rows(pilot)[0][-1] == "agents done"
+        assert rows(pilot)[0][-2] == "done"
         # It's the same screen to come back to, with everything as it was left.
         assert await open_details(pilot) is screen
         assert "Looked into: Fix it" in said_in(pane)
@@ -2159,6 +3319,25 @@ def test_the_close_up_of_a_deleted_environment_is_put_away(world):
     drive(scenario)
 
 
+def test_a_session_started_while_you_stay_put_starts_without_being_looked_at(
+    library, world, tmp_path
+):
+    (tmp_path / "prompts" / "settings.json").write_text('{"follow": false}')
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#run", Button).press()
+        await until(pilot, lambda: "1111-busy" in oo(pilot).details, "its details")
+        tab = await kept_tab(pilot, oo(pilot).details["1111-busy"], "oo-1")
+        assert isinstance(pilot.app.screen, FleetScreen)
+        assert "claude oo-1: --model opus What changed since yesterday?" in terminal_of(tab).text
+        assert "Started standup in sam/busy" in logged(pilot)
+
+    drive(scenario)
+
+
 def test_running_a_prompt_starts_claude_code_itself_on_it(library, world):
     async def scenario(pilot: Pilot) -> None:
         await open_library(pilot)
@@ -2170,7 +3349,7 @@ def test_running_a_prompt_starts_claude_code_itself_on_it(library, world):
         assert isinstance(screen, DetailsScreen)
         tab = await kept_tab(pilot, screen, "oo-1")
         assert tab.terminal is not None
-        assert "claude oo-1: What changed since yesterday?" in tab.terminal.text
+        assert "claude oo-1: --model opus What changed since yesterday?" in tab.terminal.text
         assert tab_names(screen) == ["Overview", "standup"]
         assert world.sessions == []  # not an agent of oo's own
 
@@ -2191,34 +3370,38 @@ Look for missing tests.
 """
 
 
-async def run_task(pilot: Pilot, world: World) -> DetailsScreen:
-    """Pick the task from the library, run it, and wait for its agents to have started."""
+async def run_swarm(pilot: Pilot, world: World) -> DetailsScreen:
+    """Send the swarm to the background, and wait for its agents to have started.
+
+    Gives back the details of the environment they're in, which you haven't been taken to.
+    """
     await open_library(pilot)
     await pilot.press(*"self", "enter")
     await pilot.pause()
     fill = pilot.app.screen
     assert isinstance(fill, FillScreen)
     assert [str(b.label) for b in fill.query(Button).results(Button)] == [
-        "Run 3 agents", "One Claude Code session", "Type into Claude app", "Copy",
+        "Run 3 agents in background", "One Claude Code session", "Type into Claude app", "Copy",
     ]  # fmt: skip
-    fill.query_one("#agents", Button).press()
-    await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
-    screen = pilot.app.screen
-    assert isinstance(screen, DetailsScreen)
-    await until(pilot, lambda: len(world.sessions) >= 3 and len(screen.panes) >= 3, "the agents")
+    fill.query_one("#background", Button).press()
+    await until(pilot, lambda: len(world.sessions) >= 3, "the agents")
     await until(pilot, lambda: all(s.sent for s in world.sessions[:3]), "them to start")
-    return screen
+    await pilot.pause()
+    assert isinstance(pilot.app.screen, FleetScreen)
+    return oo(pilot).details["1111-busy"]
 
 
-def test_a_task_runs_its_agents_at_once_and_reports_what_they_said(library, world, tmp_path):
+def test_a_swarm_runs_its_agents_at_once_and_reports_what_they_said(library, world, tmp_path):
     (tmp_path / "prompts" / "self-review.md").write_text(TASK)
     world.hold = True
 
     async def scenario(pilot: Pilot) -> None:
-        names = (await open_library(pilot)).query_one("#names", OptionList)
+        library_screen = await open_library(pilot)
+        assert headings(library_screen) == ["Prompts", "Swarms"]
+        names = library_screen.query_one("#names", OptionList)
         assert "3 agents" in str(names.get_option("self-review").prompt)
         await pilot.press("escape")
-        screen = await run_task(pilot, world)
+        screen = await run_swarm(pilot, world)
         assert tab_names(screen) == ["Overview", "» bugs", "» tests 1", "» tests 2"]
         assert [s.sent for s in world.sessions] == [
             ["Review sam/busy.\n\nLook for bugs."],
@@ -2226,12 +3409,13 @@ def test_a_task_runs_its_agents_at_once_and_reports_what_they_said(library, worl
             ["Review sam/busy.\n\nLook for missing tests."],
         ]
         assert screen.working == 3
+        (ran,) = fleet(pilot).ran
+        assert (ran.title, ran.agents, ran.state) == ("Self-review", 3, "working")
         world.sessions[1].turns = [[headless.Event("failed", text="Not logged in")]]
         for session in world.sessions:
             session.go.set()
-        tabs = screen.query_one(TabbedContent)
-        # You were watching the first agent, so the report is where you end up.
-        await until(pilot, lambda: tabs.active == "report-1", "the report")
+        await until(pilot, lambda: ran.state != "working", "them to finish")
+        await pilot.pause()
         assert tab_names(screen) == [
             "Overview", "bugs", "✕ tests 1", "tests 2", "Self-review report",
         ]  # fmt: skip
@@ -2239,25 +3423,85 @@ def test_a_task_runs_its_agents_at_once_and_reports_what_they_said(library, worl
         assert "bugs" in report and "Answer to: Review sam/busy." in report
         assert "It couldn't finish: Not logged in" in report
         assert len(world.sessions) == 3
+        # What they said is kept, as not all having finished, and leads to the report.
+        assert (ran.state, ran.tab) == ("failed", "report-1")
+        assert "## tests 1\n\nIt couldn't finish: Not logged in" in ran.result
+        await results(pilot)
+        await pilot.press("enter")
+        await until(pilot, lambda: pilot.app.screen is screen, "the close-up")
+        await until(pilot, lambda: screen.query_one(TabbedContent).active == "report-1", "it")
 
     drive(scenario)
 
 
-def test_a_task_hands_its_agents_answers_to_a_session_of_claude_code(library, world, tmp_path):
+def test_the_settings_keep_arguments_for_every_claude_code_oo_runs(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        given = settings.query_one("#claude-args", Input)
+        given.value = "--model 'opus"
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        assert pilot.app.screen is settings
+        assert "never closed" in shown(settings.query_one("#problem", Static))
+        given.value = "--model 'my model'"
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        assert fleet(pilot).settings.args == ("--model", "my model")
+        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
+        assert kept["claude_args"] == "--model 'my model'"
+        # A session started by hand gets them too.
+        screen = await open_details(pilot)
+        await pilot.press("n")
+        tab = await kept_tab(pilot, screen, "oo-1")
+        assert "claude oo-1: --model my model" in terminal_of(tab).text
+
+    drive(scenario)
+
+
+def test_a_swarms_agents_and_what_follows_them_are_given_its_model_and_arguments(
+    library, world, tmp_path, monkeypatch
+):
+    monkeypatch.setenv("OO_CLAUDE_ARGS", "--verbose")
+    (tmp_path / "prompts" / "self-review.md").write_text(
+        TASK.replace("---\nReview", "model: fable\nargs: --effort low\n---\nReview")
+        + "\n## then\nMerge them.\n"
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await run_swarm(pilot, world)
+        given = ["--verbose", "--model", "fable", "--effort", "low"]
+        await until(pilot, lambda: len(world.sessions) == 4, "what's then")
+        assert [s.extra for s in world.sessions] == [given] * 4
+
+    drive(scenario)
+
+
+def test_a_swarm_hands_its_agents_answers_to_one_more_to_make_something_of(
+    library, world, tmp_path
+):
     (tmp_path / "prompts" / "self-review.md").write_text(
         TASK + "\n## then\nMerge these reviews of {{branch}} into one list.\n"
     )
 
     async def scenario(pilot: Pilot) -> None:
-        screen = await run_task(pilot, world)
-        tab = await kept_tab(pilot, screen, "oo-1")
+        screen = await run_swarm(pilot, world)
+        (ran,) = fleet(pilot).ran
+        await until(pilot, lambda: ran.state == "done", "what's then")
+        await pilot.pause()
         assert tab_names(screen) == ["Overview", "bugs", "tests 1", "tests 2", "Self-review"]
-        # What follows goes to Claude Code itself, which is where you carry on, and it lasts.
-        assert tab.prompt.startswith("Merge these reviews of sam/busy into one list.")
-        assert "## bugs\n\nAnswer to: Review sam/busy." in tab.prompt
-        assert "## tests 2\n\nAnswer to: Review sam/busy." in tab.prompt
-        assert len(world.sessions) == 3  # the agents, and no more of oo's own
-        assert screen.query_one(TabbedContent).active == "kept-oo-1"
+        # What follows goes to one more agent, with what each of the others said.
+        asked = world.sessions[3].sent[0]
+        assert asked.startswith("Merge these reviews of sam/busy into one list.")
+        assert "## bugs\n\nAnswer to: Review sam/busy." in asked
+        assert "## tests 2\n\nAnswer to: Review sam/busy." in asked
+        assert len(world.sessions) == 4
+        # Its answer is what the swarm came to, kept with what each agent said under it.
+        assert ran.tab == "agent-4"
+        assert ran.result.startswith("Answer to: Merge these reviews of sam/busy into one list.")
+        assert "# What each agent said\n\n## bugs\n\nAnswer to: Review sam/busy." in ran.result
 
     drive(scenario)
 

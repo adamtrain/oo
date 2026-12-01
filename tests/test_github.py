@@ -27,6 +27,27 @@ def test_pull_request_state(node, state):
     assert PullRequest.from_json({"number": 1, **node}).state == state
 
 
+@pytest.mark.parametrize("reviews", ["latestReviews", "standing"])
+def test_changes_are_requested_until_whoever_asked_is_asked_to_review_again(reviews):
+    def state(decision: str, *latest: str) -> str:
+        pr = {"number": 1, "state": "OPEN", "reviewDecision": decision}
+        return PullRequest.from_json(
+            {**pr, reviews: {"nodes": [{"state": s} for s in latest]}}
+        ).state
+
+    assert state("CHANGES_REQUESTED", "APPROVED", "CHANGES_REQUESTED") == "changes requested"
+    # GitHub leaves out the review of anyone asked again, and goes on saying changes are
+    # requested all the same. They aren't: it's waiting on that reviewer, not on you.
+    assert state("CHANGES_REQUESTED") == "open"
+    assert state("CHANGES_REQUESTED", "COMMENTED") == "open"
+    # Where reviews aren't required GitHub decides nothing, and a request still stands.
+    assert state("", "CHANGES_REQUESTED") == "changes requested"
+    assert state("APPROVED", "APPROVED", "CHANGES_REQUESTED") == "changes requested"
+    draft = {"number": 1, "state": "OPEN", "isDraft": True}
+    asked = {reviews: {"nodes": [{"state": "CHANGES_REQUESTED"}]}}
+    assert PullRequest.from_json({**draft, **asked}).state == "draft"
+
+
 @pytest.mark.parametrize(
     ("url", "expected"),
     [
@@ -164,6 +185,46 @@ def test_a_pull_request_asked_about_in_full_comes_with_its_checks_and_reviews():
         approved=("sam",), changes=("alex",), commented=("someone",), waiting=3, threads=1
     )
     assert pr.open and not pr.ready
+
+
+def test_a_pull_request_knows_whose_it_is_and_whether_updating_it_would_help():
+    mine = {"id": "PR_12", "headRefOid": "c" * 40, "viewerDidAuthor": True}
+    pr = PullRequest.from_json({**MORE, **mine})
+    assert (pr.id, pr.head, pr.mine) == ("PR_12", "c" * 40, True)
+    # Its checks have failed, so updating its branch would run them again.
+    assert pr.failing and not PullRequest.from_json(MORE).mine
+    # Not in the merge queue, once it's merged, or while nothing has failed.
+    assert not PullRequest.from_json({**MORE, "mergeQueueEntry": {"position": 1}}).failing
+    assert not PullRequest.from_json({**MORE, "state": "MERGED"}).failing
+    assert not PullRequest.from_json({**MORE, **checked(run("unit", None))}).failing
+
+
+def test_updating_a_branch_merges_its_base_in_unless_told_to_rebase(gh):
+    gh.answer = {"data": {"updatePullRequestBranch": {"pullRequest": {"number": 12}}}}
+    github.update_branch("PR_12", "c" * 40)
+    assert gh.calls[0][:3] == ["gh", "api", "graphql"]
+    assert "updatePullRequestBranch" in gh.calls[0][4]
+    # Only if the branch is still at the commit that was failing.
+    said = ["-f", "id=PR_12", "-f", "method=MERGE", "-f", f"head={'c' * 40}"]
+    assert gh.calls[0][5:] == said
+    github.update_branch("PR_12", method="rebase")
+    assert gh.calls[1][5:] == ["-f", "id=PR_12", "-f", "method=REBASE"]
+
+
+def test_github_says_when_it_wont_update_a_branch(gh):
+    gh.answer = {
+        "data": {"updatePullRequestBranch": None},
+        "errors": [{"message": "There are no new commits on the base branch."}],
+    }
+    with pytest.raises(github.UpToDate, match="no new commits"):
+        github.update_branch("PR_12")
+    gh.answer = {"errors": [{"message": "merge conflict between base and head"}]}
+    with pytest.raises(GitHubError, match="merge conflict") as refused:
+        github.update_branch("PR_12")
+    assert not isinstance(refused.value, github.UpToDate)
+    with pytest.raises(GitHubError, match="which pull request"):
+        github.update_branch("")
+    assert len(gh.calls) == 2
 
 
 def commit(oid: str, when: str, generated: bool = False) -> dict:
@@ -308,6 +369,92 @@ def test_an_ignored_thread_isnt_counted_until_more_is_said_in_it():
     assert unresolved({"T1": 1}) == 2  # someone has replied since it was ignored
 
 
+def said(at: str, mine: bool = False, reacted: bool = False) -> dict:
+    """A comment made at `at` o'clock, by you or not, that you may have put a reaction on."""
+    groups = [{"viewerHasReacted": False}, {"viewerHasReacted": reacted}]
+    return {"createdAt": f"2026-09-30T{at}:00Z", "viewerDidAuthor": mine, "reactionGroups": groups}
+
+
+def threaded(*threads: dict, under: tuple[dict, ...] = ()) -> dict:
+    """A pull request with these review threads, and these comments under it."""
+    return {
+        "number": 1,
+        "state": "OPEN",
+        "latestReviews": {},
+        "comments": {"totalCount": len(under), "nodes": list(under)},
+        "reviewThreads": {"nodes": list(threads)},
+    }
+
+
+def thread(id: str, *comments: dict, resolved: bool = False) -> dict:
+    counted = {"totalCount": len(comments), "nodes": list(comments)}
+    return {"id": id, "isResolved": resolved, "comments": counted}
+
+
+def new(pr: dict, ignored: dict[str, int] | None = None) -> int:
+    reviews = PullRequest.from_json(pr, ignored).reviews
+    return reviews.new if reviews else -1
+
+
+def test_a_comment_is_new_until_youve_said_something_since_or_reacted_to_it():
+    # Nothing of yours anywhere: everything anyone else has said is new.
+    assert new(threaded(thread("T1", said("09:00"), said("09:30")))) == 2
+    # What came before your last comment isn't, whichever thread either was in.
+    replied = threaded(
+        thread("T1", said("09:00"), said("10:00", mine=True)),
+        thread("T2", said("09:30"), said("11:00")),
+    )
+    assert new(replied) == 1
+    # Nor is one you've put a reaction on, and what you said yourself never is.
+    reacted = threaded(thread("T1", said("09:00", reacted=True), said("09:30", mine=True)))
+    assert new(reacted) == 0
+    assert new(threaded(thread("T1", said("09:00", reacted=True), said("09:30")))) == 1
+    # A comment of yours under the pull request counts as having said something on it.
+    assert new(threaded(thread("T1", said("09:00")), under=(said("09:15", mine=True),))) == 0
+    assert new(threaded(thread("T1", said("09:00")), under=(said("08:00", mine=True),))) == 1
+    assert new(threaded(thread("T1", said("09:00")), under=(said("09:15"),))) == 1
+
+
+def test_what_people_say_under_a_pull_request_is_new_the_same_way():
+    def under(*comments: dict) -> int:
+        reviews = PullRequest.from_json(threaded(under=comments)).reviews
+        return reviews.under if reviews else -1
+
+    def by(kind: str | None, at: str = "09:00", **more: bool) -> dict:
+        author = {"__typename": kind, "login": "x"} if kind else None
+        return {**said(at, **more), "author": author}
+
+    assert under(by("User"), by("User", "09:30")) == 2
+    # What a program wrote isn't counted. Where GitHub doesn't say who wrote it, it is.
+    assert under(by("User"), by("Bot"), by(None), said("09:00")) == 3
+    assert under(by("User"), by("User", "10:00", mine=True), by("User", "11:00")) == 1
+    assert under(by("User", reacted=True), by("User", mine=True)) == 0
+    # A reply of yours in a review thread is your last word on these too.
+    replied = thread("T1", said("10:00", mine=True))
+    assert PullRequest.from_json(threaded(replied, under=(by("User"),))).reviews.under == 0
+    # They're counted apart from the ones in threads, where a program's do count.
+    pr = threaded(thread("T1", by("Bot")), under=(by("Bot"), by("User")))
+    reviews = PullRequest.from_json(pr).reviews
+    assert (reviews.new, reviews.under) == (1, 1)
+
+
+def test_only_comments_in_threads_that_are_unresolved_and_not_ignored_are_new():
+    pr = threaded(
+        thread("T1", said("09:00"), resolved=True),
+        thread("T2", said("09:00"), said("09:10")),
+        thread("T3", said("09:20")),
+    )
+    assert new(pr) == 3
+    assert new(pr, {"T2": 2}) == 1
+    assert new(pr, {"T2": 1}) == 3  # more has been said in it since it was ignored
+    # What you said in a resolved thread still counts as your last word on the pull request.
+    yours = thread("T1", said("09:15", mine=True), resolved=True)
+    assert new(threaded(yours, thread("T2", said("09:00"), said("09:30")))) == 1
+    # What GitHub wasn't asked for is nothing new.
+    brief = {"id": "T1", "isResolved": False, "comments": {"totalCount": 2}}
+    assert new(threaded(brief)) == 0
+
+
 def test_lookup_asks_for_more_only_when_told_to(gh):
     brief = {"number": 7, "state": "OPEN", "url": "u"}
     gh.answer = {"data": {"repository": {"p0": {"nodes": [brief]}, "q0": {**MORE, "number": 7}}}}
@@ -334,13 +481,9 @@ def test_lookup_says_how_long_the_merge_queue_is(gh):
 
 
 DETAIL = {
-    **MORE,
-    "baseRefName": "main",
-    "additions": 335,
-    "deletions": 53,
-    "changedFiles": 4,
-    "mergeStateStatus": "BLOCKED",
-    "autoMergeRequest": {"enabledAt": "2026-09-30T12:00:00Z"},
+    "number": 12,
+    "state": "OPEN",
+    "url": "https://github.com/acme/widgets/pull/12",
     "mergeQueueEntry": None,
     "commits": {
         "nodes": [
@@ -376,51 +519,6 @@ DETAIL = {
             }
         ]
     },
-    "reviewRequests": {
-        "nodes": [
-            {"requestedReviewer": {"name": "platform"}},
-            {"requestedReviewer": {"login": "sam"}},
-        ]
-    },
-    "latestReviews": {
-        "nodes": [
-            {
-                "state": "APPROVED",
-                "submittedAt": "2026-09-30T10:00:00Z",
-                "author": {"login": "sam"},
-            },
-        ]
-    },
-    "reviews": {
-        "nodes": [
-            {
-                "state": "APPROVED",
-                "submittedAt": "2026-09-30T10:00:00Z",
-                "body": "",
-                "author": {"login": "sam"},
-            },
-            {
-                "state": "COMMENTED",
-                "submittedAt": "2026-09-30T09:00:00Z",
-                "body": "A few notes.",
-                "author": {"login": "alex"},
-            },
-        ]
-    },
-    "comments": {
-        "nodes": [
-            {
-                "createdAt": "2026-09-30T08:00:00Z",
-                "body": "Looks risky.",
-                "author": {"__typename": "User", "login": "alex"},
-            },
-            {
-                "createdAt": "2026-09-30T11:00:00Z",
-                "body": "## Report\nlots",
-                "author": {"__typename": "Bot", "login": "greptile"},
-            },
-        ]
-    },
     "reviewThreads": {
         "nodes": [
             {
@@ -434,6 +532,25 @@ DETAIL = {
                             "createdAt": "2026-09-30T09:30:00Z",
                             "body": "Why not reuse?",
                             "author": {"login": "alex"},
+                        },
+                        {
+                            "createdAt": "2026-09-30T09:45:00Z",
+                            "body": "It can't be.",
+                            "author": {"login": "sam"},
+                        },
+                    ],
+                },
+            },
+            {
+                "isResolved": True,
+                "path": "b.py",
+                "comments": {
+                    "totalCount": 1,
+                    "nodes": [
+                        {
+                            "createdAt": "2026-09-30T08:00:00Z",
+                            "body": "## Report\nlots",
+                            "author": {"__typename": "Bot", "login": "greptile"},
                         }
                     ],
                 },
@@ -447,9 +564,10 @@ def test_a_pull_request_in_full(gh):
     gh.answer = {"data": {"repository": {"pullRequest": DETAIL}}}
     found = github.detail("https://github.com/acme/widgets.git", 12)
     assert gh.calls[0][-6:] == ["-f", "owner=acme", "-f", "name=widgets", "-F", "number=12"]
-    assert (found.number, found.title, found.base) == (12, "Add the export", "main")
-    assert (found.additions, found.deletions, found.files) == (335, 53, 4)
-    assert found.conflicts and found.blocked and found.auto_merge and found.queued is None
+    assert (found.number, found.state, found.queued) == (12, "open", None)
+    assert found.url == "https://github.com/acme/widgets/pull/12"
+    # Only what the details show is asked for: the list has the rest already.
+    assert "latestReviews" not in gh.calls[0][4] and "reviewThreads" in gh.calls[0][4]
     # The ones that want looking at come first.
     assert found.checks == (
         github.Check("buildkite/web", "failed", "https://buildkite.com/b/1"),
@@ -457,21 +575,19 @@ def test_a_pull_request_in_full(gh):
         github.Check("unit", "passed", "u1"),
         github.Check("docs", "skipped", ""),
     )
-    assert found.tally == github.Checks("failing", passed=1, failed=1, running=1, skipped=1)
-    # Someone who's answered isn't still being asked.
-    assert [(r.name, r.state) for r in found.reviewers] == [
-        ("sam", "approved"),
-        ("platform", "asked"),
+    # Its threads come oldest first, each with where it is and what was said in reply.
+    assert [(t.kind, t.author, t.body, t.where) for t in found.threads] == [
+        ("thread", "greptile", "## Report\nlots", "b.py"),
+        ("thread", "alex", "Why not reuse?", "src/a.py:12"),
     ]
-    assert [(r.kind, r.author, r.body) for r in found.remarks] == [
-        ("comment", "alex", "Looks risky."),
-        ("review", "alex", "A few notes."),
-        ("thread", "alex", "Why not reuse?"),
-        ("comment", "greptile", "## Report\nlots"),
+    report, thread = found.threads
+    # Nothing of yours is on it, so both of what was said in the open thread is new to you.
+    assert (thread.new, report.new) == (2, 0)
+    assert (thread.resolved, thread.replies, thread.bot) == (False, 2, False)
+    assert [(r.kind, r.author, r.body) for r in thread.follows] == [
+        ("comment", "sam", "It can't be.")
     ]
-    thread = found.remarks[2]
-    assert (thread.where, thread.resolved, thread.replies) == ("src/a.py:12", False, 2)
-    assert found.remarks[3].bot and not found.remarks[0].bot
+    assert report.resolved and report.bot and found.unresolved == (thread,)
 
 
 def test_detail_says_when_github_wont(gh):

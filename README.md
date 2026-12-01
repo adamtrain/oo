@@ -34,8 +34,8 @@ $ oo c login
 - **A live view when you want one.** `oo ui` is the list, full screen and kept up to date, with
   a key for each thing you'd do to an environment and a flag on the ones that want a look.
 - **Claude Code in every environment.** From `oo ui`, see what each environment has changed
-  and what for, run Claude Code in tabs that carry on after you quit, and set several agents
-  on a task at once.
+  and what for, run Claude Code in tabs that carry on after you quit, and set a swarm of
+  agents on one job at once.
 - **Knows what you mean.** `oo c`, `oo open` and `oo claude` with no branch use the one running
   environment, or let you pick from a list. Typos get a "did you mean".
 - **A fresh environment in one command.** `oo new` creates an environment the way you did last
@@ -166,7 +166,7 @@ Copies go one way at a time, between your machine and one environment.
 | **Name** | Only when an environment on a branch has a name, like one made with `oo new -n`. An environment with no branch shows its name under Branch instead. |
 | **ID**, **Created** | Only when two environments share a branch: the end of each one's ID, and when it was created. |
 | **Active** | When Ona last saw activity in the environment. |
-| **PR** | The newest pull request from the branch: draft, open, approved, changes req., merged or closed. The number links to it. |
+| **PR** | The newest pull request from the branch: draft, open, approved, changes req., merged or closed. It's changes req. while someone who asked for changes hasn't been asked to review again. The number links to it. |
 | **Changes** | Uncommitted files, and `unpushed` when the environment's latest commit isn't on GitHub. |
 
 Ona updates git details while an environment runs, so a stopped environment shows how things
@@ -187,10 +187,12 @@ stand. These act on the environment the cursor is on:
 | --- | --- |
 | `Enter` | Open the environment's [details](#an-environments-details): what it has changed, and Claude Code in it |
 | `t` | SSH into it, in a terminal over the list |
-| `l` | Start a prompt or task from your [library](#the-library) on it |
+| `l` | Open your [library](#the-library): send a prompt or a swarm to it, or write and change them |
 | `c` | Open it in the Claude desktop app, as `oo claude` does |
 | `o` | Open it in your editor, `$OO_EDITOR` if you set one |
 | `p` | Open its pull request in your browser |
+| `m` | [Update its pull request's branch](#updating-a-branch) from its base, once checks have failed, to have them run again |
+| `M` | Leave its pull request out when oo updates branches itself, or put it back |
 | `s` | Stop it if it's running, or start it if it's stopped |
 | `d` | Delete it, once you've said yes |
 | `g` | Put it in a [group](#groups) of your own |
@@ -229,10 +231,11 @@ A pane too narrow for that column leaves it out, and the reason shows under the 
 | **idle 3h** | It's running, and nothing has happened in it for an hour or more |
 | **merged** | Its pull request is merged, so it can probably go |
 | **not pushed** | It's stopped, with uncommitted files or a commit that isn't pushed |
-| **Claude needs you** | An agent there has asked you something, or a session has rung for you |
+| **Claude needs you** | An agent or a session there has stopped at something only you can answer |
 
-The same column says what Claude Code is up to there, without a `▲`: **2 working**, **2
-sessions** when they're going but quiet, and **agents done**.
+What Claude Code is up to there has a column of its own, Agents, which shows once there's a
+session or an agent anywhere and never raises a `▲` by itself: **1 waiting**, **2 working**,
+**2 sessions** when none of them is in the middle of a turn, and **done**.
 
 #### Pull requests
 
@@ -242,8 +245,8 @@ open in a browser to know:
 | Column | |
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. `-` for a branch with no pull request. |
-| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. |
-| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in green, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
+| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. Then `manual`, like `✕ 2 · manual`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
+| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in green, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. `changes` names whoever asked for changes and hasn't been asked to review again since: once they have, they're one more still to answer, and it's `in review`. |
 
 Only the checks a merge waits on count: the ones GitHub says are required of the pull
 request, and any you've named in the [settings](#settings) as holding it up without being
@@ -258,23 +261,60 @@ approval. Commits GitHub makes itself to bring the branch up to date with its ba
 make an approval stale.
 
 These add to what gets a `▲`: **CI failing** (not on a draft, or in the merge queue),
-**changes asked**, and **conflicts** with its base. A stale approval doesn't: the Review
-column says so, and that's all. In green, and not flagged, is **ready to merge**: an
+**changes asked**, and **conflicts** with its base. Changes are asked for until you ask
+whoever wanted them to review again, whatever GitHub goes on saying of the pull request
+itself. A stale approval adds nothing: the Review column says so, and that's all. In green, and not flagged, is **ready to merge**: an
 approved pull request that's passing and clear. A pull request in the merge queue adds
 nothing to the Attention column: it's on its way.
 
 Unresolved review threads are counted but don't hold a pull request up, since GitHub merges
-with them open. A [setting](#settings) has them flagged as **2 threads** and kept out of
-**ready to merge**. Either way, a thread that wants no answer can be
-[ignored](#an-environments-details) until more is said in it.
+with them open. What gets a `▲` is the comments in them that are new to you, as
+**2 new comments**. A comment is new if:
+
+- it's someone else's,
+- it was made after your latest comment on the pull request, in any thread or under it, and
+- you haven't put a reaction on it.
+
+Comments under the pull request itself are new the same way and count along with them,
+unless a bot wrote them: those are mostly reports. A bot's comment in a review thread does
+count. So replying anywhere on the pull request, or reacting to a comment, is how you say
+you've seen it. A [setting](#settings) has threads only counted, with nothing flagged, or has
+every unresolved one flagged as **2 threads** and kept out of **ready to merge**. Whichever
+it is, a thread that wants no answer can be [ignored](#an-environments-details) until more
+is said in it.
 
 When GitHub next answers, a minute later at most, oo tells you what's new: checks that have
 finished, an approval, one gone stale, a request for changes, going into or coming out of
 the merge queue, and new comments or review threads. While a pull request is in the merge
 queue, GitHub is asked every 30 seconds.
 
-A narrow pane drops columns in this order, so that the list still fits: Attention, Review,
-Active, CI, Changes.
+A narrow pane drops columns in this order, so that the list still fits: Agents, Attention,
+Review, Active, CI, Changes.
+
+##### Updating a branch
+
+Once checks its merge waits on have failed, `m` has GitHub update the pull request's branch
+from its base, as the **Update branch** button on its page does. That starts its checks
+again, which is the way past one that failed for being behind, or for no good reason. It's
+only done if the branch is still at the commit oo last saw, and never in the merge queue.
+
+The base is merged in, which leaves approvals standing: the commit is GitHub's own, and
+changes nothing a reviewer looked at. A [setting](#settings) has it rebase instead. GitHub
+has no setting of a repository's to go by: its button does whichever you chose last.
+
+Another [setting](#settings) has oo do it without being asked, within a minute of a check
+failing, for as long as `oo ui` is open. It keeps to pull requests you opened, since an
+environment can be on someone else's branch, and leaves alone a draft and one with
+conflicts. A pull request still failing after 5 updates running is left to you, and oo
+says so: how many is a [setting](#settings) too. The count starts again once its checks
+pass, or when you press `m` yourself. `M` leaves one pull request out of it, or puts it
+back, and that's remembered until it's merged or closed. The list says `manual` in the CI
+column of one that's left out. It's the pull request that's left out, not the environment: a
+new one from the same branch is updated like any other.
+
+GitHub says no when the base has nothing new, and oo passes that on: the checks need
+running again some other way. The environment's own copy of the branch is behind
+afterwards, so pull there before pushing more.
 
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
 and `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
@@ -291,12 +331,17 @@ environments on that project. Ona knows nothing about them.
 - With any groups, the list has a heading for each, A to Z, and "No group" for the rest.
   The environments in a group are set in under its heading, each joined to it by a line.
 - `g` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
+- The form for a new environment has a drop-down of your groups, and "No group". It starts on
+  the group whose heading the cursor is on, or the one the environment under the cursor is in.
+  The new environment is under its group's heading from when Ona first lists it, while it's
+  still being made.
 - An environment you delete stays under its group while Ona is deleting it, and leaves the
   group once it's gone.
 
 They're kept in `groups.json` in the same folder as your [library](#the-library), by
 environment ID, so an environment stays in its group when its branch changes.
-`ignored.json` beside it holds the review threads you've said to ignore.
+`ignored.json` beside it holds the review threads you've said to ignore, and `manual.json`
+the pull requests you've left out of [automatic updates](#updating-a-branch).
 
 #### Settings
 
@@ -308,25 +353,52 @@ environment ID, so an environment stays in its group when its branch changes.
   renewed it. The log says when the token will next be refreshed. That's every running
   environment, whether or not it had a token before, so only turn it on if you'd trust them
   all with it. Without `bk` on your machine it does nothing, and the settings say so.
-- **Go to what I start from the library.** On to begin with. On, starting a prompt or task
-  takes you to it. Off, you stay where you were, and the list shows it running.
-- **Treat unresolved review threads as blocking.** Off to begin with. Off, a pull request's
-  unresolved threads are only shown. On, they flag it as wanting you, and it isn't called
-  ready to merge until they're resolved.
+- **Go to what I start from the library.** On to begin with. On, starting a Claude Code
+  session from your library takes you to it. Off, you stay where you were, and the list shows
+  it running. What you send to [the background](#the-background) never takes you anywhere.
+- **Unresolved review threads.** What they are to you, of three:
+  - **Only count them.** They show in the Review column, and that's all.
+  - **Flag comments that are new to me.** What it is to begin with. A comment in one that's
+    someone else's, made since you last commented on the pull request and with no reaction
+    of yours, flags it as wanting you. So does one like it under the pull request, unless
+    a bot wrote it. It can still be ready to merge.
+  - **Treat them as blocking.** Any unresolved thread flags it as wanting you, and it isn't
+    called ready to merge until they're resolved.
 - **Checks that block a merge without being required.** Their names, with commas between:
   `branch-freshness` to begin with. GitHub says which checks are required of a pull request,
   but not which hold it up some other way, so those are yours to name. They count along
   with the required ones, and no others do.
+- **Update a pull request's branch when its checks fail.** Off to begin with. On, oo
+  [updates the branch](#updating-a-branch) of any pull request of yours whose checks have
+  failed, without being asked. It pushes a commit to your branch each time, so it's yours
+  to turn on.
+- **Updates running before a pull request is left to you.** 5 to begin with. How many times
+  oo updates one pull request's branch itself, with its checks failing again after each,
+  before it stops and says so. 0 is as many as it takes.
+- **Rebase to update a branch, rather than merge.** Off to begin with. Off, a branch is
+  updated by merging its base in, which leaves approvals standing. On, it's rebased onto
+  its base, which rewrites its commits: oo counts approvals from before as stale, and
+  GitHub may dismiss them. It goes for `m` as well as for the updates oo makes itself.
+- **Arguments for Claude Code.** None to begin with. Whatever you'd add to `claude`, like
+  `--permission-mode acceptEdits`: every Claude Code that `oo ui` runs in an environment is
+  given them, after any in `OO_CLAUDE_ARGS`. A prompt or swarm can [add its
+  own](#where-its-sent-and-what-runs-it).
 
 ### An environment's details
 
 `Enter` opens one environment, with tabs. Every key that acts on an environment in the list
-does the same here, to this one: `t`, `l`, `c`, `o`, `p`, `s`, `d`, `g` and `j`.
+does the same here, to this one: `t`, `l`, `c`, `o`, `p`, `m`, `M`, `s`, `d`, `g` and `j`.
 
 The tabs are the top line. The first is named for the environment, with a `▲` if it wants
 something of you, and is its overview:
 
 - **Anything it wants of you** comes first, like a merged pull request.
+- **Unresolved threads:** the review threads on its pull request that nobody has resolved,
+  if there are any. Each has who started it, its file and line, how many have replied, how
+  many of its comments are new to you, like `2 new`, and the start of what was said. `↑` and `↓` move over them, and `Enter` expands the one the
+  cursor is on to all that was said in it, replies included, or collapses it again. A click
+  on one does the same. What a bot wrote is only mentioned until it's expanded. A merged or
+  closed pull request's threads aren't listed.
 - **Changes since main:** its own commits, what's uncommitted, and which files changed by how
   much. oo asks git in the environment over SSH each time, so this is what's there now,
   pushed or not. It compares with where the branch left `main` as the environment last saw
@@ -338,29 +410,14 @@ something of you, and is its overview:
   last one left up to read meanwhile.
 
 - **Environment:** its repository, branch, folder, ticket, pull request, when it was created
-  and last active, and its ID, a line each.
+  and last active, and its ID, a line each. The pull request's link is followed by how it
+  stands, like `open ✕` with how its checks came out, or `queued 3 of 22` in the merge
+  queue.
 
 While you're looking at an environment's details, oo asks again about all of it every
 minute, and every 30 seconds while its pull request is in the merge queue.
 
-An environment with a pull request has a tab for it next, named like `#1234 open ✕` with how
-its checks stand, or `#1234 queued 3 of 22` in the merge queue. It holds what its page on
-GitHub would tell you:
-
-- **Whether it can merge**, and if not, everything that's in the way: a draft, conflicts,
-  failed or running checks, changes asked for, an approval gone stale, reviews still needed
-  and from whom, a base that has moved on. In the merge queue, it says where in the queue.
-- **Checks:** how many failed, are running, passed and were skipped, with the failed and
-  running ones named and linked. Passed ones are only counted, since there can be dozens.
-  They're left out altogether once it's in the merge queue.
-- **Reviewers:** each person and team, and whether they've approved, asked for changes,
-  commented or are still being asked. A `stale approval` is one from before the latest work.
-- **Unresolved threads**, each with its file and line and the start of what was said.
-- **Conversation:** every comment, review and thread, oldest first. What a bot wrote is
-  only mentioned.
-
-`u` on that tab copies the pull request's link, `p` opens it, and `r` asks GitHub again.
-Three more keys there deal with its loose ends:
+Three more keys in the overview deal with its pull request's loose ends:
 
 | Key | |
 | --- | --- |
@@ -369,7 +426,8 @@ Three more keys there deal with its loose ends:
 | `i` | Choose review threads to ignore. An ignored thread isn't counted, listed as unresolved or handed to Claude, here or in the list, until someone says more in it. It's for the ones that want no answer and shouldn't be resolved either. |
 
 `a` and `f` tell Claude not to push, and to say what it did. oo itself only reads pull
-requests: it doesn't reply, resolve, approve or merge.
+requests, but for [updating a branch](#updating-a-branch): it doesn't reply, resolve,
+approve or merge.
 
 The summary is written by Claude Code on your machine, from the diff git gave in the
 environment, with no tools. It uses the latest Haiku, for speed, unless you set
@@ -386,7 +444,7 @@ its own prompts, slash commands and `/login`.
 | `ctrl+\` | Come back out of a session, to oo's keys |
 | `[` `]` | Go to the previous or next tab |
 | `x` | End the session or agent in the tab, once you've said yes |
-| `u` | Copy what the tab is for: the summary, the pull request's link, the last link on a session's screen (such as the one `/login` gives you), or what an agent said |
+| `u` | Copy what the tab is for: the summary, the last link on a session's screen (such as the one `/login` gives you), or what an agent said |
 | `r` | Check the changes again and rewrite the summary |
 | `Esc` | Back to the list |
 
@@ -401,10 +459,21 @@ each session its tab back when you open the environment. They last until Claude 
 you end one with `x`, or the environment stops. Without tmux in an environment, Claude Code
 still runs, but ends when oo does.
 
-A tab shows `»` while its session is drawing, which is what Claude Code does while it's
-working. If Claude Code rings the terminal bell while you're elsewhere, its tab shows `▲`, the
-list says "Claude needs you", and oo tells you. What it copies to the clipboard reaches
-yours, and the mouse wheel scrolls back through the session.
+**Sessions say what they're doing through Claude Code's hooks.** oo starts each session with
+hooks of its own, on its command line, so nothing in the environment's settings changes. They
+record whether the session is in the middle of a turn, waiting on you, or back at its prompt,
+and oo hears of it within a second or so, whether or not you have the session open: it keeps
+one connection open to each running environment, and what changes there comes down it. A tab
+shows `»` while its session is working. When one stops for your leave to use a tool, or with
+a question, its tab shows `▲`, the list says "Claude needs you", and oo tells you.
+
+oo goes by the hooks and nothing else. A session an earlier oo started has none, so it shows
+no state until it's ended and started again. And Claude Code runs no hook when you turn a
+tool down or interrupt a turn with `Esc`, so a session you leave that way goes on saying what
+it said before, until you next send it something.
+
+What a session copies to the clipboard reaches yours, and the mouse wheel scrolls back
+through it.
 
 Claude Code has to be installed in the environment and logged in there. The first time, run
 `/login` in a session; `u` copies the link it shows. `OO_CLAUDE_ARGS` adds arguments to every
@@ -414,8 +483,8 @@ Claude Code has to be installed in the environment and logged in there. The firs
 export OO_CLAUDE_ARGS="--permission-mode acceptEdits"
 ```
 
-A [task](#tasks)'s agents are different: oo runs them, one to a tab, so that it can gather
-what each says. An agent's tab is there to read: what Claude says and does as it goes. The
+What you send to [the background](#the-background) is different: oo runs it as agents of its
+own, one to a tab, so that it can keep what each says. An agent's tab is there to read: what Claude says and does as it goes. The
 only thing to answer is what it puts to you. When it wants your say-so to use a tool, it
 waits, and oo asks you:
 
@@ -433,29 +502,35 @@ end when oo does.
 
 ### The library
 
-Your library is a folder of `.md` and `.txt` files, in folders of their own if you like. Each
-is a prompt, or a task for several agents. It's `~/.local/share/oo` unless you set
-`OO_PROMPTS`. oo reads the folder each time you press `l`, so a file you add or change is
-there the next time.
+`l` opens your library: the prompts you use again and again, and your swarms. A **prompt** is
+something to ask Claude. A **swarm** is several agents on one job at once, each with its own
+part of it. Each has its own list, and typing narrows both down.
 
-A prompt is a file with something to ask in it:
+An empty library offers to start one: a new prompt, a new swarm, or a few of each to start
+from. Typing is for narrowing down, so what's done to them is on keys with ctrl held:
 
-```markdown
----
-title: Review a pull request
-description: read the diff, then the tests
----
-Review pull request {{pr}} on {{branch}}.
+| Key | |
+| --- | --- |
+| `Enter` | Use the one under the cursor: fill in its blanks, and send it |
+| `ctrl+n` | Write a new prompt |
+| `ctrl+g` | Put together a new swarm |
+| `ctrl+e` | Change the one under the cursor |
+| `ctrl+y` | Start a new one from a copy of it |
+| `ctrl+d` | Delete it, once you've said yes. Its file goes for good. |
 
-Focus on {{focus=correctness and missing tests}}.
-```
+Beside each one is what oo makes of it: its file, its agents, its blanks, where it's sent
+and the model that runs it.
 
-The lines between the dashes are optional. Without a `title`, a file is called by its first
-`# heading`, or else by its name.
+#### Prompts
+
+Writing a prompt, you give it a name, which is its file: `review/pr` is `pr.md` in a folder
+called `review`. A title and a few words about it are optional. Then where it's sent and the
+model that runs it, and under those, what it asks.
 
 Write `{{name}}` wherever you'd fill something in each time, or `{{name=usual value}}` to start
-it off. When you pick something, oo asks for each blank and shows how it will read. Blanks
-with these names start as what oo knows about the environment:
+it off. `ctrl+f` puts a blank in where the cursor is. When you use a prompt, oo asks for each
+blank and shows how it will read. Blanks with these names start as what oo knows about the
+environment:
 
 | | |
 | --- | --- |
@@ -464,24 +539,100 @@ with these names start as what oo knows about the environment:
 | `{{env}}` | Its Ona name, or else its branch |
 | `{{pr}}`, `{{pr_url}}` | Its pull request, like `#1234`, and the link to it |
 
-Then choose where a prompt goes:
+#### Swarms
 
-- **Run in environment** starts Claude Code on it, in a session in the environment's details.
-- **Type into Claude app** opens a new session on the environment in the Claude desktop app,
-  with the prompt typed in. The app never sends a prompt from a link, so pressing Enter there
-  is yours to do. A prompt over 12,000 characters is too long for a link, so oo puts it on
-  your clipboard to paste.
-- **Copy** puts it on your clipboard.
+A swarm is put together from its parts rather than written out:
 
-#### Tasks
+- **The job**: what it's all for, and anything every agent should know. Each agent is told
+  this first.
+- **The agents**: a list of them. Each has a name, how many of it to run, and what it's for.
+  `ctrl+g` adds one and `ctrl+r` removes the one you're on. Three of an agent called `tests`
+  run as `tests 1`, `tests 2` and `tests 3`, each asked the same thing.
+- **Once they've all answered**: optionally, what to make of their answers, like merging
+  them into one list.
 
-A file with `## agent:` headings is a task. Each heading starts an agent, with a Claude Code
-session of its own, and they all run at once:
+Blanks work anywhere in it, as they do in a prompt.
+
+The agents share the environment's one checkout, so a swarm suits reading and reviewing better
+than several agents editing at once.
+
+#### Where it's sent, and what runs it
+
+Every prompt and swarm says where it's sent, and you choose when you write it. That choice
+comes first when you use it, with the cursor on it, and the others are beside it:
+
+- **The background.** oo runs it and keeps what comes of it, while you get on with something
+  else. A prompt is run by one agent. A swarm's agents all run at once, and if it says what
+  to make of their answers, one more agent is given them and does that. See [the
+  background](#the-background).
+- **A Claude Code session** in the environment, in a tab of its details that carries on
+  after you quit. A swarm goes as instructions to one session: run these agents as
+  subagents, all at once, then make of their answers what was asked.
+- **The Claude app.** A new session on the environment in the Claude desktop app, with it
+  typed in for you to send. A swarm is one prompt that sets the whole swarm out. Over 12,000
+  characters is too long for a link, so oo puts it on your clipboard to paste.
+- **Your clipboard.**
+
+Each also says which model runs it: Fable, Opus, Sonnet or Haiku. It's Opus unless you choose
+another, and you can change it for the once when you use it.
+
+Arguments for Claude Code are out of the way until you want them: `ctrl+o` brings them out
+when you're writing, for anything else you'd add to `claude`, like `--permission-mode plan`.
+They come after the ones in your [settings](#settings) and in `OO_CLAUDE_ARGS`. Something that
+has them shows them when you use it, to change for that once.
+
+#### The background
+
+What you send to the background is run by oo, on agents of its own in the environment, and
+you stay where you are. The list shows the environment at work, and tells you when it's done
+or wants your say-so for something.
+
+`b` shows everything that's been sent there, newest first, with how each stands and what it
+came to beside it: what a prompt's agent said, or for a swarm what was made of its agents'
+answers, with what each of them said underneath.
+
+| Key | |
+| --- | --- |
+| `Enter` | Go to it in its environment's details, where its agents' tabs are |
+| `u` | Copy what it said |
+| `d` | Forget it |
+
+What each came to is kept in `ran.json`, beside your library, so it's still there to read
+the next time you open `oo ui`. The agents themselves end when oo does: one that was still
+working is shown as cut short.
+
+#### As files
+
+Your library is a folder of `.md` and `.txt` files, in folders of their own if you like:
+`~/.local/share/oo` unless you set `OO_PROMPTS`. `oo ui` reads the folder each time you press
+`l`, so you can as well write them in an editor. A prompt is a file with something to ask in
+it:
+
+```markdown
+---
+title: Review a pull request
+description: read the diff, then the tests
+send: run
+model: opus
+---
+Review pull request {{pr}} on {{branch}}.
+
+Focus on {{focus=correctness and missing tests}}.
+```
+
+The lines between the dashes are optional, and any that oo doesn't read are left as you wrote
+them. Without a `title`, a file is called by its first `# heading`, or else by its name.
+`send` is `background`, `run`, `desktop` or `copy`: without it a swarm goes to the background
+and a prompt to a Claude Code session. `model` is `fable`, `opus`, `sonnet` or `haiku`, and
+`args` is anything more for Claude Code.
+
+A file with `## agent:` headings is a swarm:
 
 ```markdown
 ---
 title: Self-review
 description: three reviewers, then one verdict
+send: background
 ---
 You're reviewing the changes on {{branch}} against main. Don't change anything.
 
@@ -495,25 +646,8 @@ Look for behaviour that has no test.
 Merge these reviews into one list, most important first.
 ```
 
-- What comes before the first heading starts every agent's prompt.
-- `x2` after a name runs that many agents with the same prompt, called `tests 1` and `tests 2`.
-
-A task can be run three ways:
-
-- **Run 3 agents** has oo run them, each in a tab to watch. They're run by oo rather than
-  being Claude Code's own screen, which is what lets oo gather their answers. With a
-  `## then`, once every agent has finished, oo starts a Claude Code session with that text
-  followed by what each agent said, which is where you carry on. Without one, oo puts what
-  each said in a report tab.
-- **One Claude Code session** starts Claude Code itself, in a tab that's kept, with the task
-  as instructions: run these agents as subagents, all at once, then do what follows
-  `## then`, or report what each said. You carry on in that session, and it outlives `oo ui`.
-- **Type into Claude app** opens a new session on the environment in the Claude desktop app
-  with those same instructions typed in, for you to send and carry on with there.
-
-The agents share the environment's one checkout, so a task suits reading and reviewing better
-than several agents editing at once. If you'd rather have Claude run its own subagents inside
-a single session, an ordinary prompt that asks for that works too.
+What comes before the first heading is the job, `x2` after a name runs that many of the
+agent, and what follows `## then` is what to make of their answers.
 
 ### Creating environments
 
@@ -603,7 +737,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
-| `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits` |
+| `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits`. Its settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for `j` in `oo ui` |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
@@ -620,9 +754,10 @@ through `gh api`. It asks for each branch's newest pull request and whether each
 latest commit exists on GitHub. If `gh` isn't installed, oo skips that column. If the query
 fails, oo says so and lists everything else. For `oo ui` the same query also asks for each
 pull request's checks, its latest reviews with the commit each was of, its recent commits,
-its review threads and its place in the merge queue. A pull request with more than a hundred
-check runs is asked about again for the rest. The Pull request tab asks once more, for the
-one pull request in full.
+its review threads and the latest comments under it, with when each comment was made,
+whether it's yours and whether you've reacted to it, and its place in the merge queue. A pull request with more than a hundred
+check runs is asked about again for the rest. An environment's details ask once more, for
+the one pull request's checks by name and what was said in its review threads.
 
 `oo cp` hands the copy to `scp`, using the `<id>.ona.environment` host names that
 `ona environment ssh-config` sets up. It uses scp's original protocol (`-O`) rather than SFTP,
@@ -688,7 +823,7 @@ apart from any tmux you use there, and `-f /dev/null` keeps your tmux settings o
 joins the session if it exists, which is all that picking one up again takes. oo finds the
 sessions in an environment with `tmux -L oo list-sessions`, and ends one with `kill-session`.
 
-A task's agents are Claude Code too, run another way: one `claude -p` per turn over `ssh`,
+The agents oo runs in the background are Claude Code too, run another way: one `claude -p` per turn over `ssh`,
 through a login `bash` so that `claude` is on the `PATH`, with `--input-format stream-json`
 and `--output-format stream-json` so that it talks JSON both ways. The prompt goes down stdin,
 never on a command line, and each line that comes back is something Claude said or did. Later
@@ -722,12 +857,12 @@ src/oo/
 ├── ssh.py       # copies files over ssh and scp, for `oo cp`, `oo new`, `oo gh-hosts` and `oo bk-token`
 ├── claude.py    # hands an environment to the Claude desktop app, for `oo claude`
 ├── tmux.py      # Claude Code sessions kept running in an environment, to come back to
-├── headless.py  # runs Claude Code in an environment a turn at a time, for a task's agents
+├── headless.py  # runs Claude Code in an environment a turn at a time, for what's in the background
 ├── attention.py # which environments want a look, and why
 ├── changes.py   # what an environment has changed since main, asked of git there
 ├── summary.py   # what those changes are for, written by Claude Code here
-├── prompts.py   # your library of prompts and tasks, and the blanks in them
-├── store.py     # what `oo ui` keeps on this machine: your groups and settings
+├── prompts.py   # your library of prompts and swarms, and the blanks in them
+├── store.py     # what `oo ui` keeps on this machine: your groups, settings, and what it ran
 ├── render.py    # everything you see
 └── tui/         # `oo ui`
     ├── app.py       # the list, its keys, and what keeps it up to date
@@ -735,12 +870,15 @@ src/oo/
     ├── new.py       # the form for a new environment
     ├── details.py   # one environment's details: its changes, sessions and agents
     ├── help.py      # the keys, on ?
-    ├── pr.py        # a pull request, as a few words in the list and as a page
+    ├── pr.py        # a pull request, as a few words in the list and as its threads
+    ├── threads.py   # its unresolved review threads, listed in the details
     ├── kept.py      # Claude Code itself in a tab
-    ├── session.py   # one of a task's agents in a tab
+    ├── session.py   # an agent of oo's own in a tab
     ├── asking.py    # what an agent puts to you: may it use this tool, which of these
     ├── terminal.py  # SSH in a terminal over the list
-    ├── library.py   # picking a prompt or task and filling it in
+    ├── library.py   # picking a prompt or swarm and filling it in
+    ├── writing.py   # writing a prompt, or putting a swarm together
+    ├── results.py   # what's been run in the background, and what came of it
     ├── modals.py    # the small boxes: a question, the settings, a group, a name
     └── clipboard.py # copying a prompt
 docs/

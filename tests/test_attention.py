@@ -101,11 +101,42 @@ def test_unresolved_threads_only_hold_it_up_if_you_say_they_do():
     ready = pull("approved", checks=passing, reviews=approved)
     # GitHub merges with threads open, so they're neither flagged nor in the way.
     assert shorts(ready) == ["ready to merge"]
-    [flag] = attention.review(ready, threads_block=True)
+    [flag] = attention.review(ready, attention.BLOCK)
     assert (flag.kind, flag.short, flag.good) == ("threads", "2 threads", False)
     assert flag.detail == "2 review threads are unresolved on #12."
-    [one] = attention.review(pull(reviews=Reviews(threads=1)), threads_block=True)
+    [one] = attention.review(pull(reviews=Reviews(threads=1)), attention.BLOCK)
     assert one.short == "1 thread"
+
+
+def test_comments_new_to_you_are_flagged_without_holding_it_up():
+    passing = Checks("passing", passed=3)
+    said = Reviews(approved=("s",), threads=3, new=2)
+    ready = pull("approved", checks=passing, reviews=said)
+    comments, merge = attention.review(ready)
+    assert (comments.kind, comments.short, comments.good) == ("comments", "2 new comments", False)
+    assert comments.detail == (
+        "2 comments are new in review threads on #12, since you last said anything there."
+    )
+    assert merge.short == "ready to merge"
+    [one] = attention.review(pull(reviews=Reviews(threads=1, new=1)))
+    assert one.short == "1 new comment" and one.detail.startswith("1 comment is new")
+    # What people have said under the pull request counts with them, and it says where.
+    [under] = attention.review(pull(reviews=Reviews(under=1)))
+    assert under.short == "1 new comment"
+    assert under.detail == "1 comment is new under #12, since you last said anything there."
+    [both] = attention.review(pull(reviews=Reviews(threads=1, new=2, under=1)))
+    assert both.short == "3 new comments"
+    assert both.detail == (
+        "3 comments are new on #12, since you last said anything there: "
+        "2 in review threads and 1 under it."
+    )
+    assert attention.review(pull(reviews=Reviews(under=1)), attention.COUNT) == []
+    assert attention.review(pull(reviews=Reviews(under=1)), attention.BLOCK) == []
+    # Threads with nothing new in them say nothing, and nor does any if they're only counted.
+    assert shorts(pull(reviews=Reviews(threads=3))) == []
+    assert [f.short for f in attention.review(ready, attention.COUNT)] == ["ready to merge"]
+    # Blocking, it's the threads that are flagged, however many comments are new.
+    assert [f.short for f in attention.review(ready, attention.BLOCK)] == ["3 threads"]
 
 
 def test_a_pull_request_thats_ready_is_good_news():
@@ -115,9 +146,10 @@ def test_a_pull_request_thats_ready_is_good_news():
 
 
 def test_in_the_merge_queue_a_pull_request_wants_nothing_of_you():
-    failing, asked = Checks("failing", failed=1), Reviews(changes=("s",), threads=2)
+    failing, asked = Checks("failing", failed=1), Reviews(changes=("s",), threads=2, new=2)
     queued = pull("approved", checks=failing, reviews=asked, conflicts=True, queued=3, queue=22)
-    assert attention.review(queued, threads_block=True) == []
+    assert attention.review(queued, attention.BLOCK) == []
+    assert attention.review(queued) == []
 
 
 def test_an_approval_gone_stale_isnt_flagged_or_called_ready():

@@ -2,7 +2,9 @@ from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
 
-from oo.github import Check, Checks, Detail, PullRequest, Remark, Reviewer, Reviews
+from rich.console import Console
+
+from oo.github import Check, Checks, Detail, PullRequest, Remark, Reviews
 from oo.tui import pr
 
 NOW = datetime(2026, 9, 30, 12, 0, tzinfo=UTC)
@@ -31,6 +33,12 @@ def test_checks_in_a_few_characters():
     queued = pull("approved", checks=Checks("running", running=4), queued=3, queue=22)
     assert pr.checks(queued).plain == "queued 3"
     assert pr.checks(pull(queued=1)).plain == "queued 1"
+    # One you've left out of the updates oo makes itself says so, whatever its checks say.
+    failed = pull(checks=Checks("failing", passed=26, failed=1))
+    assert pr.checks(failed, manual=True).plain == "✕ 1 · manual"
+    assert pr.checks(pull(), manual=True).plain == "manual"
+    assert pr.checks(pull(queued=1), manual=True).plain == "queued 1"
+    assert pr.checks(pull("merged"), manual=True).plain == ""
     # And for its reviews: who approved it and what's still open are behind it.
     waiting = pull("approved", reviews=Reviews(approved=("s",), threads=2), queued=3)
     assert pr.reviews(waiting, threads_block=True).plain == "queued"
@@ -55,142 +63,82 @@ def test_reviews_in_a_few_words():
 
 
 def detail(**kwargs) -> Detail:
-    return Detail(12, "Add the export", URL, kwargs.pop("state", "open"), base="main", **kwargs)
+    return Detail(12, URL, kwargs.pop("state", "open"), **kwargs)
 
 
-def test_merging_says_whats_in_the_way():
-    blocked = detail(
-        state="draft",
-        conflicts=True,
-        behind=True,
-        checks=(Check("bk", "failed"), Check("lint", "running"), Check("unit", "passed")),
-        reviewers=(Reviewer("alex", "changes requested"), Reviewer("platform", "asked")),
-        remarks=(Remark("thread", "alex", "why?", where="a.py:1"),),
+def read(thread: Remark, full: bool = False) -> str:
+    """A thread as it reads in the list, cut short or in `full`."""
+    console = Console(width=200, color_system=None)
+    with console.capture() as capture:
+        console.print(pr.thread(thread, NOW, full))
+    return "\n".join(line.rstrip() for line in capture.get().rstrip().splitlines())
+
+
+def test_how_it_stands_in_a_word_or_two():
+    assert pr.standing(pull()) == "open"
+    assert pr.standing(pull("approved", checks=Checks("passing", passed=3))) == "approved ✓"
+    assert pr.standing(pull(checks=Checks("failing", failed=1))) == "open ✕"
+    assert pr.standing(pull(checks=Checks("running", running=1))) == "open »"
+    assert pr.standing(pull("merged", checks=Checks("failing", failed=1))) == "merged"
+    # In the merge queue, where it is in that is what there is to know.
+    assert pr.standing(pull("approved", queued=3, queue=22)) == "queued 3 of 22"
+
+
+def test_a_thread_is_cut_short_until_its_opened():
+    reply = Remark("comment", "sam", "It can't be.\n\n\nSee b.py.", NOW - timedelta(hours=1))
+    thread = Remark(
+        "thread",
+        "alex",
+        "Why not reuse?",
+        NOW - timedelta(hours=3),
+        where="src/a.py:12",
+        replies=2,
+        follows=(reply,),
     )
-    assert pr.merging(blocked, threads_block=True).plain == (
-        "Not ready to merge: it's a draft; it conflicts with its base; 1 check failed; "
-        "1 check is still running; alex asked for changes; a review is needed from platform; "
-        "1 thread is unresolved; its base has moved on."
+    assert read(thread) == "▸ alex · 3h ago · src/a.py:12 · 2 replies\n    Why not reuse?"
+    # How many of its comments you've neither answered nor reacted to comes last.
+    fresh = Remark("thread", "alex", "Why?", NOW - timedelta(hours=3), replies=2, new=2)
+    assert read(fresh) == "▸ alex · 3h ago · 2 replies · 2 new\n    Why?"
+    # Opened, it's everything said in it, and it says so if GitHub has more than oo was sent.
+    assert read(thread, full=True) == (
+        "▾ alex · 3h ago · src/a.py:12 · 2 replies\n"
+        "    Why not reuse?\n\n"
+        "  sam · 1h ago\n"
+        "    It can't be.\n\n"
+        "    See b.py.\n\n"
+        "  and 1 more reply, on GitHub"
     )
-    # Unless you've said otherwise, an unresolved thread isn't in the way.
-    assert "thread" not in pr.merging(blocked).plain
-    assert pr.merging(detail(blocked=True)).plain == (
-        "Not ready to merge: GitHub won't merge it yet."
-    )
 
 
-def test_a_stale_approval_is_in_the_way_and_reads_as_one():
-    stale = detail(reviewers=(Reviewer("sam", "stale approval", NOW),))
-    assert pr.merging(stale).plain == (
-        "Not ready to merge: sam approved it before the latest work was pushed."
-    )
-    assert "  sam  stale approval  just now" in pr.page(stale, NOW).plain
+def test_a_long_thread_is_all_there_once_opened():
+    wide = "x" * 180
+    long = Remark("thread", "alex", "\n".join([wide, *(f"line {i}" for i in range(9))]), NOW)
+    short = read(long)
+    assert f"    {'x' * 160}…\n    line 0" in short
+    assert short.endswith("    line 4\n    and 4 more lines") and "line 5" not in short
+    full = read(long, full=True)
+    assert wide in full and full.endswith("    line 8") and "more lines" not in full
 
 
-def test_the_page_leaves_checks_to_the_merge_queue():
-    queued = detail(state="approved", queued=2, queue=9, checks=(Check("bk", "failed"),))
-    page = pr.page(queued, NOW).plain
-    assert "In the merge queue: 2 of 9." in page
-    assert "Checks" not in page and "bk" not in page
-    assert pr.fix(queued) == ""
+def test_what_a_bot_wrote_is_only_mentioned_until_its_opened():
+    bot = Remark("thread", "greptile", "## Report\nlots", NOW, where="a.py:1", bot=True)
+    assert read(bot) == "▸ greptile · just now · a.py:1  (written by a bot)"
+    assert read(bot, full=True).endswith("    ## Report\n    lots")
 
 
 def test_an_ignored_thread_is_neither_unresolved_nor_handed_to_claude():
     found = detail(
-        remarks=(
+        threads=(
             Remark("thread", "alex", "Why not reuse?", NOW, "a.py:1", id="T1"),
             Remark("thread", "kim", "FYI, no action.", NOW, "b.py:2", id="T2", ignored=True),
         )
     )
-    page = pr.page(found, NOW).plain
-    assert "Unresolved threads  1\n  alex · just now · a.py:1 · unresolved" in page
-    assert "Conversation  1 said, oldest first\n  kim · just now · b.py:2 · ignored" in page
+    assert [thread.id for thread in found.unresolved] == ["T1"]
     assert "FYI" not in pr.address(found) and "1 unresolved review thread" in pr.address(found)
 
 
-def test_merging_says_when_nothing_is():
-    assert pr.merging(detail(state="approved", auto_merge=True)).plain == (
-        "Ready to merge. Auto-merge is on."
-    )
-    assert pr.merging(detail(queued=3)).plain == "In the merge queue: 3."
-    assert pr.merging(detail(queued=3, queue=22)).plain == "In the merge queue: 3 of 22."
-    assert pr.merging(detail(state="merged")).plain == "It's merged."
-
-
-def test_the_page_puts_what_wants_you_first_and_folds_away_the_rest():
-    found = detail(
-        additions=335,
-        deletions=53,
-        files=4,
-        updated=NOW - timedelta(hours=2),
-        checks=(
-            Check("buildkite/web", "failed", "https://buildkite.com/b/1"),
-            Check("lint", "running"),
-            Check("unit", "passed"),
-            Check("docs", "skipped"),
-        ),
-        reviewers=(
-            Reviewer("sam", "approved", NOW - timedelta(hours=1)),
-            Reviewer("platform", "asked"),
-        ),
-        remarks=(
-            Remark("comment", "alex", "Looks risky.\n\nSee below.", NOW - timedelta(hours=4)),
-            Remark(
-                "thread",
-                "kim",
-                "Old point.",
-                NOW - timedelta(hours=3),
-                where="b.py:2",
-                resolved=True,
-            ),
-            Remark(
-                "thread",
-                "alex",
-                "Why not reuse?",
-                NOW - timedelta(hours=3),
-                where="src/a.py:12",
-                replies=2,
-            ),
-            Remark("review", "alex", "A few notes.", NOW - timedelta(hours=2), said="commented"),
-            Remark("comment", "greptile", "## Report\n" + "x\n" * 50, NOW, bot=True),
-        ),
-    )
-    page = pr.page(found, NOW).plain
-    assert page.startswith(
-        "#12 Add the export\n"
-        "open · into main · +335 -53 in 4 files · updated 2h ago\n\n"
-        "Not ready to merge: 1 check failed; 1 check is still running; "
-        "a review is needed from platform.\n"
-    )
-    # Only the checks worth a look are named: the rest are counted.
-    assert (
-        "Checks  1 failed · 1 running · 1 passed · 1 skipped\n  ✕ buildkite/web\n  » lint\n\n"
-        in page
-    )
-    assert "unit" not in page and "docs" not in page
-    assert "Reviewers\n  sam  approved  1h ago\n  platform  asked\n" in page
-    assert (
-        "Unresolved threads  1\n"
-        "  alex · 3h ago · src/a.py:12 · unresolved · 2 replies\n"
-        "    Why not reuse?\n"
-    ) in page
-    said = page[page.index("Conversation") :]
-    assert said.startswith(
-        "Conversation  4 said, oldest first\n  alex · 4h ago\n    Looks risky.\n    See below.\n"
-    )
-    assert "  kim · 3h ago · b.py:2 · resolved\n    Old point.\n" in said
-    assert "  alex · 2h ago · commented\n    A few notes.\n" in said
-    # What a bot wrote is only mentioned.
-    assert said.endswith("  greptile · just now  (written by a bot)")
-    assert "Report" not in page
-
-
-def test_a_long_remark_is_cut_short():
-    long = Remark("comment", "alex", "\n".join(f"line {i}" for i in range(10)), NOW)
-    page = pr.page(detail(remarks=(long,)), NOW).plain
-    assert "    line 5\n    and 4 more lines" in page and "line 6" not in page
-
-
-def test_a_pull_request_with_nothing_on_it_yet():
-    page = pr.page(detail(), NOW).plain
-    assert "Checks  none" in page and "nobody yet" in page and "Conversation  nothing yet" in page
+def test_checks_in_the_merge_queue_arent_yours_to_fix():
+    failed = (Check("bk", "failed", "https://buildkite.com/b/1"),)
+    assert "- bk: https://buildkite.com/b/1" in pr.fix(detail(checks=failed))
+    assert pr.fix(detail(queued=2, queue=9, checks=failed)) == ""
+    assert pr.fix(detail(checks=(Check("unit", "passed"),))) == ""

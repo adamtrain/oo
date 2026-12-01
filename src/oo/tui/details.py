@@ -1,4 +1,4 @@
-"""One environment's details: what it has changed, Claude Code sessions in it, and a task's agents.
+"""One environment's details: what it has changed, Claude Code sessions in it, and oo's agents.
 
 A screen like this is made the first time you open an environment, and kept for as long as oo
 is open. What Claude wrote about its changes is still there when you come back. Its sessions
@@ -38,18 +38,18 @@ from .kept import KeptTab
 from .modals import ConfirmScreen, ThreadsScreen
 from .session import ClaudePane
 from .terminal import Terminal
+from .threads import Threads
 
 if TYPE_CHECKING:
     from .app import FleetScreen
 
-OVERVIEW, PULL = "overview", "pull"
+OVERVIEW = "overview"
 # How many of its commits, and of its uncommitted files, to list before saying how many more.
 LISTED = 12
-# The most of what a task's agents said to hand on to the session that takes it from there.
-# It goes to Claude Code as its first prompt, on a command line, which only holds so much.
+# The most of what a swarm's agents said to hand on to the one that makes something of it.
 HANDED_ON = 60_000
 # Seconds between looking again, of its own accord, at the environment that's showing: its
-# changes, its pull request and its sessions. Sooner while it's in the merge queue.
+# changes and its pull request. Sooner while it's in the merge queue.
 EVERY, QUEUED_EVERY = 60.0, 30.0
 # What marks a tab whose session or agent is at work, has something to put to you, or failed.
 WORKING, WANTS_YOU, FAILED = "» ", "▲ ", "✕ "
@@ -57,12 +57,13 @@ WORKING, WANTS_YOU, FAILED = "» ", "▲ ", "✕ "
 
 @dataclass(eq=False)
 class _Group:
-    """The agents a task started together, and what each has said so far."""
+    """The agents a swarm started together, and what each has said so far."""
 
     run: Run
     panes: list[ClaudePane] = field(default_factory=list)
     said: dict[ClaudePane, str] = field(default_factory=dict)
     finished: bool = False
+    ran: store.Ran | None = None  # the list's record of it, for when it's done
 
 
 class DetailsScreen(Screen[None]):
@@ -74,6 +75,8 @@ class DetailsScreen(Screen[None]):
         Binding("question_mark", "help", show=False),
         Binding("n", "new_session", show=False),
         Binding("enter", "into", show=False),
+        Binding("up", "move(-1)", show=False),
+        Binding("down", "move(1)", show=False),
         Binding("i", "ignore", show=False),
         Binding("x", "close_tab", show=False),
         Binding("right_square_bracket", "step(1)", show=False),
@@ -85,6 +88,8 @@ class DetailsScreen(Screen[None]):
         Binding("c", "claude_app", show=False),
         Binding("o", "editor", show=False),
         Binding("p", "pull_request", show=False),
+        Binding("m", "update_branch", show=False),
+        Binding("M", "auto_update", show=False),
         Binding("s", "start_stop", show=False),
         Binding("d", "delete", show=False),
         Binding("g", "group", show=False),
@@ -109,31 +114,40 @@ class DetailsScreen(Screen[None]):
         self._count = 0
         self._reports: dict[str, str] = {}  # what each report tab says, by the tab's ID
         self._groups: list[_Group] = []
+        # The agents whose answer is what something run in the background comes to: the
+        # one a prompt was given to, or the one making something of a swarm's answers. Each
+        # has the list's record of it, and what its swarm's agents said, to keep with it.
+        self._last: dict[ClaudePane, tuple[store.Ran, str]] = {}
         self._queued: list[tuple[Run, bool, bool]] = []
         self._home = threading.get_ident()
-        self._finding = False
         self._tabbed: set[str] = set()  # the sessions that have a tab, or one on its way
-        self.pull: github.Detail | None = None  # its pull request in full, once GitHub has said
+        self.pull: github.Detail | None = None  # its checks and threads, once GitHub has said
         self._asking_github = False
         self._looked = 0.0  # when it all was last looked at, on the monotonic clock
 
     def compose(self) -> ComposeResult:
-        with TabbedContent(id="tabs"):
-            with TabPane("Overview", id=OVERVIEW), VerticalScroll(id="page"):
-                yield Static("", id="flags")
-                yield Static("Changes since main", classes="section")
-                yield Static("", id="changes")
-                yield Static("Summary of changes", classes="section")
-                yield Static("", id="summary")
-                yield Static("Environment", classes="section")
-                yield Static("", id="facts")
-            with TabPane("Pull request", id=PULL), VerticalScroll(id="pull-scroll"):
-                yield Static("", id="pull-page")
+        # The page takes no cursor of its own: the arrows are for the threads on it.
+        page = VerticalScroll(id="page", can_focus=False)
+        with TabbedContent(id="tabs"), TabPane("Overview", id=OVERVIEW), page:
+            yield Static("", id="flags")
+            yield Static("", id="threads-title", classes="section")
+            yield Static("", id="pull-problem")
+            yield Threads(id="threads")
+            yield Static("Changes since main", classes="section")
+            yield Static("", id="changes")
+            yield Static("Summary of changes", classes="section")
+            yield Static("", id="summary")
+            yield Static("Environment", classes="section")
+            yield Static("", id="facts")
         yield Static("", id="hints")
 
     def on_mount(self) -> None:
         self._home = threading.get_ident()
+        self.query_one("#pull-problem", Static).display = False
+        self._show_threads()
         self._look_at_it_all()
+        # The list keeps a watch on its sessions, and passes on what it hears from now on.
+        self.run_worker(self._found(self.fleet.oo.found.get(self.env.id, [])))
         self.set_interval(1, self._pulse)
         self.watch(self, "focused", self._moved, init=True)
         queued, self._queued = self._queued, []
@@ -150,11 +164,10 @@ class DetailsScreen(Screen[None]):
         self._keys()
 
     def _look_at_it_all(self, again: bool = False) -> None:
-        """Ask again about its changes, its pull request and its sessions."""
+        """Ask again about its changes and its pull request."""
         self._looked = time.monotonic()
         self.look(again)
         self.look_at_pull()
-        self.find_kept()
 
     @property
     def _in_queue(self) -> bool:
@@ -220,21 +233,16 @@ class DetailsScreen(Screen[None]):
             ]
         elif tabs.active in self._reports:
             shown = [("u", "copy report"), ("x", "close"), *around, ("?", "all keys")]
-        elif tabs.active == PULL:
-            found = self.pull
-            shown = [
-                ("p", "open on GitHub"),
-                ("a", "have Claude address threads") if found and pr.address(found) else None,
-                ("f", "have Claude fix checks") if found and pr.fix(found) else None,
-                ("i", "ignore threads") if found and self._ignorable(found) else None,
-                ("u", "copy link"),
-                ("r", "refresh"),
-                *around,
-                *its,
-                ("?", "all keys"),
-            ]
         else:
+            found, threads = self._open_pull, self.query_one(Threads)
+            listed = bool(threads.threads)
             shown = [
+                ("↑↓", "threads") if listed else None,
+                ("enter", "collapse" if threads.opened else "expand") if listed else None,
+                ("a", "have Claude address threads") if listed else None,
+                ("f", "have Claude fix checks") if found and pr.fix(found) else None,
+                ("m", "update branch") if pull and pull.failing else None,
+                ("i", "ignore threads") if found and self._ignorable(found) else None,
                 *around,
                 ("r", "refresh"),
                 ("u", "copy summary") if self.summary else None,
@@ -243,6 +251,7 @@ class DetailsScreen(Screen[None]):
                 ("j", "ticket") if env.ticket_url else None,
                 *its[3:],
                 ("g", "group"),
+                self.fleet.auto_key(env),
                 ("?", "all keys"),
             ]
         self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2, lead))
@@ -256,7 +265,7 @@ class DetailsScreen(Screen[None]):
         self.env, self.status = env, status
         if self.is_mounted:
             self._facts()
-            # Something has happened on its pull request since it was last read in full.
+            # Something has happened on its pull request since its threads were last read.
             if (status.pr if status else None) != was:
                 self.look_at_pull()
             # Ona has seen its work change, or seen it start: what git and Claude said is old.
@@ -274,24 +283,15 @@ class DetailsScreen(Screen[None]):
         return attention.unpushed(self.env, self.status)
 
     def _head(self) -> None:
-        """Name the first two tabs for what they hold, which makes the tabs the top line.
+        """Name the first tab for the environment, which makes the tabs the top line.
 
-        The first is the environment itself, flagged if it wants something of you. The
-        second is its pull request, with how its checks stand.
+        It's flagged if the environment wants something of you.
         """
         env, status = self.env, self.status
         tabs = self.query_one(TabbedContent)
         acting = any(not flag.good for flag in self.fleet.wants(env, status))
         name = env.branch or env.name or env.id
         tabs.get_tab(OVERVIEW).label = f"{WANTS_YOU if acting else ''}{name} · {env.phase}"
-        pull = status.pr if status else None
-        if pull is not None and pull.open and pull.queued is not None:
-            # In the merge queue, where it is in that is what there is to know.
-            tabs.get_tab(PULL).label = f"#{pull.number} {pr.queued(pull.queued, pull.queue)}"
-        elif pull is not None:
-            marks = {"failing": " ✕", "running": " »", "passing": " ✓"}
-            mark = marks.get(pull.checks.state, "") if pull.checks and pull.open else ""
-            tabs.get_tab(PULL).label = f"#{pull.number} {pull.state}{mark}"
         self._keys()
 
     def _facts(self) -> None:
@@ -307,26 +307,28 @@ class DetailsScreen(Screen[None]):
         box.update(Text("\n").join(flags))
         pull = status.pr if status else None
         active = render.ago(env.last_active) if env.last_active else ""
+        # Each is its name, what it is, where a click on it goes, and anything more to say.
         facts = [
-            ("Repository", env.repo, ""),
-            ("Branch", env.branch, ""),
-            ("Folder", env.checkout, ""),
-            ("Name", env.name, ""),
-            ("Ticket", env.ticket, env.ticket_url),
-            ("Pull request", pull.url if pull else "", pull.url if pull else ""),
-            ("Created", render.created(env.created) if env.created else "", ""),
-            ("Last active", active, ""),
-            ("ID", env.id, ""),
+            ("Repository", env.repo, "", ""),
+            ("Branch", env.branch, "", ""),
+            ("Folder", env.checkout, "", ""),
+            ("Name", env.name, "", ""),
+            ("Ticket", env.ticket, env.ticket_url, ""),
+            ("Pull request", pull.url, pull.url, pr.standing(pull)) if pull else ("", "", "", ""),
+            ("Created", render.created(env.created) if env.created else "", "", ""),
+            ("Last active", active, "", ""),
+            ("ID", env.id, "", ""),
         ]
         facts = [fact for fact in facts if fact[1]]
-        across = max(len(name) for name, _, _ in facts) + 2
+        across = max(len(fact[0]) for fact in facts) + 2
         self.query_one("#facts", Static).update(
             Text("\n").join(
                 Text.assemble(
                     (f"{name:<{across}}", render.FAINT),
                     (value, links.to(link, "underline") if link else ""),
+                    (f"  {more}" if more else "", render.FAINT),
                 )
-                for name, value, link in facts
+                for name, value, link, more in facts
             )
         )
 
@@ -433,18 +435,15 @@ class DetailsScreen(Screen[None]):
             box.update(Markdown(self.summary))
         self._keys()
 
-    # Its pull request, in full.
+    # Its pull request's unresolved threads.
 
     def look_at_pull(self) -> None:
-        """Ask GitHub for the pull request in full, if there is one, and show it in its tab."""
+        """Ask GitHub about the pull request, if there is one, and list its threads."""
         pull = self.status.pr if self.status else None
-        tabs = self.query_one(TabbedContent)
         if pull is None:
-            tabs.hide_tab(PULL)
+            self.pull = None
+            self._show_threads()
             return
-        tabs.show_tab(PULL)
-        if self.pull is None:
-            self.query_one("#pull-page", Static).update(render.working("Asking GitHub…"))
         if not self._asking_github:
             self._asking_github = True
             asked = (self.env.repo_url, pull.number, dict(self._ignored))
@@ -455,29 +454,58 @@ class DetailsScreen(Screen[None]):
         """The review threads you've said to ignore, which oo keeps between runs."""
         return getattr(self.app, "ignored", {})
 
+    @property
+    def _open_pull(self) -> github.Detail | None:
+        """What GitHub said of its pull request, unless that's merged or closed."""
+        found = self.pull
+        return found if found and found.state == "open" else None
+
     @staticmethod
     def _ignorable(found: github.Detail) -> list[github.Remark]:
         """Its review threads that could be ignored, or are: the ones that aren't resolved."""
-        return [r for r in found.remarks if r.kind == "thread" and not r.resolved and r.id]
+        return [thread for thread in found.threads if not thread.resolved and thread.id]
 
     def _ask_github(self, repo_url: str, number: int, ignored: dict[str, int]) -> None:
         try:
             found = github.detail(repo_url, number, ignored, self.fleet.settings.blocking)
         except github.GitHubError as e:
-            self._on_ui(self.query_one("#pull-page", Static).update, render.error_line(str(e)))
+            self._on_ui(self._pull_failed, str(e))
             return
         finally:
             self._asking_github = False
         self._on_ui(self._show_pull, found)
 
+    def _pull_failed(self, why: str) -> None:
+        """Say that GitHub wouldn't answer. The threads it last listed stay up."""
+        problem = self.query_one("#pull-problem", Static)
+        problem.update(render.error_line(why))
+        problem.display = True
+
+    def _show_threads(self) -> None:
+        """List the pull request's unresolved threads under their heading, if it has any.
+
+        The ones you've ignored are left out, and so is the heading when there are none.
+        """
+        found = self._open_pull
+        threads = found.unresolved if found else ()
+        look = render.AMBER if self.fleet.settings.threads_block else ""
+        title, listed = self.query_one("#threads-title", Static), self.query_one(Threads)
+        heading = Text(f"Unresolved threads  {len(threads)}", style=look)
+        if new := sum(thread.new for thread in threads):
+            # How many comments in them you've neither answered nor reacted to.
+            heading.append(f"  {new} new", style=render.AMBER)
+        title.update(heading)
+        title.display = listed.display = bool(threads)
+        listed.show(threads, datetime.now(UTC))
+        self._keys()
+
     def _show_pull(self, found: github.Detail) -> None:
         self.pull = found
-        blocking = self.fleet.settings.threads_block
-        self.query_one("#pull-page", Static).update(pr.page(found, datetime.now(UTC), blocking))
-        self._keys()
+        self.query_one("#pull-problem", Static).display = False
+        self._show_threads()
         # A thread that's been resolved, or had more said in it, is no longer one to ignore.
         current = {thread.id for thread in self._ignorable(found) if thread.ignored}
-        gone = {r.id for r in found.remarks if r.kind == "thread" and r.id} - current
+        gone = {thread.id for thread in found.threads if thread.id} - current
         if gone & self._ignored.keys():
             for thread in gone:
                 self._ignored.pop(thread, None)
@@ -489,38 +517,42 @@ class DetailsScreen(Screen[None]):
     def kept(self) -> list[KeptTab]:
         return list(self.query(KeptTab)) if self.is_mounted else []
 
-    @property
-    def lively(self) -> int:
-        """How many sessions have something going on in them right now."""
-        return sum(1 for tab in self.kept if tab.busy)
-
     def _active_kept(self) -> KeptTab | None:
         active = self.query_one(TabbedContent).active_pane
         return next(iter(active.query(KeptTab)), None) if active else None
 
-    def find_kept(self) -> None:
-        """Look for sessions already running in the environment, and give each a tab."""
-        if self.env.running and not self._finding:
-            self._finding = True
-            threading.Thread(target=self._find, daemon=True).start()
-
-    def _find(self) -> None:
-        try:
-            ops.ensure_ssh(self.env.id)
-            found = tmux.listing(self.env.id)
-        except ops.ERRORS:
-            return  # the tabs it has stand, and the next look tries again
-        finally:
-            self._finding = False
-        # Giving them tabs is the screen's own work to do, in its own time.
-        self._on_ui(lambda: self.run_worker(self._found(found)))
+    def take(self, found: list[tmux.Kept]) -> None:
+        """What the environment has just said of its sessions: who's there, and in what state."""
+        if self.is_mounted:
+            # Giving them tabs is the screen's own work to do, in its own time.
+            self.run_worker(self._found(found))
 
     async def _found(self, found: list[tmux.Kept]) -> None:
         for session in found:
             # Two looks can come back at once, and a tab takes a moment to arrive.
             if session.name not in self._tabbed:
                 await self.add_kept(session.label, name=session.name, show=False, later=True)
-        self._tell_list()
+        self._mark_kept(found)
+
+    def _mark_kept(self, found: list[tmux.Kept]) -> None:
+        """Mark the tabs of sessions whose hooks say they're at work, or waiting on you.
+
+        One that says nothing, for want of hooks, or because it's too new to have been
+        asked, gets no mark.
+        """
+        marks = {tmux.WORKING: WORKING, tmux.WAITING: WANTS_YOU}
+        states = {session.name: session.state for session in found}
+        tabs = self.query_one(TabbedContent)
+        for tab in self.kept:
+            mark = marks.get(states.get(tab.kept, ""), "")
+            # One that's just been ended can still be here for a moment after its tab has gone.
+            with contextlib.suppress(NoMatches):
+                tabs.get_tab(f"kept-{tab.kept}").label = f"{mark}{tab.heading}"
+        self._keys()
+
+    def in_kept(self, name: str) -> bool:
+        """Whether the cursor is in the session called `name`, where you can see for yourself."""
+        return self.in_session and any(tab.kept == name and tab.showing for tab in self.kept)
 
     async def add_kept(
         self,
@@ -530,14 +562,17 @@ class DetailsScreen(Screen[None]):
         name: str = "",
         show: bool = True,
         later: bool = False,
+        args: tuple[str, ...] = (),
     ) -> KeptTab:
         """Open Claude Code in a new tab: a new session, or one found running called `name`.
 
-        With `show`, the tab comes to the front and the cursor goes into it.
+        With `show`, the tab comes to the front and the cursor goes into it. A new session's
+        Claude Code is given the arguments in your settings, and then `args`.
         """
         name = name or tmux.next_name(self._tabbed)
         self._tabbed.add(name)
-        tab = KeptTab(self.env, name, heading or f"Claude {tmux.number(name)}", prompt, later)
+        heading = heading or f"Claude {tmux.number(name)}"
+        tab = KeptTab(self.env, name, heading, prompt, later, self._args(args))
         await self.query_one(TabbedContent).add_pane(TabPane(tab.heading, tab, id=f"kept-{name}"))
         if show:
             self._show(f"kept-{name}")
@@ -546,24 +581,12 @@ class DetailsScreen(Screen[None]):
         return tab
 
     def _pulse(self) -> None:
-        """Mark the tabs of sessions that are at work, or want you, a second at a time."""
+        """While it's what you're looking at, it keeps itself up to date."""
         if getattr(self.app, "leaving", False):
             return
-        # While it's what you're looking at, it keeps itself up to date.
         every = QUEUED_EVERY if self._in_queue else EVERY
         if self.is_current and time.monotonic() - self._looked >= every:
             self._look_at_it_all()
-        tabs = self.query_one(TabbedContent)
-        changed = False
-        for tab in self.kept:
-            mark = WANTS_YOU if tab.rang else WORKING if tab.busy else ""
-            shown = tabs.get_tab(f"kept-{tab.kept}")
-            if str(shown.label) != f"{mark}{tab.heading}":
-                shown.label = f"{mark}{tab.heading}"
-                changed = True
-        if changed:
-            self._tell_list()
-            self._keys()
 
     @on(KeptTab.Ended)
     async def _ended(self, event: KeptTab.Ended) -> None:
@@ -571,27 +594,14 @@ class DetailsScreen(Screen[None]):
         self.set_focus(self.query_one(Tabs))
         await self.query_one(TabbedContent).remove_pane(f"kept-{event.tab.kept}")
         self._tabbed.discard(event.tab.kept)
-        self._tell_list()
-
-    @on(Terminal.Rang)
-    def _rang(self, event: Terminal.Rang) -> None:
-        """Claude Code rang the bell, which is how it says it wants you."""
-        tab = next((tab for tab in self.kept if tab.terminal is event.terminal), None)
-        if tab and not (tab.showing and self.in_session):
-            tab.rang = True
-            self._pulse()
-            self.app.notify(
-                f"{tab.heading} wants you in {render.names([self.env])}.",
-                severity="warning",
-                markup=False,
-            )
+        self.fleet.session_gone(self.env, event.tab.kept)
 
     @on(Terminal.Copied)
     def _copied(self, event: Terminal.Copied) -> None:
         clipboard.copy(self.app, event.text)
         self.app.notify("Copied from the session to your clipboard.", markup=False)
 
-    # Agents: Claude Code run by oo for a task, a tab each, there to read.
+    # Agents: Claude Code run by oo in the background, a tab each, there to read.
 
     @property
     def panes(self) -> list[ClaudePane]:
@@ -604,18 +614,21 @@ class DetailsScreen(Screen[None]):
 
     @property
     def waiting(self) -> int:
-        """How many agents and sessions here have something to put to you."""
-        asking = sum(1 for pane in self.panes if pane.waiting)
-        return asking + sum(1 for tab in self.kept if tab.rang)
+        """How many agents here have something to put to you."""
+        return sum(1 for pane in self.panes if pane.waiting)
 
     def _active_pane(self) -> ClaudePane | None:
         """The agent in the tab that's showing, if that tab is one."""
         active = self.query_one(TabbedContent).active_pane
         return next(iter(active.query(ClaudePane)), None) if active else None
 
+    def _args(self, more: tuple[str, ...] = ()) -> tuple[str, ...]:
+        """What Claude Code is given here: the arguments in your settings, and then `more`."""
+        return (*self.fleet.settings.args, *more)
+
     async def add_agent(self, heading: str, prompt: str, *, show: bool = True) -> ClaudePane:
         """Set an agent going on `prompt`, in a new tab."""
-        pane = ClaudePane(self.env, heading, prompt)
+        pane = ClaudePane(self.env, heading, prompt, self._args())
         await self._open(pane, show=show)
         return pane
 
@@ -636,31 +649,48 @@ class DetailsScreen(Screen[None]):
         self.set_focus(self.query_one(Tabs))
         self.query_one(TabbedContent).active = tab
 
-    def start(self, run: Run, agents: bool = False, show: bool = True) -> None:
+    def start(self, run: Run, background: bool = False, show: bool = True) -> None:
         """Start what the library asks for.
 
-        It goes to Claude Code itself, in a session: a prompt as it is, and a task as
-        instructions to run its agents as subagents. Or, with `agents`, each of a task's
-        agents is run by oo, in a tab of its own, and oo gathers what they say. With `show`,
-        you're taken to what was started.
+        It goes to Claude Code itself, in a session: a prompt as it is, and a swarm as
+        instructions to run its agents as subagents. Or, in the `background`, it's run by
+        oo: a prompt by one agent, and each of a swarm's agents in a tab of its own, with oo
+        gathering what they say. The list keeps what comes of it. With `show`, you're taken
+        to what was started.
         """
         if self.is_mounted:
-            self.run_worker(self._start(run, agents, show))
+            self.run_worker(self._start(run, background, show))
         else:
             # It's on its way to the screen, and starts once it's there.
-            self._queued.append((run, agents, show))
+            self._queued.append((run, background, show))
 
-    async def _start(self, run: Run, agents: bool, show: bool) -> None:
-        if run.alone or not agents:
-            await self.add_kept(run.title, run.orchestration, show=show)
+    async def _start(self, run: Run, background: bool, show: bool) -> None:
+        if not background:
+            await self.add_kept(run.title, run.orchestration, show=show, args=run.args)
             return
-        group = _Group(run)
+        ran = self.fleet.began(run.title, self.env, len(run.agents))
+        ran.tab = f"agent-{self._count + 1}"
+        if run.alone:
+            pane = ClaudePane(self.env, run.title, run.agents[0][1], self._args(run.args))
+            self._last[pane] = (ran, "")
+            await self._open(pane, show=show)
+            return
+        group = _Group(run, ran=ran)
         # Before any of them starts: a quick one can answer while the rest are still opening.
         self._groups.append(group)
         for i, (name, asked) in enumerate(run.agents):
-            pane = ClaudePane(self.env, name, asked)
+            pane = ClaudePane(self.env, name, asked, self._args(run.args))
             group.panes.append(pane)
             await self._open(pane, show=show and i == 0)
+
+    def show_tab(self, tab: str) -> bool:
+        """Bring the tab called `tab` to the front, if it's still there. Says whether it was."""
+        try:
+            self.query_one(TabbedContent).get_tab(tab)
+        except (NoMatches, ValueError):
+            return False
+        self._show(tab)
+        return True
 
     @on(ClaudePane.Changed)
     def _relabel(self, event: ClaudePane.Changed) -> None:
@@ -711,7 +741,6 @@ class DetailsScreen(Screen[None]):
             pane.attend()
         elif tab := self._active_kept():
             tab.connect()
-            tab.rang = False
 
     @on(ClaudePane.Turned)
     async def _turned(self, event: ClaudePane.Turned) -> None:
@@ -723,6 +752,11 @@ class DetailsScreen(Screen[None]):
             if len(group.said) == len(group.run.agents):
                 group.finished = True
                 await self._finish(group)
+        if pane in self._last:
+            # What it was run for is answered. Anything asked of it after is yours and its.
+            ran, report = self._last.pop(pane)
+            said = event.text if event.ok else f"It couldn't finish: {event.text}"
+            self.fleet.ended(ran, event.ok, f"{said}\n\n{report}".strip())
         self.look()  # it has probably changed something
         if group is None and not self._watching(pane):
             how = "has finished" if event.ok else "couldn't finish"
@@ -733,21 +767,27 @@ class DetailsScreen(Screen[None]):
             )
 
     async def _finish(self, group: _Group) -> None:
-        """Every agent in a task has answered: report what they said, or hand it on.
+        """Every agent in a swarm has answered: report what they said, or have it made into
+        what was asked for.
 
-        What follows `## then` goes to Claude Code itself, in a session, with what each
-        agent said. That's where you take it from there, and it outlives oo.
+        What follows `## then` goes to one more agent, with what each of them said. Its
+        answer is what the swarm comes to, and the list keeps it.
         """
-        run = group.run
+        run, ran = group.run, group.ran
         report = "\n\n".join(f"## {pane.heading}\n\n{group.said[pane]}" for pane in group.panes)
         # Only take you there if you were watching one of them: you may be busy elsewhere.
         watching = self.is_current and self._active_pane() in group.panes
         if run.then:
-            if len(report) > HANDED_ON:
-                report = report[:HANDED_ON] + "\n\n(The rest was too long to pass on.)"
-            asked = f"{run.then}\n\nThis is what each agent said.\n\n{report}"
-            await self.add_kept(run.title, asked, show=watching)
-            ending = f"Their answers have gone to the {run.title} session."
+            handed = report
+            if len(handed) > HANDED_ON:
+                handed = handed[:HANDED_ON] + "\n\n(The rest was too long to pass on.)"
+            asked = f"{run.then}\n\nThis is what each agent said.\n\n{handed}"
+            pane = ClaudePane(self.env, run.title, asked, self._args(run.args))
+            if ran:
+                self._last[pane] = (ran, f"# What each agent said\n\n{report}")
+                ran.tab = f"agent-{self._count + 1}"
+            await self._open(pane, show=watching)
+            ending = f"{run.title} is making of their answers what you asked."
         else:
             tab = f"report-{len(self._reports) + 1}"
             self._reports[tab] = report
@@ -758,6 +798,9 @@ class DetailsScreen(Screen[None]):
             if watching:
                 self._show(tab)
             ending = f"Their answers are in the {run.title} report."
+            if ran:
+                ran.tab = tab
+                self.fleet.ended(ran, not any(pane.failed for pane in group.panes), report)
         count = len(group.panes)
         self.app.notify(
             f"{run.title}: all {count} agents have finished in {render.names([self.env])}. "
@@ -816,7 +859,7 @@ class DetailsScreen(Screen[None]):
         self.set_focus(self.query_one(Tabs))
         await self.query_one(TabbedContent).remove_pane(f"kept-{tab.kept}")
         self._tabbed.discard(tab.kept)
-        self._tell_list()
+        self.fleet.session_gone(self.env, tab.kept)
         threading.Thread(target=self._end_there, args=(tab.kept,), daemon=True).start()
 
     def _end_there(self, name: str) -> None:
@@ -833,19 +876,33 @@ class DetailsScreen(Screen[None]):
         tabs.action_next_tab() if by > 0 else tabs.action_previous_tab()
 
     def action_into(self) -> None:
-        """Put the cursor in the tab: in Claude Code, or on what an agent has put to you."""
+        """Put the cursor in the tab: in Claude Code, or on what an agent has put to you.
+
+        In the overview, it opens the thread the cursor is on, or closes it.
+        """
         if tab := self._active_kept():
-            tab.rang = False
             tab.attend()
         elif pane := self._active_pane():
             pane.attend()
+        elif self.query_one(TabbedContent).active == OVERVIEW:
+            self.query_one(Threads).toggle()
+            self._keys()
+
+    def action_move(self, by: int) -> None:
+        """Move over the overview's threads. Past the last of them, the page moves instead."""
+        if self.query_one(TabbedContent).active != OVERVIEW:
+            return
+        if self.query_one(Threads).move(by):
+            self._keys()
+        else:
+            self.query_one("#page", VerticalScroll).scroll_relative(y=by, animate=False)
 
     def action_tabs(self) -> None:
         """Leave the session for the tabs, where oo's own keys work."""
         self.set_focus(self.query_one(Tabs))
 
     def action_refresh(self) -> None:
-        """Ask git and Claude again about the changes, and look again for sessions."""
+        """Ask git and Claude again about the changes, and GitHub about the pull request."""
         self._look_at_it_all(again=True)
 
     def action_copy(self) -> None:
@@ -858,8 +915,6 @@ class DetailsScreen(Screen[None]):
             what, text = f"what {pane.heading} said", pane.result
         elif tabs.active in self._reports:
             what, text = "the report", self._reports[tabs.active]
-        elif tabs.active == PULL:
-            what, text = "the pull request's link", self.pull.url if self.pull else ""
         else:
             what, text = "the summary", self.summary
         if text:
@@ -888,6 +943,12 @@ class DetailsScreen(Screen[None]):
     def action_pull_request(self) -> None:
         self.fleet.pull_request(self.env)
 
+    def action_update_branch(self) -> None:
+        self.fleet.update_branch(self.env)
+
+    def action_auto_update(self) -> None:
+        self.fleet.auto_update(self.env)
+
     def action_start_stop(self) -> None:
         self.fleet.start_stop(self.env)
 
@@ -903,24 +964,26 @@ class DetailsScreen(Screen[None]):
 
     def action_hand_on(self, what: str) -> None:
         """Start Claude Code on the pull request's unresolved threads, or its failed checks."""
-        if self.query_one(TabbedContent).active != PULL or self.pull is None:
+        found = self._open_pull
+        if self.query_one(TabbedContent).active != OVERVIEW or found is None:
             self.app.bell()
             return
-        asked = pr.address(self.pull) if what == "address" else pr.fix(self.pull)
+        asked = pr.address(found) if what == "address" else pr.fix(found)
         if not asked:
             nothing = "no unresolved threads" if what == "address" else "no failed checks"
-            self.app.notify(f"#{self.pull.number} has {nothing}.", severity="warning")
+            self.app.notify(f"#{found.number} has {nothing}.", severity="warning")
             return
-        title = f"{'Threads' if what == 'address' else 'Checks'} on #{self.pull.number}"
+        title = f"{'Threads' if what == 'address' else 'Checks'} on #{found.number}"
         self.start(Run(title, ((title, asked),)))
 
     def action_ignore(self) -> None:
         """Choose which of the pull request's unresolved threads to ignore."""
-        threads = self._ignorable(self.pull) if self.pull else []
-        if self.query_one(TabbedContent).active != PULL or self.pull is None:
+        found = self._open_pull
+        threads = self._ignorable(found) if found else []
+        if self.query_one(TabbedContent).active != OVERVIEW or found is None:
             self.app.bell()
         elif not threads:
-            self.app.notify(f"#{self.pull.number} has no unresolved threads.", severity="warning")
+            self.app.notify(f"#{found.number} has no unresolved threads.", severity="warning")
         else:
             self.app.push_screen(ThreadsScreen(threads), partial(self._ignore, threads))
 
@@ -934,7 +997,7 @@ class DetailsScreen(Screen[None]):
             else:
                 self._ignored.pop(thread.id, None)
         store.save_ignored(self._ignored)
-        # Its page and the list both count threads, and both want counting again.
+        # Its overview lists threads and the list counts them, and both want doing again.
         self.look_at_pull()
         self.fleet.action_reload()
 

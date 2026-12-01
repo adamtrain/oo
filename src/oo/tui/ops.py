@@ -7,6 +7,7 @@ it reports through a `Say`, which the app turns into lines in its log.
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
@@ -212,6 +213,7 @@ class NewRequest:
     branch: str = ""
     gh_hosts: bool = False
     pesterchum: bool = False
+    group: str = ""  # the group of yours it goes in, if any. Ona hears nothing of it.
 
 
 def _exec(
@@ -237,11 +239,12 @@ def _exec(
         return None
 
 
-def create(request: NewRequest, say: Say) -> Env:
+def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = None) -> Env:
     """Create an environment the way `oo new` does, and return it once it's set up.
 
     Like `oo new`, only the creating itself can fail: a step after that which doesn't work gets
-    a warning, and the rest carry on.
+    a warning, and the rest carry on. `found` hears of it as soon as it exists, which is a
+    while before it's set up.
     """
     before = {e.id for e in ona.list_envs()}
     took, output = _ona(
@@ -262,6 +265,8 @@ def create(request: NewRequest, say: Say) -> Env:
         raise Failed("Ona created it, but I can't tell which environment it is.")
     label = render.names([created])
     say.ok(f"Created {label}", f"in {render.duration(took)}")
+    if found:
+        found(created)
 
     if request.gh_hosts:
         _copy_gh_hosts(created, say)

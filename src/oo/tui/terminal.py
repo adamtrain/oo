@@ -55,8 +55,6 @@ ALTERNATE = (47, 1047, 1049)
 # The modes by which a program asks to be told about the mouse, and the one that says how.
 MOUSE = (1000, 1002, 1003)
 SGR_MOUSE = 1006
-# Seconds without a word from the command before it counts as having gone quiet.
-QUIET = 1.5
 # A program putting something on your clipboard, as OSC 52: the text is in base64.
 CLIPBOARD = re.compile(rb"\x1b\]52;[^;\x07\x1b]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)")
 CLIPBOARD_START = b"\x1b]52;"
@@ -113,6 +111,9 @@ WORDS = {
 }
 # The keys held that oo can't pass on, since a terminal has no way to say them.
 UNSAYABLE = {"super", "hyper", "meta"}
+
+# How big a terminal is taken to be until it has been on the screen to be measured.
+UNSEEN = (100, 30)
 
 # pyte's names for the 16 colours, and Rich's.
 COLORS = {
@@ -185,10 +186,9 @@ class _Screen(pyte.HistoryScreen):
     before, rather than leaving its last page behind.
     """
 
-    def __init__(self, columns: int, lines: int, answer, ring=None):
+    def __init__(self, columns: int, lines: int, answer):
         super().__init__(columns, lines, history=HISTORY, ratio=0.5)
         self._answer = answer
-        self._ring = ring
         self.mouse = False  # whether the program wants to hear about the mouse
         self.sgr = False  # and whether it wants it in the newer, roomier form
         # What was on the main page, and where the cursor was, while the other one is up.
@@ -196,10 +196,6 @@ class _Screen(pyte.HistoryScreen):
 
     def write_process_input(self, data: str) -> None:
         self._answer(data)
-
-    def bell(self, *args: Any) -> None:
-        if self._ring:
-            self._ring()
 
     def _mouse(self, modes: tuple[int, ...], on: bool) -> None:
         if any(mode in MOUSE for mode in modes):
@@ -284,13 +280,6 @@ class Terminal(Widget, can_focus=True):
     class Dismissed(Message):
         """A key was pressed after the command ended: whoever shows this can put it away."""
 
-    class Rang(Message):
-        """The command rang the bell, which is how a program says it wants you."""
-
-        def __init__(self, terminal: Terminal):
-            super().__init__()
-            self.terminal = terminal
-
     class Copied(Message):
         """The command put `text` on the clipboard."""
 
@@ -303,8 +292,7 @@ class Terminal(Widget, can_focus=True):
         super().__init__(id=id)
         self.command = command
         self.code: int | None = None  # how the command ended, once it has
-        self._vt = _Screen(80, 24, self.send, self._rang)
-        self.heard = 0.0  # when the command last printed anything, on the monotonic clock
+        self._vt = _Screen(80, 24, self.send)
         self._unfinished = b""  # the start of something for the clipboard, cut off mid-way
         self._feed = pyte.ByteStream(self._vt)
         self._vt_lock = threading.Lock()
@@ -316,12 +304,16 @@ class Terminal(Widget, can_focus=True):
     def on_mount(self) -> None:
         self.set_interval(1 / 30, self._redraw)
         self.call_after_refresh(self.start)
+        # A screen that isn't showing is never drawn, and the command shouldn't wait to be
+        # looked at: it starts anyway, at a size to be going on with.
+        self.set_timer(0.25, self.start)
 
     def start(self) -> None:
         """Start the command, on a terminal the size of this widget."""
         if self._child is not None:
             return
-        columns, lines = max(self.size.width, 2), max(self.size.height, 2)
+        columns, lines = self.size.width or UNSEEN[0], self.size.height or UNSEEN[1]
+        columns, lines = max(columns, 2), max(lines, 2)
         self._fit(lines, columns)
         ours, theirs = pty.openpty()
         fcntl.ioctl(ours, termios.TIOCSWINSZ, struct.pack("HHHH", lines, columns, 0, 0))
@@ -357,7 +349,6 @@ class Terminal(Widget, can_focus=True):
                 break  # how Linux says the other end has closed
             if not data:
                 break
-            self.heard = time.monotonic()
             self._clipboard(data)
             with self._vt_lock:
                 try:
@@ -373,9 +364,6 @@ class Terminal(Widget, can_focus=True):
             os.close(fd)
         self.post_message(self.Finished(self, self.code))
 
-    def _rang(self) -> None:
-        self.post_message(self.Rang(self))
-
     def _clipboard(self, data: bytes) -> None:
         """Pass on anything the command is putting on the clipboard, which pyte doesn't."""
         if not self._unfinished and CLIPBOARD_START not in data:
@@ -390,11 +378,6 @@ class Terminal(Widget, can_focus=True):
         start = data.rfind(CLIPBOARD_START)
         cut_off = start != -1 and not CLIPBOARD.match(data, start) and len(data) - start < 1 << 20
         self._unfinished = data[start:] if cut_off else b""
-
-    @property
-    def busy(self) -> bool:
-        """Whether the command has printed anything in the last moment or two."""
-        return self.code is None and time.monotonic() - self.heard < QUIET
 
     def links(self) -> list[str]:
         """The web addresses on the screen, top to bottom, each put back together if wrapped."""

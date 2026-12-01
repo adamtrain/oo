@@ -38,18 +38,26 @@ class KeptTab(Vertical):
             super().__init__()
             self.tab = tab
 
-    def __init__(self, env: Env, kept: str, heading: str, prompt: str = "", later: bool = False):
+    def __init__(
+        self,
+        env: Env,
+        kept: str,
+        heading: str,
+        prompt: str = "",
+        later: bool = False,
+        args: tuple[str, ...] = (),
+    ):
         super().__init__()
         self.env = env
         self.kept = kept  # tmux's name for the session, like `oo-2`
         self.heading = heading  # what its tab is called
         self.prompt = prompt
+        self.args = args  # what a new session's Claude Code is given, besides the prompt
         self.later = later
         self.terminal: Terminal | None = None
         self._reaching = False
         self._began = 0.0
         self._wanted = False  # whether the cursor was asked into it before it was there
-        self.rang = False  # whether Claude Code has rung for you since you last went in
 
     def compose(self) -> ComposeResult:
         yield Static("", classes="state")
@@ -78,7 +86,9 @@ class KeptTab(Vertical):
     def _join(self) -> None:
         if not self.is_attached:
             return
-        command = tmux.command(self.env.id, self.env.checkout, self.kept, self.heading, self.prompt)
+        command = tmux.command(
+            self.env.id, self.env.checkout, self.kept, self.heading, self.prompt, self.args
+        )
         self.terminal = Terminal(command)
         self._began = time.monotonic()
         self.query_one(".state", Static).display = False
@@ -91,11 +101,6 @@ class KeptTab(Vertical):
     def showing(self) -> bool:
         """Whether this tab is the one you're looking at."""
         return self.screen.is_current and all(node.display for node in self.ancestors_with_self)
-
-    @property
-    def busy(self) -> bool:
-        """Whether Claude Code has drawn anything in the last moment or two."""
-        return self.terminal is not None and self.terminal.busy
 
     def attend(self) -> None:
         """Put the cursor in the session, connecting to it first if that hasn't happened yet."""

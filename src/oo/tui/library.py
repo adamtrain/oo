@@ -1,8 +1,12 @@
-"""Your library: pick a prompt or a task, fill in its blanks, and send it somewhere."""
+"""Your library: pick a prompt or a swarm, fill in its blanks, and send it somewhere.
+
+It's also where they're written: a new one, a change to one, a copy of one, or one deleted.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import contextlib
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
@@ -12,16 +16,28 @@ from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import ModalScreen
-from textual.widgets import Button, Input, Label, OptionList, Static
+from textual.widgets import Button, Input, Label, OptionList, Select, Static
 from textual.widgets.option_list import Option
 
-from .. import render
-from ..prompts import BLANK, PROMPTS_VAR, Prompt, Run
+from .. import prompts, render
+from ..prompts import (
+    BACKGROUND,
+    BLANK,
+    COPY,
+    DESKTOP,
+    MODEL,
+    MODELS,
+    RUN,
+    Draft,
+    Prompt,
+    Run,
+    Unusable,
+)
 from . import footer
+from .modals import ConfirmScreen
+from .writing import PromptScreen, SwarmScreen, described, tilde
 
-# Where something from the library can be sent: your clipboard, a new session in the Claude
-# desktop app, Claude Code itself in the environment, or, for a task, agents run by oo.
-COPY, DESKTOP, RUN, AGENTS = "copy", "desktop", "run", "agents"
+__all__ = ["BACKGROUND", "COPY", "DESKTOP", "RUN", "Chosen", "FillScreen", "LibraryScreen"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -30,13 +46,6 @@ class Chosen:
 
     run: Run
     where: str
-
-
-def _tilde(path: Path) -> str:
-    try:
-        return f"~/{path.relative_to(Path.home())}"
-    except ValueError:
-        return str(path)
 
 
 def marked(body: str) -> Text:
@@ -48,12 +57,20 @@ def marked(body: str) -> Text:
 
 
 class LibraryScreen(ModalScreen[Chosen | None]):
-    """The prompts and tasks in your folder, narrowed down as you type."""
+    """Your prompts and your swarms, each in a list of their own, narrowed down as you type.
+
+    Typing is for narrowing them down, so what's done to them is on keys with ctrl held.
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", "Close"),
         Binding("down", "move(1)", show=False),
         Binding("up", "move(-1)", show=False),
+        Binding("ctrl+n", "new", show=False, priority=True),
+        Binding("ctrl+g", "new(True)", show=False, priority=True),
+        Binding("ctrl+e", "edit", show=False, priority=True),
+        Binding("ctrl+y", "copy", show=False, priority=True),
+        Binding("ctrl+d", "delete", show=False, priority=True),
     ]
     AUTO_FOCUS = "#filter"
 
@@ -69,56 +86,112 @@ class LibraryScreen(ModalScreen[Chosen | None]):
         with Vertical(classes="box wide"):
             target = f" · for {self.where}" if self.where else ""
             yield Label(f"Library{target}", classes="title", markup=False)
-            if not self.found:
+            with Vertical(id="none"):
+                yield Static("Your library is empty", classes="headline")
                 yield Static(
-                    "Nothing there yet. Put .md or .txt files in that folder, one prompt in each. "
-                    "Write {{name}} wherever you'd fill something in each time, or "
-                    "{{name=usual value}} to start it off.\n\n"
-                    "A file with a '## agent: name' heading over each of several prompts is a "
-                    "task: every agent gets a Claude Code session of its own, all at once. End "
-                    "it with '## then' and what to make of their answers, to have one more "
-                    "session do that.\n\n"
-                    f"Set ${PROMPTS_VAR} to keep them somewhere else.",
-                    id="empty",
+                    "A prompt is something to ask Claude, with blanks to fill in each time "
+                    "you use it. A swarm is several agents on one job at once, each with "
+                    "its own part of it.",
                     markup=False,
                 )
-                return
+                with Horizontal(classes="buttons"):
+                    yield Button("New prompt", variant="primary", id="new-prompt")
+                    yield Button("New swarm", id="new-swarm")
+                    yield Button("Add a few to start from", id="starters")
             yield Input(placeholder="Type to narrow them down", id="filter", compact=True)
             with Horizontal(id="shelves"):
                 yield OptionList(id="names")
                 with VerticalScroll(id="preview"):
+                    yield Static("", id="facts")
                     yield Static("", id="body")
-            yield Static(Text(f"Kept in {_tilde(self.folder)}"), classes="note")
-            yield Static(
-                footer.line([("↑↓", "choose"), ("enter", "use it"), ("esc", "close")]),
-                classes="keys",
-            )
+            yield Static(Text(f"Kept in {tilde(self.folder)}"), classes="note")
+            yield Static("", classes="keys")
 
     def on_mount(self) -> None:
-        if self.found:
-            self._list("")
+        self._shelve()
 
-    def _list(self, typed: str) -> None:
-        """Show the prompts that have every word of `typed` somewhere in them."""
+    def on_resize(self) -> None:
+        self._keys()
+
+    def _shelve(self, at: str = "", row: int = 0) -> None:
+        """Show what's in the library now.
+
+        The cursor goes to the one called `at`, shown whatever has been typed, or else to
+        the one nearest `row`.
+        """
+        self.query_one("#none").display = not self.found
+        typed = self.query_one("#filter", Input)
+        typed.display = self.query_one("#shelves").display = bool(self.found)
+        if at not in [prompt.name for prompt in self._matching(typed.value)]:
+            # Whatever was typed would hide it, or there's nothing left to narrow down.
+            with typed.prevent(Input.Changed):
+                typed.value = "" if at or not self.found else typed.value
+        self._list(typed.value, at, row)
+        (typed if self.found else self.query_one("#new-prompt")).focus()
+
+    def _matching(self, typed: str) -> list[Prompt]:
+        """The prompts and swarms that have every word of `typed` somewhere in them."""
         words = typed.lower().split()
+        return [
+            prompt
+            for prompt in self.found
+            if all(
+                word in f"{prompt.name} {prompt.title} {prompt.description}".lower()
+                for word in words
+            )
+        ]
+
+    def _list(self, typed: str, at: str = "", row: int = 0) -> None:
+        """List what matches what's `typed`: prompts, then swarms, each under its heading.
+
+        The cursor goes to the one called `at`, or else to the one nearest `row`.
+        """
         names = self.query_one("#names", OptionList)
         names.clear_options()
-        for prompt in self.found:
-            about = f"{prompt.name} {prompt.title} {prompt.description}".lower()
-            if all(word in about for word in words):
-                label = Text(prompt.title)
+        matching = self._matching(typed)
+        swarms = [prompt for prompt in matching if prompt.agents]
+        for heading, group in (
+            ("Prompts", [p for p in matching if not p.agents]),
+            ("Swarms", swarms),
+        ):
+            if not group:
+                continue
+            names.add_option(Option(Text(heading, style=f"bold {render.ACCENT}"), disabled=True))
+            for prompt in group:
+                label = Text(f"  {prompt.title}", no_wrap=True, overflow="ellipsis")
                 if prompt.agents:
                     label.append(f"  {prompt.count} agents", style=render.ACCENT)
                 if prompt.description:
                     label.append(f"  {prompt.description}", style=render.FAINT)
                 names.add_option(Option(label, id=prompt.name))
-        if names.option_count:
-            names.highlighted = 0
+        if matching:
+            # The headings can't be chosen, so the cursor goes to the nearest thing that can.
+            listed = [names.get_option_at_index(i).id for i in range(names.option_count)]
+            real = [i for i, name in enumerate(listed) if name is not None]
+            names.highlighted = (
+                listed.index(at) if at in listed else min(real, key=lambda i: abs(i - row))
+            )
         else:
-            nothing = Text(f'Nothing in {_tilde(self.folder)} matches "{typed}".', render.FAINT)
+            nothing = Text(f'Nothing in {tilde(self.folder)} matches "{typed}".', render.FAINT)
+            self.query_one("#facts", Static).update("")
             self.query_one("#body", Static).update(nothing)
+        self._keys()
+
+    def _keys(self) -> None:
+        """Name the keys that do something now: one line for what's under the cursor, if
+        anything is, and one for the library."""
+        width = min(self.size.width * 95 // 100, 110) - 6
+        its = [("enter", "use it"), ("ctrl+e", "change it"), ("ctrl+y", "copy it")]
+        its += [("ctrl+d", "delete it")]
+        always = [("ctrl+n", "new prompt"), ("ctrl+g", "new swarm"), ("esc", "close")]
+        lines = [footer.line(its, width)] if self._highlighted() else []
+        self.query_one(".keys", Static).update(
+            Text("\n").join([*lines, footer.line(always, width)])
+        )
 
     def _highlighted(self) -> Prompt | None:
+        if not self.found:
+            return None
         option = self.query_one("#names", OptionList).highlighted_option
         return next((p for p in self.found if option and p.name == option.id), None)
 
@@ -129,7 +202,10 @@ class LibraryScreen(ModalScreen[Chosen | None]):
     @on(OptionList.OptionHighlighted)
     def _preview(self) -> None:
         if prompt := self._highlighted():
+            facts = Text(f"{prompt.path.relative_to(self.folder)}\n", style=render.FAINT)
+            self.query_one("#facts", Static).update(facts.append_text(described(prompt)))
             self.query_one("#body", Static).update(marked(prompt.body))
+        self._keys()
 
     def action_move(self, by: int) -> None:
         if self.found:
@@ -146,12 +222,91 @@ class LibraryScreen(ModalScreen[Chosen | None]):
         if chosen:
             self.dismiss(chosen)
 
+    # Writing them.
+
+    def _write(self, draft: Draft, swarm: bool, was: Path | None = None, heading: str = "") -> None:
+        screen = (SwarmScreen if swarm else PromptScreen)(self.folder, draft, was, heading)
+        self.app.push_screen(screen, self._written)
+
+    def _written(self, saved: Prompt | None) -> None:
+        if saved:
+            self.found = prompts.library(self.folder)
+            self._shelve(saved.name)
+
+    @on(Button.Pressed, "#new-prompt")
+    def _new_prompt(self) -> None:
+        self.action_new()
+
+    @on(Button.Pressed, "#new-swarm")
+    def _new_swarm(self) -> None:
+        self.action_new(True)
+
+    def action_new(self, swarm: bool = False) -> None:
+        self._write(Draft(), swarm)
+
+    @on(Button.Pressed, "#starters")
+    def _starters(self) -> None:
+        """Put a few in the library to start from, leaving alone any that are there."""
+        for draft in prompts.starters():
+            with contextlib.suppress(Unusable):
+                prompts.save(draft, self.folder)
+        self.found = prompts.library(self.folder)
+        self._shelve()
+
+    def action_edit(self) -> None:
+        if prompt := self._highlighted():
+            heading = f"Changing {prompt.title}"
+            self._write(Draft.of(prompt), bool(prompt.agents), prompt.path, heading)
+        else:
+            self.app.bell()
+
+    def action_copy(self) -> None:
+        """Start a new one from the one under the cursor, under a name that's free."""
+        if prompt := self._highlighted():
+            draft = Draft.of(prompt)
+            name = prompts.spare(draft.name, {each.name for each in self.found})
+            heading = f"A copy of {prompt.title}"
+            self._write(replace(draft, name=name), bool(prompt.agents), heading=heading)
+        else:
+            self.app.bell()
+
+    def action_delete(self) -> None:
+        prompt = self._highlighted()
+        if prompt is None:
+            self.app.bell()
+            return
+        row = self.query_one("#names", OptionList).highlighted or 0
+
+        def answered(yes: bool | None) -> None:
+            if not yes:
+                return
+            try:
+                prompts.remove(prompt, self.folder)
+            except Unusable as e:
+                self.app.notify(str(e), severity="error", markup=False)
+                return
+            self.found = prompts.library(self.folder)
+            self._shelve(row=row)
+
+        self.app.push_screen(
+            ConfirmScreen(
+                f"Delete {prompt.title} from your library?",
+                f"Its file, {prompt.path.relative_to(self.folder)}, goes for good.",
+                yes="Delete",
+            ),
+            answered,
+        )
+
     def action_cancel(self) -> None:
         self.dismiss(None)
 
 
 class FillScreen(ModalScreen[Chosen | None]):
-    """One prompt or task: its blanks to fill in, how it reads, and where to send it."""
+    """One prompt or swarm: its blanks to fill in, how it reads, and where to send it.
+
+    Where it's usually sent comes first, and the model that usually runs it is there to
+    change for this once.
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Back")]
     AUTO_FOCUS = ".blank"
@@ -176,35 +331,66 @@ class FillScreen(ModalScreen[Chosen | None]):
                     )
             with VerticalScroll(id="preview"):
                 yield Static("", id="body")
+            if self.where:
+                with Horizontal(classes="row", id="given"):
+                    yield Label("Model", classes="name")
+                    yield Select[str](
+                        [(model.title(), model) for model in MODELS],
+                        value=self.prompt.model or MODEL,
+                        allow_blank=False,
+                        id="model",
+                        compact=True,
+                    )
+            if self.where and self.prompt.args:
+                # Only something that has more arguments for Claude Code shows them.
+                with Horizontal(classes="row"):
+                    yield Label("Arguments", classes="name")
+                    yield Input(value=self.prompt.args, id="args", compact=True)
+            yield Static("", id="problem")
             with Horizontal(classes="buttons"):
-                if self.where and self.prompt.agents:
-                    # A task can be run three ways. oo's own agents get a tab each, and oo
-                    # gathers what they say. Or one session of Claude Code is asked to run
-                    # them as its subagents: here, or in the Claude app.
-                    yield Button(f"Run {self.prompt.count} agents", variant="primary", id=AGENTS)
-                    yield Button("One Claude Code session", id=RUN)
-                    yield Button("Type into Claude app", id=DESKTOP)
-                elif self.where:
-                    yield Button("Run in environment", variant="primary", id=RUN)
-                    yield Button("Type into Claude app", id=DESKTOP)
-                yield Button("Copy", id=COPY, variant="default" if self.where else "primary")
+                usual = self.prompt.goes(bool(self.where))
+                # Where it's usually sent is first, so that's where the cursor starts.
+                for where, label in sorted(self._offered(), key=lambda offer: offer[0] != usual):
+                    kind = "primary" if where == usual else "default"
+                    yield Button(label, variant=kind, id=where)
             if self.where:
                 yield Static(Text(f"For {self.where}"), classes="note")
             yield Static(footer.line([("tab", "next field"), ("esc", "back")]), classes="keys")
+
+    def _offered(self) -> list[tuple[str, str]]:
+        """Where it can be sent, and what the button for each says."""
+        if not self.where:
+            return [(COPY, "Copy")]
+        # oo can run it in the background, and keep what comes of it. Or it can go to a
+        # session of Claude Code, here or in the Claude app: a swarm as instructions to
+        # run its agents as subagents.
+        count = self.prompt.count
+        return [
+            (
+                BACKGROUND,
+                f"Run {count} agents in background" if self.prompt.agents else "Run in background",
+            ),
+            (RUN, "One Claude Code session" if self.prompt.agents else "Claude Code session"),
+            (DESKTOP, "Type into Claude app"),
+            (COPY, "Copy"),
+        ]
 
     def on_mount(self) -> None:
         self._show()
         if not self.prompt.blanks:
             self.query(Button).first().focus()
 
-    def filled(self) -> Run:
+    def filled(self, args: str | None = None, model: str | None = None) -> Run:
+        """It with its blanks filled in, for `model` to run with `args`, or with its own."""
         blanks = self.prompt.blanks
         fields = self.query(".blank").results(Input)
-        return self.prompt.run({b.name: f.value for b, f in zip(blanks, fields, strict=True)})
+        values = {b.name: f.value for b, f in zip(blanks, fields, strict=True)}
+        return self.prompt.run(values, args, model)
 
     @on(Input.Changed)
     def _show(self) -> None:
-        self.query_one("#body", Static).update(Text(self.filled().text))
+        self.query_one("#body", Static).update(Text(self.filled("").text))
+        self.query_one("#problem", Static).update("")
 
     @on(Input.Submitted)
     def _next(self) -> None:
@@ -212,7 +398,14 @@ class FillScreen(ModalScreen[Chosen | None]):
 
     @on(Button.Pressed)
     def _send(self, event: Button.Pressed) -> None:
-        self.dismiss(Chosen(self.filled(), event.button.id or COPY))
+        given = next((field.value for field in self.query("#args").results(Input)), None)
+        model = next((str(select.value) for select in self.query("#model").results(Select)), None)
+        try:
+            run = self.filled(given, model)
+        except Unusable as e:
+            self.query_one("#problem", Static).update(str(e))
+            return
+        self.dismiss(Chosen(run, event.button.id or COPY))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

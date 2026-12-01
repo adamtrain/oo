@@ -1,22 +1,22 @@
-"""How a pull request reads in oo: a few words in the list, and a page in the details."""
+"""How a pull request reads in oo: a few words in the list, and its threads in the details."""
 
 from __future__ import annotations
 
+import re
 from datetime import datetime
 
+from rich.console import Group, RenderableType
+from rich.padding import Padding
 from rich.text import Text
 
 from .. import render
-from ..github import STALE, Check, Detail, PullRequest, Remark
+from ..github import STALE, Detail, PullRequest, Remark
 from . import links
 
-# How many lines of what someone wrote to show, and how long each can be.
+# How many lines of what started a thread to show before it's opened, and how long each can be.
 LINES, WIDTH = 6, 160
-MARKS = {
-    "failed": ("✕", render.ERROR),
-    "running": ("»", render.AMBER),
-    "passed": ("✓", render.GREEN),
-}
+# How far in what was said sits, under who said it, and how far in each reply's author does.
+SAID, REPLY = (0, 0, 0, 4), (0, 0, 0, 2)
 
 
 def number(pr: PullRequest) -> Text:
@@ -33,24 +33,34 @@ def queued(place: int, of: int = 0) -> str:
     return f"queued {place} of {of}" if of >= place else f"queued {place}"
 
 
-def checks(pr: PullRequest) -> Text:
+def checks(pr: PullRequest, manual: bool = False) -> Text:
     """How the checks its merge waits on stand: `✕ 2` with how many have failed, `» running`
     or `✓`.
 
     One in the merge queue says where it is in that instead, like `queued 3`: its checks
     are the queue's business by then. How long the queue is goes for every pull request in
     it, so that's said once, by the list, and not here.
+
+    `manual` is one you've left out of the updates oo makes to branches itself, which is
+    said after, like `✕ 2 · manual`: if its checks fail, having them run again is up to you.
     """
     found = pr.checks
     if pr.open and pr.queued is not None:
         return Text(queued(pr.queued), style=render.GREEN)
-    if not pr.open or found is None or not found.total:
+    if not pr.open:
         return Text("")
-    if found.state == "failing":
-        return Text(f"✕ {found.failed}", style=render.ERROR)
-    if found.state == "running":
-        return Text("» running", style=render.AMBER)
-    return Text("✓", style=render.GREEN)
+    if found is None or not found.total:
+        cell = Text("")
+    elif found.state == "failing":
+        cell = Text(f"✕ {found.failed}", style=render.ERROR)
+    elif found.state == "running":
+        cell = Text("» running", style=render.AMBER)
+    else:
+        cell = Text("✓", style=render.GREEN)
+    if manual:
+        cell.append(" · " if cell.plain else "", style=render.FAINT)
+        cell.append("manual", style=render.FAINT)
+    return cell
 
 
 def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
@@ -60,8 +70,10 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
 
     It's how things stand, not a tally: one approval of the work as it is makes it
     `approved`, and nobody is counted who's still to answer. An approval from before work
-    was last pushed is a `stale approval`, never an approval. Unresolved threads are
-    counted quietly, unless `threads_block` says they hold it up.
+    was last pushed is a `stale approval`, never an approval. Someone who asked for changes
+    and has since been asked to review again is one more still to answer: `changes` names
+    only those whose request stands. Unresolved threads are counted quietly, unless
+    `threads_block` says they hold it up.
     """
     found = pr.reviews
     if pr.open and pr.queued is not None:
@@ -86,156 +98,68 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     return cell
 
 
-def merging(detail: Detail, threads_block: bool = False) -> Text:
-    """Whether it can merge, and if not, what's in the way.
+def standing(pr: PullRequest) -> str:
+    """How it stands, in a word or two: like `open ✕` with how its checks came out, or
+    `queued 3 of 22` in the merge queue."""
+    if pr.open and pr.queued is not None:
+        return queued(pr.queued, pr.queue)
+    marks = {"failing": " ✕", "running": " »", "passing": " ✓"}
+    return pr.state + (marks.get(pr.checks.state, "") if pr.checks and pr.open else "")
 
-    Unresolved threads are only in the way with `threads_block`: GitHub merges with them open.
-    """
-    if detail.state in ("merged", "closed"):
-        return Text(f"It's {detail.state}.", style=render.FAINT)
-    if detail.queued is not None:
-        place = queued(detail.queued, detail.queue).removeprefix("queued ")
-        return Text(f"In the merge queue: {place}.", style=f"bold {render.GREEN}")
-    tally = detail.tally
-    asked = [reviewer.name for reviewer in detail.reviewers if reviewer.state == "asked"]
-    changes = [r.name for r in detail.reviewers if r.state == "changes requested"]
-    stale = [r.name for r in detail.reviewers if r.state == STALE]
-    approved = any(r.state == "approved" for r in detail.reviewers)
-    threads = len(detail.unresolved) if threads_block else 0
-    waits = [
-        "it's a draft" if detail.state == "draft" else "",
-        "it conflicts with its base" if detail.conflicts else "",
-        f"{tally.failed} check{'s' if tally.failed != 1 else ''} failed" if tally.failed else "",
-        f"{tally.running} check{'s are' if tally.running != 1 else ' is'} still running"
-        if tally.running
-        else "",
-        f"{' and '.join(changes)} asked for changes" if changes else "",
-        f"{' and '.join(stale)} approved it before the latest work was pushed"
-        if stale and not approved
-        else "",
-        f"a review is needed from {', '.join(asked)}"
-        if asked and detail.state != "approved"
-        else "",
-        f"{threads} thread{'s are' if threads != 1 else ' is'} unresolved" if threads else "",
-        "its base has moved on" if detail.behind else "",
+
+def _by(remark: Remark, now: datetime) -> Text:
+    """Who said it, when, and for a thread where, how many have replied, and how many of
+    its comments are new to you."""
+    replies = f"{remark.replies} repl{'y' if remark.replies == 1 else 'ies'}"
+    about = [
+        (remark.author, "bold"),
+        (render.ago(remark.when, now) if remark.when else "", render.FAINT),
+        (remark.where, render.FAINT),
+        (replies if remark.replies else "", render.FAINT),
+        (f"{remark.new} new" if remark.new else "", render.AMBER),
     ]
-    waits = [wait for wait in waits if wait]
-    if not waits and detail.blocked:
-        waits = ["GitHub won't merge it yet"]
-    if waits:
-        return Text.assemble(("Not ready to merge: ", "bold"), "; ".join(waits) + ".")
-    extra = " Auto-merge is on." if detail.auto_merge else ""
-    return Text(f"Ready to merge.{extra}", style=f"bold {render.GREEN}")
-
-
-def _check(check: Check) -> Text:
-    mark, look = MARKS.get(check.state, ("·", render.FAINT))
-    return Text.assemble(
-        (f"  {mark} ", look), (check.name, links.to(check.url, "underline") if check.url else "")
-    )
-
-
-def _said(remark: Remark, now: datetime) -> list[Text]:
-    """One thing someone said: who, when and where, then the start of what they wrote."""
-    about = [(remark.author, "bold"), (render.ago(remark.when, now), render.FAINT)]
-    if remark.kind == "review":
-        about.append((remark.said, render.FAINT))
-    if remark.kind == "thread":
-        about.append((remark.where, render.FAINT))
-        about.append(
-            ("resolved", render.FAINT)
-            if remark.resolved
-            else ("ignored", render.FAINT)
-            if remark.ignored
-            else ("unresolved", render.AMBER)
-        )
-        if remark.replies:
-            replies = f"{remark.replies} repl{'y' if remark.replies == 1 else 'ies'}"
-            about.append((replies, render.FAINT))
-    head = Text("  ")
+    head = Text()
     for i, (part, look) in enumerate(part for part in about if part[0]):
         head.append(" · " if i else "", style=render.FAINT)
         head.append(part, style=look)
-    if remark.bot:
-        # What programs write runs long, and is theirs to read on GitHub.
-        return [head.append("  (written by a bot)", style=render.FAINT)]
-    written = [line.rstrip() for line in remark.body.strip().splitlines() if line.strip()]
+    return head
+
+
+def _start(body: str) -> Text:
+    """The first few lines of what someone wrote, each cut short if it runs long."""
+    written = [line.rstrip() for line in body.strip().splitlines() if line.strip()]
     lines = [
-        Text("    ").append_text(links.linked(f"{line[:WIDTH]}{'…' if len(line) > WIDTH else ''}"))
+        links.linked(f"{line[:WIDTH]}{'…' if len(line) > WIDTH else ''}")
         for line in written[:LINES]
     ]
     if len(written) > LINES:
-        lines.append(Text(f"    and {len(written) - LINES} more lines", style=render.FAINT))
-    return [head, *lines]
-
-
-def page(detail: Detail, now: datetime, threads_block: bool = False) -> Text:
-    """A pull request, top to bottom: what it is, whether it can merge, its checks, who's
-    reviewing it, and everything that's been said, with what's unresolved first.
-
-    A thread you've ignored goes with the rest of what's been said, not with the unresolved.
-    """
-    size = f"+{detail.additions} -{detail.deletions} in {detail.files} file"
-    size += "" if detail.files == 1 else "s"
-    about = [detail.state, f"into {detail.base}" if detail.base else "", size]
-    about.append(f"updated {render.ago(detail.updated, now)}" if detail.updated else "")
-    number = links.to(detail.url, render.FAINT) if detail.url else render.FAINT
-    lines = [
-        Text.assemble(
-            (f"#{detail.number}", number),
-            " ",
-            (detail.title, "bold"),
-        ),
-        Text(" · ".join(part for part in about if part), style=render.FAINT),
-        Text(""),
-        merging(detail, threads_block),
-    ]
-
-    # Once it's in the merge queue its checks are the queue's to worry about, not yours.
-    if detail.queued is None:
-        tally = detail.tally
-        counted = [
-            f"{tally.failed} failed" if tally.failed else "",
-            f"{tally.running} running" if tally.running else "",
-            f"{tally.passed} passed" if tally.passed else "",
-            f"{tally.skipped} skipped" if tally.skipped else "",
-        ]
-        lines += [Text(""), Text.assemble(("Checks", f"bold {render.ACCENT}"), "  ")]
-        lines[-1].append(" · ".join(c for c in counted if c) or "none", style=render.FAINT)
-        # The ones that passed or were skipped are only counted: there can be dozens.
-        lines += [_check(check) for check in detail.checks if check.state in ("failed", "running")]
-
-    lines += [Text(""), Text("Reviewers", style=f"bold {render.ACCENT}")]
-    looks = {"approved": render.GREEN, STALE: render.AMBER, "changes requested": render.AMBER}
-    for reviewer in detail.reviewers:
-        when = f"  {render.ago(reviewer.when, now)}" if reviewer.when else ""
-        lines.append(
-            Text.assemble(
-                f"  {reviewer.name}  ",
-                (reviewer.state, looks.get(reviewer.state, render.FAINT)),
-                (when, render.FAINT),
-            )
-        )
-    if not detail.reviewers:
-        lines.append(Text("  nobody yet", style=render.FAINT))
-
-    open_threads = detail.unresolved
-    rest = [r for r in detail.remarks if r not in open_threads]
-    if open_threads:
-        look = render.AMBER if threads_block else render.ACCENT
-        lines += [
-            Text(""),
-            Text(f"Unresolved threads  {len(open_threads)}", style=f"bold {look}"),
-        ]
-        for remark in open_threads:
-            lines += _said(remark, now)
-    lines += [Text(""), Text.assemble(("Conversation", f"bold {render.ACCENT}"), "  ")]
-    lines[-1].append(
-        f"{len(rest)} said, oldest first" if rest else "nothing yet", style=render.FAINT
-    )
-    for remark in rest:
-        lines += _said(remark, now)
+        lines.append(Text(f"and {len(written) - LINES} more lines", style=render.FAINT))
     return Text("\n").join(lines)
+
+
+def _whole(body: str) -> Text:
+    """All of what someone wrote, with the gaps between its paragraphs kept to a line."""
+    return links.linked(re.sub(r"\n\s*\n", "\n\n", body.strip()))
+
+
+def thread(remark: Remark, now: datetime, full: bool = False) -> RenderableType:
+    """A review thread: who started it, when and where, then the start of what they wrote.
+
+    In `full` it's all of what they wrote, and everything said in reply.
+    """
+    head = Text("▾ " if full else "▸ ", style=render.FAINT).append_text(_by(remark, now))
+    if not full:
+        if remark.bot:
+            # What programs write runs long, so it's only there once the thread is opened.
+            return head.append("  (written by a bot)", style=render.FAINT)
+        return Group(head, Padding(_start(remark.body), SAID)) if remark.body.strip() else head
+    parts: list[RenderableType] = [head, Padding(_whole(remark.body), SAID)]
+    for reply in remark.follows:
+        parts += [Text(""), Padding(_by(reply, now), REPLY), Padding(_whole(reply.body), SAID)]
+    if (unread := remark.replies - len(remark.follows)) > 0:
+        more = f"and {unread} more repl{'y' if unread == 1 else 'ies'}, on GitHub"
+        parts += [Text(""), Padding(Text(more, style=render.FAINT), REPLY)]
+    return Group(*parts)
 
 
 def address(detail: Detail) -> str:

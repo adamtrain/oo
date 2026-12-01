@@ -11,10 +11,15 @@ from .github import BranchStatus, PullRequest
 # How long a running environment can go with nothing happening in it before it's flagged.
 IDLE_AFTER = timedelta(hours=1)
 
+# What a pull request's unresolved review threads are to you. They're only counted, or the
+# comments in them that are new to you are flagged, or they hold it up until they're resolved.
+COUNT, NEW, BLOCK = "count", "new", "block"
+THREADS = (COUNT, NEW, BLOCK)
+
 
 @dataclass(frozen=True, slots=True)
 class Flag:
-    kind: str  # idle, merged, unpushed, ci, changes, threads, conflicts or ready
+    kind: str  # idle, merged, unpushed, ci, changes, comments, threads, conflicts or ready
     short: str  # for the list, e.g. `idle 3h`
     detail: str  # a sentence saying what's up
     good: bool = False  # whether it's good news, like a pull request that's ready to merge
@@ -42,11 +47,11 @@ def flags(
     env: Env,
     status: BranchStatus | None,
     now: datetime | None = None,
-    threads_block: bool = False,
+    threads: str = NEW,
 ) -> list[Flag]:
     """What's worth knowing about `env` that its row in the list doesn't already shout.
 
-    Unresolved review threads on its pull request only come into it with `threads_block`.
+    `threads` is what its pull request's unresolved review threads are to you.
     """
     found = []
     work = unpushed(env, status)
@@ -79,15 +84,21 @@ def flags(
         )
     elif env.phase == "stopped" and work:
         found.append(Flag("unpushed", "not pushed", f"Stopped with {work}, not yet pushed."))
-    return found + (review(pr, threads_block) if pr is not None else [])
+    return found + (review(pr, threads) if pr is not None else [])
 
 
-def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
+def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
     """What an open pull request wants of you, going by its checks and reviews.
 
-    Unresolved review threads don't stop GitHub merging it, so they aren't flagged, and
-    don't keep it from being ready, unless `threads_block` says to treat them as if they did.
+    Unresolved review threads don't stop GitHub merging it, so they never keep it from being
+    ready unless `threads` is BLOCK, which flags them as if they did. As NEW, what's flagged
+    is the comments in them that are new to you: someone else's, made since you last said
+    anything on the pull request, with no reaction of yours. So are the ones under the pull
+    request that people wrote. As COUNT, nothing is.
     An approval gone stale isn't flagged either: the Review column says so, and that's enough.
+
+    A request for changes is flagged for as long as it stands, which is until whoever made
+    it is asked to review again.
 
     A draft's failing checks aren't flagged: it's a draft because it isn't finished. And
     nothing at all is said of one in the merge queue: it's on its way, and wants nothing of
@@ -108,7 +119,19 @@ def review(pr: PullRequest, threads_block: bool = False) -> list[Flag]:
     if reviews and reviews.changes:
         who = " and ".join(reviews.changes)
         found.append(Flag("changes", "changes asked", f"{who} asked for changes on #{pr.number}."))
-    held = threads_block and reviews is not None and reviews.threads > 0
+    if reviews and (count := reviews.new + reviews.under) and threads == NEW:
+        comments = "1 comment is" if count == 1 else f"{count} comments are"
+        since = "since you last said anything there"
+        if not reviews.under:
+            where = f"in review threads on #{pr.number}, {since}."
+        elif not reviews.new:
+            where = f"under #{pr.number}, {since}."
+        else:
+            both = f"{reviews.new} in review threads and {reviews.under} under it"
+            where = f"on #{pr.number}, {since}: {both}."
+        short = f"{count} new comment{'' if count == 1 else 's'}"
+        found.append(Flag("comments", short, f"{comments} new {where}"))
+    held = threads == BLOCK and reviews is not None and reviews.threads > 0
     if reviews and held:
         count = reviews.threads
         threads = "1 review thread is" if count == 1 else f"{count} review threads are"

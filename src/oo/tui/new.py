@@ -8,6 +8,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from typing import ClassVar
 
+from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
@@ -36,8 +37,11 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
     # The project and class are usually right already, so start where there's something to type.
     AUTO_FOCUS = "#name"
 
-    def __init__(self) -> None:
+    def __init__(self, groups: list[str] | None = None, group: str | None = None) -> None:
         super().__init__()
+        self.groups = groups or []  # the groups of yours it could go in
+        # The one it starts on: where the cursor was when you asked for it.
+        self.group = group if group in self.groups else None
         self.envs: list[Env] = []
         self.env_classes: list[EnvClass] = []
         self.projects: dict[str, Project] = {}
@@ -67,6 +71,16 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                     placeholder=f"optional: one on GitHub, or a new one like {prefix}fde-123",
                     compact=True,
                 )
+            if self.groups:  # with none to choose from, there's nothing to ask
+                with Horizontal(classes="row"):
+                    yield Label("Group", classes="name")
+                    yield Select[str](
+                        [("No group", ""), *((Text(name), name) for name in self.groups)],
+                        value=self.group or "",
+                        allow_blank=False,
+                        id="group",
+                        compact=True,
+                    )
             yield Checkbox(
                 "Copy my GitHub CLI logins into it",
                 value=ops.flag_set(GH_HOSTS_VAR),
@@ -169,6 +183,7 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                 branch=branch,
                 gh_hosts=self.query_one("#gh-hosts", Checkbox).value,
                 pesterchum=self.query_one("#pesterchum", Checkbox).value,
+                group=next((str(s.value) for s in self.query("#group").results(Select)), ""),
             )
         )
 

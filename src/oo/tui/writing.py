@@ -1,0 +1,492 @@
+"""Writing a prompt or a swarm for your library, or changing one that's there.
+
+A prompt is its words. A swarm is put together from its parts: the job, the agents and what
+each is for, and what to make of their answers.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from dataclasses import replace
+from pathlib import Path
+from typing import Any, ClassVar
+
+from rich.text import Text
+from textual import on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical
+from textual.screen import ModalScreen
+from textual.widget import Widget
+from textual.widgets import Button, Input, Label, OptionList, Select, Static, TextArea
+from textual.widgets.option_list import Option
+from textual.widgets.text_area import Selection
+
+from .. import prompts, render
+from ..prompts import (
+    BACKGROUND,
+    COPY,
+    DESKTOP,
+    KNOWN,
+    MAX_COPIES,
+    MODEL,
+    MODELS,
+    RUN,
+    Agent,
+    Draft,
+    Prompt,
+    Unusable,
+)
+from . import footer
+from .modals import ConfirmScreen
+
+# Where something can be sent, as the choice reads for a prompt, and for a swarm.
+WHERE = {
+    BACKGROUND: (
+        "The background: oo runs it, and keeps what it says",
+        "The background: oo runs every agent, and keeps what they say",
+    ),
+    RUN: (
+        "A Claude Code session in the environment",
+        "One Claude Code session, which runs them as its subagents",
+    ),
+    DESKTOP: (
+        "The Claude app, typed in for you to send",
+        "The Claude app, as one prompt that sets the swarm out",
+    ),
+    COPY: ("Your clipboard", "Your clipboard"),
+}
+# And in a few words, as it's said of one that's there.
+SENT = {
+    BACKGROUND: "the background",
+    RUN: "a Claude Code session",
+    DESKTOP: "the Claude app",
+    COPY: "your clipboard",
+}
+# What a new blank is called until you type over it.
+NAME = "name"
+
+
+def tilde(path: Path) -> str:
+    try:
+        return f"~/{path.relative_to(Path.home())}"
+    except ValueError:
+        return str(path)
+
+
+def described(prompt: Prompt, settings: bool = True) -> Text:
+    """What oo makes of a prompt or swarm: its agents, and its blanks.
+
+    With `settings`, where it's sent and what runs it are said too.
+    """
+    said = Text()
+    if prompt.agents:
+        agents = "1 agent" if prompt.count == 1 else f"{prompt.count} agents"
+        said.append(f"A swarm of {agents}", style="bold")
+        names = (a.name if a.copies == 1 else f"{a.name} x{a.copies}" for a in prompt.agents)
+        said.append(f": {', '.join(names)}.")
+        if prompt.then:
+            said.append(" Then one more session is given their answers.")
+        else:
+            said.append(" Their answers go in a report.")
+    else:
+        said.append("A prompt", style="bold")
+        said.append(".")
+    if blanks := prompt.blanks:
+        said.append(" Blanks: ")
+        for i, blank in enumerate(blanks):
+            said.append(", " if i else "")
+            said.append(blank.name, style=render.ACCENT)
+            said.append(f"={blank.default}" if blank.default else "")
+        said.append(".")
+        if known := [b.name for b in blanks if b.name in KNOWN and not b.default]:
+            said.append(f" oo fills in {' and '.join(known)} from the environment.")
+    if settings:
+        said.append(f" Sent to {SENT[prompt.goes()]}, on {(prompt.model or MODEL).title()}.")
+    if settings and prompt.args:
+        said.append(f" Claude Code is also given {prompt.args}.")
+    return said
+
+
+class _Write(ModalScreen[Prompt | None]):
+    """What writing a prompt and writing a swarm have in common.
+
+    Where it's kept, what it says of itself, where it's sent and what runs it, over
+    whatever it asks. Gives back what was saved, or None if you left without saving.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+s", "save", show=False, priority=True),
+        Binding("ctrl+f", "blank", show=False, priority=True),
+        Binding("ctrl+o", "more", show=False, priority=True),
+        Binding("escape", "cancel", show=False),
+    ]
+    # Whether it's a swarm being written, and what else its keys do.
+    SWARM: ClassVar[bool] = False
+    KEYS: ClassVar[list[footer.Key]] = []
+
+    def __init__(self, folder: Path, draft: Draft, was: Path | None = None, heading: str = ""):
+        """`was` is the file being changed, if `draft` is one that's already in `folder`."""
+        super().__init__()
+        self.folder = folder
+        self.first = draft
+        self.was = was
+        self.heading = heading
+        self._began: Any = None  # how it stood when it opened, to tell if it has changed
+
+    def compose(self) -> ComposeResult:
+        first = self.first
+        sends = [(said[self.SWARM], where) for where, said in WHERE.items()]
+        with Vertical(classes="box wide write"):
+            yield Label(self.heading, classes="title", markup=False)
+            with Horizontal(classes="row"):
+                yield Label("Name", classes="name")
+                yield Input(
+                    first.name,
+                    id="name",
+                    placeholder="like review/pr: a / puts it in a folder",
+                    compact=True,
+                )
+            with Horizontal(classes="row"):
+                yield Label("Title", classes="name")
+                yield Input(
+                    first.title,
+                    id="title",
+                    placeholder="optional: what it's called in the list, if not its name",
+                    compact=True,
+                )
+            with Horizontal(classes="row"):
+                yield Label("About", classes="name")
+                yield Input(
+                    first.description,
+                    id="description",
+                    placeholder="optional: a few words on it, shown beside it in the list",
+                    compact=True,
+                )
+            with Horizontal(classes="row"):
+                yield Label("Sends to", classes="name")
+                yield Select[str](
+                    sends,
+                    value=first.send or Select.NULL,
+                    prompt="Choose where it's sent",
+                    id="send",
+                    compact=True,
+                )
+                yield Label("Model", classes="name also")
+                yield Select[str](
+                    [(model.title(), model) for model in MODELS],
+                    value=first.model or MODEL,
+                    allow_blank=False,
+                    id="model",
+                    compact=True,
+                )
+            with Horizontal(classes="row", id="more"):
+                yield Label("Arguments", classes="name")
+                yield Input(
+                    first.args,
+                    id="args",
+                    placeholder="more for Claude Code to run it with, like --permission-mode plan",
+                    compact=True,
+                )
+            yield from self.asks()
+            yield Static("", id="reads")
+            yield Static("", id="problem")
+            with Horizontal(classes="buttons"):
+                yield Button("Save", variant="primary", id="save")
+                yield Button("Cancel", id="cancel")
+            yield Static("", classes="keys")
+
+    def asks(self) -> Iterator[Widget]:
+        """The part of the screen for what it asks."""
+        raise NotImplementedError
+
+    def text(self) -> str:
+        """What it asks, as its file would say it. Raises Unusable if a file couldn't."""
+        raise NotImplementedError
+
+    def stands(self) -> Any:
+        """Everything on the screen that's yours to change, to compare with how it began."""
+        raise NotImplementedError
+
+    def on_mount(self) -> None:
+        # More arguments are out of the way unless it has some.
+        self.query_one("#more").display = bool(self.first.args)
+        # Somewhere new wants a name first. Something that's there is opened to be changed.
+        (self.query_one("#name") if self.was is None else self.query(TextArea).first()).focus()
+        self._read()
+        self._began = self.stands()
+
+    def on_resize(self) -> None:
+        self._keys()
+
+    def _keys(self) -> None:
+        more = None if self.query_one("#more").display else ("ctrl+o", "arguments")
+        keys = [("ctrl+s", "save"), *self.KEYS, more, ("esc", "cancel")]
+        width = min(self.size.width * 95 // 100, 110) - 6
+        self.query_one(".keys", Static).update(footer.line(keys, width))
+
+    def settings(self) -> dict[str, str]:
+        """What it says of itself, as it stands on the screen."""
+        sends = self.query_one("#send", Select)
+        return {
+            "name": self.query_one("#name", Input).value.strip(),
+            "title": self.query_one("#title", Input).value.strip(),
+            "description": self.query_one("#description", Input).value.strip(),
+            "send": "" if sends.is_blank() else str(sends.value),
+            "model": str(self.query_one("#model", Select).value),
+            "args": self.query_one("#args", Input).value.strip(),
+        }
+
+    def draft(self) -> Draft:
+        """It as it stands on the screen. Raises Unusable if what it asks can't be said."""
+        return Draft(**self.settings(), body=self.text(), other=self.first.other)
+
+    @on(Input.Changed)
+    @on(TextArea.Changed)
+    @on(Select.Changed)
+    def _read(self) -> None:
+        """Say where it would be kept, and what oo makes of it as it stands."""
+        said = Text()
+        try:
+            name, suffix = prompts.place(self.settings()["name"])
+        except Unusable:
+            name, suffix = "", ".md"
+        path = self.folder / f"{name}{suffix}"
+        if name:
+            said.append(f"Kept as {tilde(path)}. ", style=render.FAINT)
+        said.append_text(self.makes(name, path))
+        self.query_one("#reads", Static).update(said)
+        self.query_one("#problem", Static).update("")
+
+    def makes(self, name: str, path: Path) -> Text:
+        """What oo makes of what it asks, as it stands."""
+        try:
+            asked = self.text()
+        except Unusable:
+            return Text()
+        if not asked.strip():
+            return Text()
+        return described(prompts.parse(asked, name, path), settings=False)
+
+    @on(Input.Submitted)
+    def _next(self) -> None:
+        self.focus_next()
+
+    def action_blank(self) -> None:
+        """A blank where the cursor is, in whichever of its texts the cursor is in."""
+        area = self.focused if isinstance(self.focused, TextArea) else self.query(TextArea).first()
+        row, column = area.cursor_location
+        area.insert("{{" + NAME + "}}", (row, column))
+        # Its name is picked out, to type over.
+        area.selection = Selection((row, column + 2), (row, column + 2 + len(NAME)))
+        area.focus()
+
+    def action_more(self) -> None:
+        """Bring out the arguments for Claude Code, which are out of the way until wanted."""
+        self.query_one("#more").display = True
+        self.query_one("#args", Input).focus()
+        self._keys()
+
+    @on(Button.Pressed, "#save")
+    def action_save(self) -> None:
+        try:
+            draft = self.draft()
+            prompts.place(draft.name)
+            if not draft.send:
+                raise Unusable("Choose where it's sent.")
+            saved = prompts.save(draft, self.folder, self.was)
+        except Unusable as e:
+            self.query_one("#problem", Static).update(str(e))
+            return
+        self.dismiss(saved)
+
+    @on(Button.Pressed, "#cancel")
+    def action_cancel(self) -> None:
+        if self.stands() == self._began:
+            self.dismiss(None)
+            return
+
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.dismiss(None)
+
+        self.app.push_screen(
+            ConfirmScreen(
+                "Leave without saving it?", "What you've written here would be lost.", yes="Leave"
+            ),
+            answered,
+        )
+
+
+class PromptScreen(_Write):
+    """A prompt to write: what it says of itself, over its words."""
+
+    KEYS: ClassVar[list[footer.Key]] = [("ctrl+f", "add a blank"), ("tab", "next field")]
+
+    def __init__(self, folder: Path, draft: Draft, was: Path | None = None, heading: str = ""):
+        super().__init__(folder, draft, was, heading or "A new prompt")
+
+    def asks(self) -> Iterator[Widget]:
+        area = TextArea(
+            self.first.body,
+            id="text",
+            compact=True,
+            placeholder="What to ask Claude. A blank like {{focus}} is filled in each time "
+            "it's used.",
+        )
+        area.border_title = "What it asks"
+        yield area
+
+    def text(self) -> str:
+        return self.query_one("#text", TextArea).text
+
+    def stands(self) -> Any:
+        return self.settings(), self.text()
+
+
+class SwarmScreen(_Write):
+    """A swarm to put together: the job, its agents and what each is for, and what's then."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("ctrl+g", "agent", show=False, priority=True),
+        Binding("ctrl+r", "remove", show=False, priority=True),
+    ]
+    SWARM = True
+    KEYS: ClassVar[list[footer.Key]] = [
+        ("ctrl+g", "add an agent"),
+        ("ctrl+r", "remove this one"),
+        ("ctrl+f", "add a blank"),
+    ]
+
+    def __init__(self, folder: Path, draft: Draft, was: Path | None = None, heading: str = ""):
+        super().__init__(folder, draft, was, heading or "A new swarm")
+        written = prompts.parse(draft.text, draft.name, folder / "swarm.md")
+        self.job, self.then = written.preamble, written.then
+        # A new one starts with an agent to say something about.
+        self.agents = list(written.agents) or [Agent("agent 1", "")]
+        self.at = 0  # which of them is being written
+
+    def asks(self) -> Iterator[Widget]:
+        job = TextArea(
+            self.job,
+            id="job",
+            compact=True,
+            placeholder="What it's all for, and anything every agent should know. Each of "
+            "them is told this first.",
+        )
+        job.border_title = "The job"
+        yield job
+        with Horizontal(id="crew") as crew:
+            crew.border_title = "The agents, and what each is for"
+            yield OptionList(id="agents")
+            with Vertical(id="agent"):
+                with Horizontal(classes="row"):
+                    yield Label("Called", classes="name")
+                    yield Input(id="agent-name", placeholder="its name", compact=True)
+                    yield Label("How many", classes="name also")
+                    yield Input(id="agent-copies", type="integer", max_length=2, compact=True)
+                yield TextArea(
+                    id="agent-body",
+                    compact=True,
+                    placeholder="What this one is for: its part of the job.",
+                )
+        then = TextArea(
+            self.then,
+            id="then",
+            compact=True,
+            placeholder="Optional: what one more session should make of their answers, like "
+            "merging them into one list. Left empty, you get what each one said.",
+        )
+        then.border_title = "Once they've all answered"
+        yield then
+
+    def on_mount(self) -> None:
+        self._list()
+        super().on_mount()
+
+    def _label(self, agent: Agent) -> Text:
+        label = Text(agent.name or "unnamed", no_wrap=True, overflow="ellipsis")
+        label.stylize("" if agent.name else render.FAINT)
+        if agent.copies > 1:
+            label.append(f"  x{agent.copies}", style=render.ACCENT)
+        if first := next(iter(agent.body.strip().splitlines()), ""):
+            label.append(f"  {first}", style=render.FAINT)
+        return label
+
+    def _list(self) -> None:
+        """List the agents, with the cursor on the one being written."""
+        listed = self.query_one("#agents", OptionList)
+        listed.clear_options()
+        listed.add_options([Option(self._label(agent)) for agent in self.agents])
+        listed.highlighted = self.at
+        self._show()
+
+    def _show(self) -> None:
+        """Put the agent being written in the fields beside the list."""
+        agent = self.agents[self.at]
+        self.query_one("#agent-name", Input).value = agent.name
+        self.query_one("#agent-copies", Input).value = str(agent.copies)
+        self.query_one("#agent-body", TextArea).load_text(agent.body)
+
+    @on(OptionList.OptionHighlighted, "#agents")
+    def _chose(self, event: OptionList.OptionHighlighted) -> None:
+        if event.option_index != self.at:
+            self.at = event.option_index
+            self._show()
+
+    @on(Input.Changed, "#agent-name")
+    @on(Input.Changed, "#agent-copies")
+    @on(TextArea.Changed, "#agent-body")
+    def _keep(self) -> None:
+        """Take what the fields say for the agent being written, and show it in the list."""
+        copies = self.query_one("#agent-copies", Input).value
+        self.agents[self.at] = Agent(
+            name=self.query_one("#agent-name", Input).value.strip(),
+            body=self.query_one("#agent-body", TextArea).text,
+            copies=max(1, min(int(copies), MAX_COPIES)) if copies.isdigit() else 1,
+        )
+        listed = self.query_one("#agents", OptionList)
+        if self.at < listed.option_count:
+            listed.replace_option_prompt_at_index(self.at, self._label(self.agents[self.at]))
+
+    def action_agent(self) -> None:
+        """Another agent, after the ones there are, with the cursor on its name."""
+        taken = {agent.name for agent in self.agents}
+        number = next(n for n in range(len(taken) + 1, 0, -1) if f"agent {n}" not in taken)
+        self.agents.append(Agent(f"agent {number}", ""))
+        self.at = len(self.agents) - 1
+        self._list()
+        name = self.query_one("#agent-name", Input)
+        name.focus()
+        name.action_select_all()
+
+    def action_remove(self) -> None:
+        """Take out the agent being written. The last one stays: a swarm needs an agent."""
+        if len(self.agents) == 1:
+            self.app.bell()
+            return
+        del self.agents[self.at]
+        self.at = min(self.at, len(self.agents) - 1)
+        self._list()
+        self._read()
+
+    def text(self) -> str:
+        job = self.query_one("#job", TextArea).text
+        return prompts.swarm(job, self.agents, self.query_one("#then", TextArea).text)
+
+    def makes(self, name: str, path: Path) -> Text:
+        """The agents that have something to do so far, and the blanks in all of it."""
+        ready = [agent for agent in self.agents if agent.name and agent.body.strip()]
+        try:
+            asked = prompts.swarm(
+                self.query_one("#job", TextArea).text,
+                ready,
+                self.query_one("#then", TextArea).text,
+            )
+        except Unusable:
+            return Text()
+        return described(prompts.parse(asked, name, path), settings=False)
+
+    def stands(self) -> Any:
+        texts = [self.query_one(f"#{each}", TextArea).text for each in ("job", "then")]
+        return self.settings(), texts, [replace(agent) for agent in self.agents]
