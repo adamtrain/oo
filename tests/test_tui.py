@@ -12,6 +12,9 @@ from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
+import textual._wait
+import textual.app
+import textual.pilot
 from conftest import raw_env
 from rich.console import Console
 from textual.pilot import Pilot
@@ -4263,6 +4266,31 @@ def test_oo_ui_needs_a_terminal():
     result = CliRunner().invoke(cli.app, ["ui"])
     assert result.exit_code == 1
     assert "oo ui needs a terminal" in result.output
+
+
+def test_the_pilots_wait_is_still_the_one_these_tests_shorten():
+    """conftest.py shortens how long Textual's pilot sleeps after each key, by setting two
+    numbers in a module Textual keeps to itself. Were a new Textual to move or rename them,
+    nothing would break: these tests would just take three times as long again. So this
+    fails instead, and conftest.py is where to put it right.
+    """
+    wait = textual._wait.wait_for_idle
+    # The pilot and the app both wait with it, and it reads both numbers each time it's called.
+    assert textual.pilot.wait_for_idle is wait and textual.app.wait_for_idle is wait
+    assert {"SLEEP_GRANULARITY", "SLEEP_IDLE"} <= set(wait.__code__.co_names)
+    assert textual._wait.SLEEP_GRANULARITY == 0.002
+
+    # And once the app is idle it's over in about that long, not Textual's own fiftieth of a
+    # second. The best of a few, since anything else going on only makes it longer.
+    async def waits() -> float:
+        took = []
+        for _ in range(5):
+            start = time.monotonic()
+            await wait(0)
+            took.append(time.monotonic() - start)
+        return min(took)
+
+    assert asyncio.run(waits()) < 0.015
 
 
 def blue(pilot: Pilot, row: int = 0) -> bool:
