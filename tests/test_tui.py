@@ -1320,7 +1320,9 @@ def test_a_pull_request_can_be_left_out_of_the_updates_oo_makes_itself(world, up
         await asked_again(pilot)
         assert world.updated == []
         assert rows(pilot)[0][5] == "✕ 1 · manual"
-        assert "left for you to update" in shown(fleet(pilot).query_one("#detail", Static))
+        assert "oo won't update its branch when checks fail" in shown(
+            fleet(pilot).query_one("#detail", Static)
+        )
         # Put back, it's updated there and then: its checks have failed already.
         await on_github(pilot, "u")
         await until(pilot, lambda: world.updated, "GitHub to be asked")

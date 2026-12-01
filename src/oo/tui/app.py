@@ -1241,7 +1241,9 @@ class FleetScreen(Screen[None]):
             reviews = Text("") if pull.open and pull.queued is not None else reviews
             stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
             if self._left_out(env):
-                stands.append(Text("left for you to update", style=render.FAINT))
+                stands.append(
+                    Text("oo won't update its branch when checks fail", style=render.FAINT)
+                )
             if stands:
                 lines.append(Text("  ").join(stands))
         if env.ticket:
