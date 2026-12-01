@@ -29,7 +29,7 @@ def test_checks_in_a_few_characters():
     assert pr.checks(pull("merged", checks=Checks("failing", failed=1))).plain == ""
     # In the merge queue, its place there stands in for its checks.
     queued = pull("approved", checks=Checks("running", running=4), queued=3, queue=22)
-    assert pr.checks(queued).plain == "queued 3 of 22"
+    assert pr.checks(queued).plain == "queued 3"
     assert pr.checks(pull(queued=1)).plain == "queued 1"
 
 

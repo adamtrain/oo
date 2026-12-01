@@ -305,6 +305,7 @@ class PullRequest:
 class BranchStatus:
     pr: PullRequest | None = None
     pushed: bool | None = None  # is the environment's latest commit on GitHub? None if unknown
+    queue: int | None = None  # how many are in its repository's merge queue. None if it has none
 
 
 def _repo(url: str) -> tuple[str, str] | None:
@@ -410,6 +411,8 @@ def _ask(
             params.append(f"$c{i}: GitObjectID!")
             values[f"c{i}"] = env.commit
             fields.append(f"c{i}: object(oid: $c{i}) {{ oid }}")
+    if more:
+        fields.append("queue: mergeQueue { entries { totalCount } }")
     query = (
         f"query({', '.join(params)}) "
         f"{{ repository(owner: $owner, name: $name) {{ {' '.join(fields)} }} }}"
@@ -421,13 +424,16 @@ def _ask(
         raise GitHubError("; ".join(errors) or problem or f"No answer for {owner}/{name}.")
 
     statuses = {}
+    queue = _dig(repository, "queue", "entries", "totalCount")
     for i, env in enumerate(envs):
         nodes = (repository.get(f"p{i}") or {}).get("nodes") or []
         pushed = repository[f"c{i}"] is not None if f"c{i}" in repository else None
         if nodes:
             _rest_of_checks(repo, nodes[0])
         statuses[env.id] = BranchStatus(
-            pr=PullRequest.from_json(nodes[0], ignored) if nodes else None, pushed=pushed
+            pr=PullRequest.from_json(nodes[0], ignored) if nodes else None,
+            pushed=pushed,
+            queue=queue if isinstance(queue, int) else None,
         )
     return statuses
 

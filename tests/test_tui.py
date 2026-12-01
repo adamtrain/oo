@@ -741,7 +741,14 @@ def test_in_the_merge_queue_a_pull_request_shows_its_place_not_its_checks(world)
 
     async def scenario(pilot: Pilot) -> None:
         busy = rows(pilot)[0]
-        assert busy[5] == "queued 3 of 22" and busy[0] == "" and busy[-1] == "in merge queue"
+        assert busy[5] == "queued 3" and busy[0] == "" and busy[-1] == "in merge queue"
+        # How long the queue is stays in the corner under the list, whatever the cursor is on.
+        assert fleet(pilot).query_one("#detail", Static).border_title == ""
+        waiting = BranchStatus(pr=queued, pushed=True, queue=22)
+        world.github["1111-busy"] = waiting
+        await pilot.press("r")
+        corner = lambda: str(fleet(pilot).query_one("#detail", Static).border_title)  # noqa: E731
+        await until(pilot, lambda: corner() == "merge queue 22", "GitHub's answer")
         screen = await open_details(pilot)
         assert top(screen) == "sam/busy · running  #7 queued 3 of 22"
 

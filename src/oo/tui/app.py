@@ -622,6 +622,7 @@ class FleetScreen(Screen[None]):
         """Say more about the environment the cursor is on, under the list."""
         self._keys()
         detail = self.query_one("#detail", Static)
+        detail.border_title = self._queues()
         env = self.selected
         if group := self.selected_group:
             count = sum(1 for e in self.envs if self.groups.of.get(e.id) == group)
@@ -662,6 +663,20 @@ class FleetScreen(Screen[None]):
             ticket = links.to(env.ticket_url, render.FAINT) if env.ticket_url else render.FAINT
             lines.append(Text.assemble(("Ticket ", render.FAINT), (env.ticket, ticket)))
         detail.update(Text("\n").join(lines))
+
+    def _queues(self) -> str:
+        """How long the merge queue is, like `merge queue 37`, whatever the cursor is on.
+
+        With environments in more than one repository that has a queue, each is named.
+        """
+        long: dict[str, int] = {}
+        for env in self.envs:
+            status = self._status(env)
+            if status is not None and status.queue is not None:
+                long[env.repo] = status.queue
+        if len(long) > 1:
+            return "merge queue: " + " · ".join(f"{repo} {n}" for repo, n in sorted(long.items()))
+        return "".join(f"merge queue {n}" for n in long.values())
 
     def _keys(self) -> None:
         """Name, along the bottom, the keys that do something where the cursor is."""
@@ -1027,7 +1042,10 @@ class OoApp(App[None]):
     CSS = """
     #strip { height: 1; background: $panel; }
     #envs { height: 1fr; }
-    #detail { height: auto; max-height: 8; padding: 0 1; border-top: solid $panel; }
+    #detail {
+        height: auto; max-height: 8; padding: 0 1; border-top: solid $panel;
+        border-title-align: right; border-title-color: $text-muted;
+    }
     #latest { height: 1; padding: 0 1; }
     #hints { height: 1; padding: 0 1; }
 

@@ -208,7 +208,9 @@ And these don't need one:
 
 Under the list is more about the environment the cursor is on: what it wants of you, its
 uncommitted files, its pull request's title with how its checks and reviews stand, and its
-ticket. Under that is the last thing oo did, or what it's doing now. `L` shows everything it
+ticket. Its top right corner says how long the repository's merge queue is, like
+`merge queue 37`, whichever environment the cursor is on, for a repository that has one.
+Under that is the last thing oo did, or what it's doing now. `L` shows everything it
 has done since it opened, where most lines end with the command that does the same thing.
 
 Anything oo shows that has an address opens it when clicked: a pull request's number or
@@ -240,7 +242,7 @@ open in a browser to know:
 | Column | |
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. `-` for a branch with no pull request. |
-| **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3 of 22` instead: where it is in the queue, and nothing about its checks. |
+| **CI** | `✕ 1 of 27` when checks have failed, `» 4 of 27` while some are running, `✓ 27` when they've all passed. Skipped checks aren't counted. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. |
 | **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. |
 
 A check counts as its latest run. One that's run again leaves its earlier runs on the commit,

@@ -36,12 +36,13 @@ def queued(place: int, of: int = 0) -> str:
 def checks(pr: PullRequest) -> Text:
     """How its checks stand, like `✕ 1 of 27`, `» 4 of 27` or `✓ 27`.
 
-    One in the merge queue says where it is in that instead, like `queued 3 of 22`: its
-    checks are the queue's business by then.
+    One in the merge queue says where it is in that instead, like `queued 3`: its checks
+    are the queue's business by then. How long the queue is goes for every pull request in
+    it, so that's said once, by the list, and not here.
     """
     found = pr.checks
     if pr.open and pr.queued is not None:
-        return Text(queued(pr.queued, pr.queue), style=render.GREEN)
+        return Text(queued(pr.queued), style=render.GREEN)
     if not pr.open or found is None or not found.total:
         return Text("")
     if found.state == "failing":

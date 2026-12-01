@@ -286,6 +286,16 @@ def test_lookup_asks_for_more_only_when_told_to(gh):
     assert "databaseId" in " ".join(gh.calls[1])
 
 
+def test_lookup_says_how_long_the_merge_queue_is(gh):
+    env = Env.from_json(raw_env("1", "sam/feat"))
+    gh.answer = {"data": {"repository": {"p0": {"nodes": []}, "queue": None}}}
+    assert github.lookup([env], more=True)["1"].queue is None  # a repository without one
+    assert "mergeQueue { entries" in " ".join(gh.calls[0])
+    queue = {"entries": {"totalCount": 37}}
+    gh.answer = {"data": {"repository": {"p0": {"nodes": []}, "queue": queue}}}
+    assert github.lookup([env], more=True)["1"].queue == 37
+
+
 DETAIL = {
     **MORE,
     "baseRefName": "main",
