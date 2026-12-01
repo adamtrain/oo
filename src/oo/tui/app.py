@@ -947,7 +947,7 @@ class FleetScreen(Screen[None]):
         """Name, along the bottom, the keys that do something where the cursor is."""
         env = self.selected
         results = ("b", "background") if self.ran else None
-        rest = [("n", "new"), ("r", "refresh"), ("L", "log"), (",", "settings"), ("?", "all keys")]
+        rest = [("n", "new"), ("r", "refresh"), ("L", "log"), (",", "settings"), ("?", "keys")]
         if self.selected_group:
             shown = [
                 ("g", "rename group"),
@@ -1014,6 +1014,8 @@ class FleetScreen(Screen[None]):
         else:
             screen.follow(env, self._status(env))
         if screen not in self.app.screen_stack:
+            if isinstance(self.app.screen, DetailsScreen):
+                self.app.screen.dismiss(None)  # one environment's details at a time
             self.app.push_screen(screen)
         return screen
 

@@ -226,10 +226,11 @@ answer is a capital `Y`, so that a `y` typed out of habit does nothing.
 #### Opening an environment
 
 `o` asks where to open the environment: move to a place and press `Enter`, or press its key.
+The first is a new Claude Code session, so `o` twice starts one.
 
 | Key | |
 | --- | --- |
-| `n` | A new Claude Code session in it, in a tab of its [details](#an-environments-details) |
+| `o` | A new Claude Code session in it, in a tab of its [details](#an-environments-details) |
 | `c` | The Claude desktop app, as `oo claude` does |
 | `t` | A terminal over what you're looking at, SSHed into it |
 | `e` | Your editor, `$OO_EDITOR` if you set one |
@@ -406,7 +407,8 @@ the pull requests you've left out of [automatic updates](#updating-a-branch).
 ### An environment's details
 
 `Enter` opens one environment, with tabs. Every key that acts on an environment in the list
-does the same here, to this one: `o`, `l`, `m`, `M`, `s`, `d` and `g`.
+does the same here, to this one: `o`, `l`, `m`, `M`, `s`, `d` and `g`. The ones about no
+environment in particular work here too: `b`, `L`, `,` and `q`.
 
 The tabs are the top line. The first is named for the environment, with a `▲` if it wants
 something of you, and is its overview:
@@ -452,13 +454,13 @@ The summary is written by Claude Code on your machine, from the diff git gave in
 environment, with no tools. It uses the latest Haiku, for speed, unless you set
 `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut short.
 
-Every other tab is Claude Code. `o` then `n` opens a new session: oo SSHes into the environment and
+Every other tab is Claude Code. `o` twice opens a new session: oo SSHes into the environment and
 runs the real `claude` there, in a terminal in the tab. It's Claude Code as you know it, with
 its own prompts, slash commands and `/login`.
 
 | Key | |
 | --- | --- |
-| `o` `n` | Open Claude Code in a new session |
+| `o` `o` | Open Claude Code in a new session |
 | `Enter` | Go into the tab. In a session, every key is then Claude Code's, and oo says so. |
 | `ctrl+\` | Come back out of a session, to oo's keys |
 | `[` `]` | Go to the previous or next tab |

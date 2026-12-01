@@ -6,6 +6,7 @@ from collections.abc import Sequence
 from typing import ClassVar
 
 from rich.text import Text
+from textual import events
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import VerticalScroll
@@ -29,7 +30,10 @@ OVERVIEW, SESSION, AGENT, PERMISSION, QUESTION, REPORT = (
     "report",
 )
 
+# The keys that are about no environment in particular, and work in its details as in the list.
 ALWAYS = (
+    ("b", "What oo has run in the background, and what came of it"),
+    ("L", "Everything oo has done since it opened"),
     (",", "Settings"),
     ("?", "These keys"),
     ("q", "Quit. Sessions carry on in their environments."),
@@ -86,7 +90,7 @@ TABS: dict[str, tuple[Section, ...]] = {
 def environment(stopped: bool) -> tuple[tuple[str, str], ...]:
     """What the keys do to an environment: the one under the cursor, or the one in the details."""
     return (
-        ("o", "Open it somewhere: Claude Code, a terminal, its pull request and more"),
+        ("o", "Open it somewhere. Again for a new Claude Code session here."),
         ("l", "Your library: send it a prompt or a swarm, or write them"),
         ("s", "Start it" if stopped else "Stop it"),
         ("d", "Delete it"),
@@ -111,9 +115,7 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
         ("↑ ↓", "Move"),
         ("n", new),
         library,
-        ("b", "What oo has run in the background, and what came of it"),
         ("r", "Ask Ona and GitHub again now"),
-        ("L", "Everything oo has done since it opened"),
         *ALWAYS,
     )
     return (*under, ("The list", tuple(key for key in rest if key)))
@@ -150,7 +152,8 @@ class HelpScreen(ModalScreen[None]):
                 yield Static(Text("\n").join(lines))
             yield Static(footer.line([("any key", "close")]), classes="keys")
 
-    def on_key(self) -> None:
+    def on_key(self, event: events.Key) -> None:
+        event.stop()  # or the key would go on to do what it does on the screen underneath
         self.dismiss(None)
 
     def action_close(self) -> None:

@@ -7,7 +7,7 @@ from collections.abc import Mapping
 from typing import ClassVar
 
 from rich.text import Text
-from textual import on
+from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Horizontal, Vertical, VerticalScroll
@@ -71,6 +71,8 @@ class ConfirmScreen(ModalScreen[bool]):
 class OpenScreen(ModalScreen[str | None]):
     """Where to open an environment: move to one and press Enter, or press its key.
 
+    The first is a new Claude Code session here, on the key that brought this up: o twice.
+
     `pull` and `ticket` say what its pull request and its ticket are called. A place that
     can't be opened is listed all the same, greyed out, with why not from `missing`, and
     can't be chosen.
@@ -86,13 +88,13 @@ class OpenScreen(ModalScreen[str | None]):
         "ticket",
     )
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("n", f"choose('{SESSION}')", show=False),
+        Binding("o", f"choose('{SESSION}')", show=False),
         Binding("c", f"choose('{DESKTOP}')", show=False),
         Binding("t", f"choose('{TERMINAL}')", show=False),
         Binding("e", f"choose('{EDITOR}')", show=False),
         Binding("p,g", f"choose('{PULL}')", show=False),
         Binding("j", f"choose('{TICKET}')", show=False),
-        Binding("escape,o,q", "cancel", show=False),
+        Binding("escape,q", "cancel", show=False),
     ]
 
     def __init__(
@@ -107,7 +109,7 @@ class OpenScreen(ModalScreen[str | None]):
         self.missing = missing or {}
         # The key for each, and what it's called.
         self.places: list[tuple[str, str, str]] = [
-            ("n", self.SESSION, "A new Claude Code session, here in oo ui"),
+            ("o", self.SESSION, "A new Claude Code session, here in oo ui"),
             ("c", self.DESKTOP, "The Claude desktop app"),
             ("t", self.TERMINAL, "A terminal, over SSH"),
             ("e", self.EDITOR, "Your editor"),
@@ -511,5 +513,6 @@ class LogScreen(ModalScreen[None]):
     def on_mount(self) -> None:
         self.query_one(VerticalScroll).scroll_end(animate=False)
 
-    def on_key(self) -> None:
+    def on_key(self, event: events.Key) -> None:
+        event.stop()  # or the key would go on to do what it does on the screen underneath
         self.dismiss(None)

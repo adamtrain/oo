@@ -68,8 +68,9 @@ class _Group:
 
 class DetailsScreen(Screen[None]):
     # The line along the bottom names the ones that apply to the tab that's showing, and ?
-    # lists them all. The environment's own keys are the same ones the list has, and do the
-    # same things, to this environment.
+    # lists all that work in it. The environment's own keys are the same ones the list has,
+    # and do the same things, to this environment. So are the ones that are about no
+    # environment in particular.
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "back", show=False),
         Binding("question_mark", "help", show=False),
@@ -91,6 +92,8 @@ class DetailsScreen(Screen[None]):
         Binding("g", "group", show=False),
         Binding("a", "hand_on('address')", show=False),
         Binding("f", "hand_on('fix')", show=False),
+        Binding("b", "results", show=False),
+        Binding("L", "log", show=False),
         Binding("comma", "settings", show=False),
         Binding("q", "leave", show=False),
         # Inside a session every key is Claude Code's, bar this one, which is the way out.
@@ -203,23 +206,23 @@ class DetailsScreen(Screen[None]):
         elif isinstance(focused, Permission):
             always = f"always allow {focused.standing[1]}" if focused.standing else ""
             shown = [("y", "allow"), ("a", always) if always else None, ("n", "deny")]
-            shown += [("[ ]", "tabs"), ("esc", "list"), ("?", "all keys")]
+            shown += [("[ ]", "tabs"), ("esc", "list"), ("?", "keys")]
         elif focused is not None and any(isinstance(a, Question) for a in focused.ancestors):
-            shown = [("enter", "choose"), ("↑↓", "move"), ("esc", "back"), ("?", "all keys")]
+            shown = [("enter", "choose"), ("↑↓", "move"), ("esc", "back"), ("?", "keys")]
         elif tab := self._active_kept():
             links = bool(tab.terminal and tab.terminal.links())
             shown = [("enter", "type to Claude"), ("x", "end session")]
-            shown += [("u", "copy last link") if links else None, *around, ("?", "all keys")]
+            shown += [("u", "copy last link") if links else None, *around, ("?", "keys")]
         elif pane := self._active_pane():
             shown = [
                 ("enter", "answer") if pane.waiting else None,
                 ("x", "stop agent" if pane.busy else "close"),
                 ("u", "copy answer") if pane.result else None,
                 *around,
-                ("?", "all keys"),
+                ("?", "keys"),
             ]
         elif tabs.active in self._reports:
-            shown = [("u", "copy report"), ("x", "close"), *around, ("?", "all keys")]
+            shown = [("u", "copy report"), ("x", "close"), *around, ("?", "keys")]
         else:
             found, threads = self._open_pull, self.query_one(Threads)
             listed = bool(threads.threads)
@@ -238,7 +241,9 @@ class DetailsScreen(Screen[None]):
                 ("d", "delete"),
                 ("g", "group"),
                 self.fleet.auto_key(env),
-                ("?", "all keys"),
+                ("b", "background") if self.fleet.ran else None,
+                ("L", "log"),
+                ("?", "keys"),
             ]
         self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2, lead))
 
@@ -986,6 +991,12 @@ class DetailsScreen(Screen[None]):
         # Its overview lists threads and the list counts them, and both want doing again.
         self.look_at_pull()
         self.fleet.action_reload()
+
+    def action_results(self) -> None:
+        self.fleet.action_results()
+
+    def action_log(self) -> None:
+        self.fleet.action_log()
 
     def action_settings(self) -> None:
         self.fleet.action_settings()
