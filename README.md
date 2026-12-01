@@ -260,7 +260,7 @@ open in a browser to know:
 | Column | |
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. The number is blue while GitHub is set to [merge it itself](#on-github). `-` for a branch with no pull request. |
-| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. Then `manual`, like `✕ 2 · manual`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
+| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. Then `no auto-update`, like `✕ 2 · no auto-update`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
 | **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in blue, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. `changes` names whoever asked for changes and hasn't been asked to review again since: once they have, they're one more still to answer, and it's `in review`. |
 
 Only the checks a merge waits on count: the ones GitHub says are required of the pull
@@ -362,8 +362,8 @@ environment can be on someone else's branch, and leaves alone a draft and one wi
 conflicts. A pull request still failing after 5 updates running is left to you, and oo
 says so: how many is a [setting](#settings) too. The count starts again once its checks
 pass, or when you update it yourself. `g` then `u` leaves one pull request out of it, or puts it
-back, and that's remembered until it's merged or closed. The list says `manual` in the CI
-column of one that's left out. It's the pull request that's left out, not the environment: a
+back, and that's remembered until it's merged or closed. The list says `no auto-update` in the
+CI column of one that's left out. It's the pull request that's left out, not the environment: a
 new one from the same branch is updated like any other.
 
 GitHub says no when the base has nothing new, and oo passes that on: the checks need

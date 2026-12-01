@@ -1309,17 +1309,18 @@ def test_a_pull_request_can_be_left_out_of_the_updates_oo_makes_itself(world, up
 
     async def scenario(pilot: Pilot) -> None:
         menu = await on_github(pilot, "u")
-        assert "Leave its branch for you to update" in str(menu.things[2][2])
+        assert "Stop oo updating its branch when its checks fail" in str(menu.things[2][2])
         assert json.loads(kept.read_text()) == {"pulls": [PR_URL]}
-        assert "✓ Leaving the branch of #7 on sam/busy for you to update" in logged(pilot)
+        said = "✓ No longer updating the branch of #7 on sam/busy when its checks fail"
+        assert said in logged(pilot)
         menu = await on_github(pilot, "escape")
         assert menu.things[2][2] == "Have oo update its branch again when its checks fail"
         # The list says so beside its checks, since that's what it changes.
-        assert rows(pilot)[0][5] == "✓ · manual"
+        assert rows(pilot)[0][5] == "✓ · no auto-update"
         failing(world, title="Add it")
         await asked_again(pilot)
         assert world.updated == []
-        assert rows(pilot)[0][5] == "✕ 1 · manual"
+        assert rows(pilot)[0][5] == "✕ 1 · no auto-update"
         assert "oo won't update its branch when checks fail" in shown(
             fleet(pilot).query_one("#detail", Static)
         )

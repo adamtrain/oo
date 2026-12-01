@@ -182,7 +182,11 @@ class GitHubScreen(ModalScreen[str | None]):
         self.things: list[tuple[str, str, str]] = [
             ("a", self.MERGE, doing.get(self.MERGE) or "Have GitHub merge it once it can"),
             ("m", self.UPDATE, "Update its branch from its base"),
-            ("u", self.LEAVE, doing.get(self.LEAVE) or "Leave its branch for you to update"),
+            (
+                "u",
+                self.LEAVE,
+                doing.get(self.LEAVE) or "Stop oo updating its branch when its checks fail",
+            ),
             ("o p", self.OPEN, "Open it on GitHub, in your browser"),
         ]
 

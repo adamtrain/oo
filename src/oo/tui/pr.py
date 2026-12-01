@@ -43,7 +43,8 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     it, so that's said once, by the list, and not here.
 
     `manual` is one you've left out of the updates oo makes to branches itself, which is
-    said after, like `✕ 2 · manual`: if its checks fail, having them run again is up to you.
+    said after, like `✕ 2 · no auto-update`: if its checks fail, having them run again is
+    up to you.
     """
     found = pr.checks
     if pr.open and pr.queued is not None:
@@ -60,7 +61,7 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
         cell = Text("✓", style=render.GREEN)
     if manual:
         cell.append(" · " if cell.plain else "", style=render.FAINT)
-        cell.append("manual", style=render.FAINT)
+        cell.append("no auto-update", style=render.FAINT)
     return cell
 
 

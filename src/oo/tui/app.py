@@ -778,7 +778,7 @@ class FleetScreen(Screen[None]):
             store.save_manual(self.manual)
             where = f"#{pull.number} on {render.names([env])}"
             if key in self.manual:
-                said = f"Leaving the branch of {where} for you to update"
+                said = f"No longer updating the branch of {where} when its checks fail"
             else:
                 said = f"Updating the branch of {where} again when its checks fail"
                 self._tries.pop(key, None)

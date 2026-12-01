@@ -37,8 +37,8 @@ def test_checks_in_a_few_characters():
     assert pr.checks(queued).style == render.BLUE  # on its way, which isn't yet done
     # One you've left out of the updates oo makes itself says so, whatever its checks say.
     failed = pull(checks=Checks("failing", passed=26, failed=1))
-    assert pr.checks(failed, manual=True).plain == "✕ 1 · manual"
-    assert pr.checks(pull(), manual=True).plain == "manual"
+    assert pr.checks(failed, manual=True).plain == "✕ 1 · no auto-update"
+    assert pr.checks(pull(), manual=True).plain == "no auto-update"
     assert pr.checks(pull(queued=1), manual=True).plain == "queued 1"
     assert pr.checks(pull("merged"), manual=True).plain == ""
     # And for its reviews: who approved it and what's still open are behind it.
