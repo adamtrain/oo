@@ -61,6 +61,10 @@ def test_reviews_in_a_few_words():
     assert cell(stale=("sam",)) == "stale approval"
     assert cell(stale=("sam", "kim"), waiting=1) == "stale approval"
     assert cell(approved=("kim",), stale=("sam",)) == "approved"  # one that stands is enough
+    # Unless GitHub wants more before it merges, like a code owner's: then it's not there yet.
+    assert cell(approved=("sam",), short=True) == "in review"
+    assert cell(approved=("sam",), stale=("kim",), short=True, threads=1) == "in review · 1 open"
+    assert cell(stale=("sam",), short=True) == "stale approval"
     assert cell() == ""
     assert pr.reviews(pull()).plain == ""
 

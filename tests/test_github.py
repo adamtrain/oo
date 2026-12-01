@@ -182,7 +182,12 @@ def test_a_pull_request_asked_about_in_full_comes_with_its_checks_and_reviews():
     assert pr.checks == github.Checks("failing", passed=2, failed=1, running=1, skipped=1)
     assert pr.checks.total == 4  # the skipped ones don't count
     assert pr.reviews == github.Reviews(
-        approved=("sam",), changes=("alex",), commented=("someone",), waiting=3, threads=1
+        approved=("sam",),
+        changes=("alex",),
+        commented=("someone",),
+        waiting=3,
+        short=True,  # GitHub has it that review is still required
+        threads=1,
     )
     assert pr.open and not pr.ready
 

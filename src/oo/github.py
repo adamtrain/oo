@@ -345,6 +345,9 @@ class Reviews:
     changes: tuple[str, ...] = ()  # who has asked for changes, and not been asked back since
     commented: tuple[str, ...] = ()  # who has only commented
     waiting: int = 0  # how many people and teams have been asked and haven't answered
+    # Whether GitHub wants more review before it'll merge, whoever has approved: another
+    # approval, or a code owner's.
+    short: bool = False
     threads: int = 0  # how many review threads aren't resolved, leaving out ignored ones
     new: int = 0  # how many comments in those you've neither answered nor reacted to
     under: int = 0  # how many under the pull request that you haven't either
@@ -382,6 +385,7 @@ class Reviews:
             changes=tuple(by_state.get("CHANGES_REQUESTED", [])),
             commented=tuple(by_state.get("COMMENTED", [])),
             waiting=(pr.get("reviewRequests") or {}).get("totalCount") or 0,
+            short=pr.get("reviewDecision") == "REVIEW_REQUIRED",
             threads=len(threads),
             new=sum(_new(thread, since, judged) for thread in threads),
             under=_new(pr, since, judged, people=True),

@@ -70,12 +70,13 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     or `2 commented`. In the merge queue it's `queued`, and that's all: its reviews are done
     with, and so are its threads.
 
-    It's how things stand, not a tally: one approval of the work as it is makes it
-    `approved`, and nobody is counted who's still to answer. An approval from before work
-    was last pushed is a `stale approval`, never an approval. Someone who asked for changes
-    and has since been asked to review again is one more still to answer: `changes` names
-    only those whose request stands. Unresolved threads are counted quietly, unless
-    `threads_block` says they hold it up.
+    It's how things stand, not a tally, and nobody is counted who's still to answer. It's
+    `approved` once an approval of the work as it is leaves GitHub wanting no more review
+    before it merges. Short of that, as when it wants a code owner's or a second one, it's
+    still `in review`. An approval from before work was last pushed is a `stale approval`,
+    never an approval. Someone who asked for changes and has since been asked to review
+    again is one more still to answer: `changes` names only those whose request stands.
+    Unresolved threads are counted quietly, unless `threads_block` says they hold it up.
     """
     found = pr.reviews
     if pr.open and pr.queued is not None:
@@ -84,11 +85,11 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
         return Text("")
     if found.changes:
         cell = Text(f"changes: {', '.join(found.changes)}", style=render.AMBER)
-    elif found.approved:
+    elif found.approved and not found.short:
         cell = Text("approved", style=render.GREEN)
-    elif found.stale:
+    elif found.stale and not found.approved:
         cell = Text(STALE, style=render.AMBER)
-    elif found.waiting:
+    elif found.waiting or found.approved:
         cell = Text("in review", style=render.FAINT)
     elif found.commented:
         cell = Text(f"{len(found.commented)} commented", style=render.FAINT)
