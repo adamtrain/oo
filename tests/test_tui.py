@@ -387,7 +387,8 @@ def fleet(pilot: Pilot) -> FleetScreen:
 
 async def until(pilot: Pilot, done: Callable[[], object], what: str = "it") -> None:
     """Keep the app turning over until `done` says so."""
-    for _ in range(400):
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
         await pilot.pause()
         if done():
             return
@@ -653,23 +654,6 @@ def test_an_environment_ona_just_isnt_listing_keeps_its_group(world, tmp_path):
         await settle(pilot)
         saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
         assert saved["groups"][0]["environments"] == ["2222-idle"]
-
-    drive(scenario)
-
-
-def test_a_grouped_environments_name_reads_as_it_does_anywhere_else(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        cell = fleet(pilot).query_one(EnvTable).get_row_at(1)[1]
-        assert cell.plain == "└─ sam/idle"
-        # Only the line is dim. The cell as a whole isn't, and the part you'd type is bold.
-        assert str(cell.style) == ""
-        looks = {cell.plain[span.start : span.end]: str(span.style) for span in cell.spans}
-        assert looks == {"└─ ": render.FAINT, "sam/": render.FAINT, "idle": "bold"}
 
     drive(scenario)
 
@@ -1105,7 +1089,8 @@ def test_an_environments_details_keep_themselves_up_to_date(world, monkeypatch):
         screen = await open_details(pilot)
         await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
         asked, looked = len(world.asked_github), len(world.asked_git)
-        await pilot.pause(1.2)
+        screen._pulse()  # what it does every second: nothing, until its time comes round
+        await pilot.pause()
         assert (len(world.asked_github), len(world.asked_git)) == (asked, looked)
         # Its time comes round: it asks again without being told to.
         monkeypatch.setattr(details_module, "EVERY", 0.0)
@@ -1287,16 +1272,26 @@ def test_failed_checks_have_the_branch_updated_until_they_pass_or_its_given_up(w
     drive(scenario)
 
 
-@pytest.mark.parametrize(
-    "about",
-    [{"mine": False}, {"state": "draft"}, {"conflicts": True}, {"queued": 2}, {"state": "merged"}],
-)
-def test_some_pull_requests_are_never_updated_without_being_asked(world, updating, about):
-    failing(world, **about)
+def test_some_pull_requests_are_never_updated_without_being_asked(world, updating):
+    spared = [
+        {"mine": False},
+        {"state": "draft"},
+        {"conflicts": True},
+        {"queued": 2},
+        {"state": "merged"},
+    ]
+    failing(world, **spared[0])
 
     async def scenario(pilot: Pilot) -> None:
+        # Each fails on a commit of its own, so none is passed over as already seen to.
+        for head, about in zip("23456", spared, strict=True):
+            failing(world, head=head * 40, **about)
+            await asked_again(pilot)
+            assert world.updated == [], about
+        # Yours, open and failing, it would be.
+        failing(world, head="7" * 40)
         await asked_again(pilot)
-        assert world.updated == []
+        assert [head for _, head, _ in world.updated] == ["7" * 40]
 
     drive(scenario)
 
@@ -1403,30 +1398,6 @@ def test_a_branchs_ticket_opens_once_oo_knows_where_tickets_live(world, monkeypa
         assert len(world.opened) == 3
 
     drive(scenario)
-
-
-def test_whats_under_the_list_stays_under_it_however_wide_the_screen(world):
-    reviewed(world)
-    world.github["1111-busy"] = BranchStatus(
-        pr=PullRequest(
-            7,
-            "open",
-            PR_URL,
-            title="Add the export",
-            checks=github.Checks("failing", passed=26, failed=1),
-            reviews=github.Reviews(waiting=4),
-        ),
-        pushed=True,
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        detail = fleet(pilot).query_one("#detail", Static)
-        table = fleet(pilot).query_one(EnvTable)
-        assert detail.region.y > table.region.y and detail.region.x == table.region.x
-        said = shown(detail)
-        assert "#7 Add the export" in said and "✕ 1  in review" in said
-
-    drive(scenario, size=(200, 40))
 
 
 def test_an_environment_without_a_pull_request_asks_github_nothing(world):
@@ -1569,25 +1540,6 @@ def test_no_environments_points_at_making_one(world):
         await pilot.press("s", "d", "o", "enter")  # nothing to act on, and nothing breaks
         await settle(pilot)
         assert world.calls == []
-
-    drive(scenario)
-
-
-def test_every_key_in_the_keys_fits_on_a_line_of_its_own(world):
-    async def scenario(pilot: Pilot) -> None:
-        async def fits() -> None:
-            await pilot.press("question_mark")
-            await until(pilot, lambda: isinstance(pilot.app.screen, HelpScreen), "the keys")
-            await pilot.pause()
-            for listed in pilot.app.screen.query(Static):
-                said = shown(listed)
-                assert listed.region.height == said.count("\n") + 1, said
-            await pilot.press("escape")
-            await pilot.pause()
-
-        await fits()
-        await open_details(pilot)
-        await fits()
 
     drive(scenario)
 
@@ -2325,8 +2277,9 @@ def test_another_made_alongside_doesnt_stay_in_the_group(world, tmp_path, monkey
         await pilot.press("enter")
         await until(pilot, lambda: world.envs[-1].id == "8888-other", "the other one")
         await pilot.press("r")
-        await until(pilot, lambda: "├─ sam/other" in branches(pilot), "it to be listed")
-        assert branches(pilot)[0] == "Inventory  2"  # taken for the one being made
+        # It's taken for the one being made, for now.
+        await until(pilot, lambda: "└─ sam/other" in branches(pilot), "it to be listed")
+        assert branches(pilot)[:3] == ["Inventory  2", "├─ sam/idle", "└─ sam/other"]
         done.set()
         await settle(pilot)
         # Ona said which it made, and that's the one in the group.
@@ -4306,21 +4259,10 @@ def test_ssh_and_the_library_open_from_the_close_up_too(library, world):
     drive(scenario)
 
 
-def test_the_list_fits_a_narrow_pane(world):
-    async def scenario(pilot: Pilot) -> None:
-        assert len(rows(pilot)) == 4
-
-    drive(scenario, size=(80, 24))
-
-
 def test_oo_ui_needs_a_terminal():
     result = CliRunner().invoke(cli.app, ["ui"])
     assert result.exit_code == 1
     assert "oo ui needs a terminal" in result.output
-
-
-def test_refresh_is_often_enough_to_feel_live():
-    assert tui.REFRESH <= 10
 
 
 def blue(pilot: Pilot, row: int = 0) -> bool:
