@@ -209,7 +209,7 @@ And these don't need one:
 Under the list is more about the environment the cursor is on: what it wants of you, its
 uncommitted files, its pull request's title with how its checks and reviews stand, and its
 ticket. Its top right corner says how long the repository's merge queue is, like
-`merge queue 37`, whichever environment the cursor is on, for a repository that has one.
+`mq length 37`, whichever environment the cursor is on, for a repository that has one.
 Under that is the last thing oo did, or what it's doing now. `L` shows everything it
 has done since it opened, where most lines end with the command that does the same thing.
 

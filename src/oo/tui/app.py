@@ -665,7 +665,7 @@ class FleetScreen(Screen[None]):
         detail.update(Text("\n").join(lines))
 
     def _queues(self) -> str:
-        """How long the merge queue is, like `merge queue 37`, whatever the cursor is on.
+        """How long the merge queue is, like `mq length 37`, whatever the cursor is on.
 
         With environments in more than one repository that has a queue, each is named.
         """
@@ -675,8 +675,8 @@ class FleetScreen(Screen[None]):
             if status is not None and status.queue is not None:
                 long[env.repo] = status.queue
         if len(long) > 1:
-            return "merge queue: " + " · ".join(f"{repo} {n}" for repo, n in sorted(long.items()))
-        return "".join(f"merge queue {n}" for n in long.values())
+            return "mq length: " + " · ".join(f"{repo} {n}" for repo, n in sorted(long.items()))
+        return "".join(f"mq length {n}" for n in long.values())
 
     def _keys(self) -> None:
         """Name, along the bottom, the keys that do something where the cursor is."""
