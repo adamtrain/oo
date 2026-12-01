@@ -8,9 +8,10 @@ files, so they stay out of its way.
 from __future__ import annotations
 
 import json
+import re
 import tempfile
 from dataclasses import asdict, dataclass, field
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
@@ -140,6 +141,28 @@ class Settings:
             return ()
 
 
+# What a write that was cut short leaves in oo's folder, and among the prompts in it.
+LEFTOVER = re.compile(r"\.[A-Za-z0-9_]{8}\.tmp|\..+\.json\.[A-Za-z0-9_]{8}")
+
+
+def tidy(older: timedelta = timedelta(hours=1)) -> int:
+    """Clear away what writes that were cut short left behind in oo's folder: the hidden
+    files each was writing to before putting it in place. Says how many there were.
+
+    Only ones `older` than any write still going could be.
+    """
+    cleared = 0
+    before = (datetime.now(UTC) - older).timestamp()
+    try:
+        for path in prompts.folder().rglob(".*"):
+            if LEFTOVER.fullmatch(path.name) and path.is_file() and path.stat().st_mtime < before:
+                path.unlink()
+                cleared += 1
+    except OSError:
+        pass  # it'll still be there next time
+    return cleared
+
+
 def load_ignored() -> dict[str, int]:
     """The review threads you've said to ignore: how many comments each had then, by its ID.
 
@@ -156,14 +179,18 @@ def save_ignored(ignored: dict[str, int]) -> None:
     _write(IGNORED, dict(ignored))
 
 
-def load_judged() -> dict[str, tuple[str, bool]]:
+def load_judged(asked: str) -> dict[str, tuple[str, bool]]:
     """What's been made of the comments programs left on your pull requests, by each one's
     ID: when it was written as it was judged, and whether it wants anything of you.
 
-    One rewritten since wants judging again.
+    One rewritten since wants judging again. So do all of them once Claude is `asked`
+    differently from when they were judged, so what was kept under other instructions is
+    nothing.
     """
     found = {}
-    for comment, kept in _read(JUDGED).items():
+    file = _read(JUDGED)
+    comments = file.get("comments") if file.get("asked") == asked else None
+    for comment, kept in (comments if isinstance(comments, dict) else {}).items():
         written, wants = (
             (kept.get("written"), kept.get("wants")) if isinstance(kept, dict) else (0, 0)
         )
@@ -172,9 +199,10 @@ def load_judged() -> dict[str, tuple[str, bool]]:
     return found
 
 
-def save_judged(judged: dict[str, tuple[str, bool]]) -> None:
+def save_judged(judged: dict[str, tuple[str, bool]], asked: str) -> None:
+    """Keep what's been made of them, with which instructions Claude was `asked` under."""
     kept = {comment: {"written": at, "wants": wants} for comment, (at, wants) in judged.items()}
-    _write(JUDGED, kept)
+    _write(JUDGED, {"asked": asked, "comments": kept})
 
 
 def load_manual() -> set[str]:

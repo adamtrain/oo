@@ -2,9 +2,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import threading
 import time
 from collections.abc import Awaitable, Callable
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
@@ -37,9 +39,11 @@ from oo import (
     cli,
     github,
     headless,
+    judge,
     ona,
     render,
     ssh,
+    store,
     summary,
     tmux,
 )
@@ -61,6 +65,7 @@ from oo.tui.kept import KeptTab
 from oo.tui.library import FillScreen, LibraryScreen
 from oo.tui.modals import (
     ConfirmScreen,
+    GitHubScreen,
     GroupScreen,
     LogScreen,
     NameScreen,
@@ -220,17 +225,61 @@ class World:
         # Each branch GitHub was asked to update, and why it won't, when it won't.
         self.updated: list[tuple[str, str, str]] = []
         self.wont_update: github.GitHubError | None = None
+        # Each pull request GitHub was asked to merge itself, or not to, and each it was
+        # asked to take out of the merge queue. And why it won't, when it won't.
+        self.merging: list[tuple[str, bool]] = []
+        self.dequeued: list[str] = []
+        self.wont_merge: github.GitHubError | None = None
         self.watches: list[FakeWatch] = []  # every watch oo has set on an environment's sessions
+        # What GitHub was given as judged each time it was asked, and what it has programs
+        # saying, by comment ID. Then what Claude makes of each, or why it can't be asked.
+        self.judged: list[dict[str, tuple[str, bool]]] = []
+        self.said: dict[str, github.Said] = {}
+        self.wants: dict[str, bool] = {}
+        self.cant_judge = ""
+        # The threads, comments and pull requests GitHub says are done with, and each lot
+        # of them it was asked about.
+        self.over: set[str] = set()
+        self.swept: list[set[str]] = []
 
-    def detail(self, repo_url, number, ignored=None, blocking=()):
+    def lookup(self, envs, more=False, ignored=None, blocking=(), judged=None):
+        """What GitHub says of each branch. What's been judged since is no longer unjudged."""
+        self.judged.append(dict(judged or {}))
+        found = dict(self.github)
+        for env_id, status in found.items():
+            if status.pr and status.pr.unjudged:
+                left = tuple(pair for pair in status.pr.unjudged if pair[0] not in (judged or {}))
+                found[env_id] = replace(status, pr=replace(status.pr, unjudged=left))
+        return found
+
+    def detail(self, repo_url, number, ignored=None, blocking=(), judged=None):
         self.asked_github.append(number)
         return self.pull
+
+    def judge(self, comments, timeout=90):
+        if self.cant_judge:
+            raise judge.JudgeError(self.cant_judge)
+        return {comment.id: self.wants.get(comment.id, True) for comment in comments}
+
+    def done_with(self, asked):
+        self.swept.append(set(asked))
+        return self.over & set(asked)
 
     def update_branch(self, id, head="", method="merge"):
         """Stands in for GitHub being asked to update a branch, which it may not want to."""
         self.updated.append((id, head, method))
         if self.wont_update:
             raise self.wont_update
+
+    def auto_merge(self, id, on=True):
+        self.merging.append((id, on))
+        if self.wont_merge:
+            raise self.wont_merge
+
+    def dequeue(self, id):
+        self.dequeued.append(id)
+        if self.wont_merge:
+            raise self.wont_merge
 
     def watch(self, env_id):
         return FakeWatch(self, env_id)
@@ -275,11 +324,15 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(ona, "list_projects", lambda: [WIDGETS, GADGETS])
     monkeypatch.setattr(ona, "list_classes", lambda: [TOKYO, FRANKFURT])
     monkeypatch.setattr(ona, "quietly", world.quietly)
-    monkeypatch.setattr(
-        github, "lookup", lambda envs, more=False, ignored=None, blocking=(): dict(world.github)
-    )
+    monkeypatch.setattr(github, "lookup", world.lookup)
+    monkeypatch.setattr(github, "said", lambda ids: [world.said[i] for i in ids if i in world.said])
+    monkeypatch.setattr(github, "over", world.done_with)
+    monkeypatch.setattr(github, "closed", world.done_with)
+    monkeypatch.setattr(judge, "judge", world.judge)
     monkeypatch.setattr(github, "detail", world.detail)
     monkeypatch.setattr(github, "update_branch", world.update_branch)
+    monkeypatch.setattr(github, "auto_merge", world.auto_merge)
+    monkeypatch.setattr(github, "dequeue", world.dequeue)
     monkeypatch.setattr(ssh, "configured", lambda env_id: True)
     monkeypatch.setattr(
         buildkite, "login", lambda: Login("tok-1", "acme", NOW + timedelta(minutes=50))
@@ -446,8 +499,8 @@ def branches(pilot: Pilot) -> list[str]:
 
 
 async def group(pilot: Pilot, *typed: str) -> None:
-    """Press g on what the cursor is on, and type a new group's name."""
-    await pilot.press("g")
+    """Press G on what the cursor is on, and type a new group's name."""
+    await pilot.press("G")
     await pilot.pause()
     assert isinstance(pilot.app.screen, GroupScreen)
     if not pilot.app.screen.names:
@@ -458,7 +511,7 @@ async def group(pilot: Pilot, *typed: str) -> None:
     await pilot.pause()
 
 
-def test_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
+def test_shift_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
     async def scenario(pilot: Pilot) -> None:
         assert branches(pilot) == ["sam/busy", "sam/idle", "sam/work", "sam/wrapped"]
         await pilot.press("down", "down")
@@ -471,7 +524,7 @@ def test_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
         # Another joins it from the list of groups there are, and a second group is made.
         await pilot.press("down", "down")
         assert chosen(pilot) == "1111-busy"
-        await pilot.press("g")
+        await pilot.press("G")
         await pilot.pause()
         await pilot.press("enter")  # the first in the list: Inventory
         await pilot.pause()
@@ -505,7 +558,7 @@ def test_groups_are_there_the_next_time_and_an_environment_can_leave_one(world, 
         # Each environment is joined by a line to the heading of the group it's under.
         assert branches(pilot)[:2] == ["Inventory  1", "└─ sam/idle"]
         assert chosen(pilot) == "2222-idle"  # it starts on an environment, not a heading
-        await pilot.press("g")
+        await pilot.press("G")
         await pilot.pause()
         picker = pilot.app.screen
         assert isinstance(picker, GroupScreen) and picker.current == "Inventory"
@@ -533,7 +586,7 @@ def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world, tmp
         await pilot.press("s", "o", "enter")  # there's no environment here to act on
         await settle(pilot)
         assert world.calls == [] and isinstance(pilot.app.screen, FleetScreen)
-        await pilot.press("g")
+        await pilot.press("G")
         await pilot.pause()
         assert isinstance(pilot.app.screen, NameScreen)
         # The name it has is there to add to, or to type over.
@@ -682,8 +735,8 @@ def test_what_happens_on_a_pull_request_is_news(world):
                 "approved",
                 PR_URL,
                 checks=github.Checks("passing", passed=27),
-                reviews=github.Reviews(approved=("sam",), threads=3),
-                comments=2,
+                reviews=github.Reviews(approved=("sam",), threads=3, under=2),
+                comments=5,  # however many more are under it, only what's new to you is news
                 updated=NOW + timedelta(minutes=5),
             ),
             pushed=True,
@@ -847,6 +900,144 @@ def test_a_drop_down_in_the_settings_says_what_the_choice_made_in_it_does(world)
     drive(scenario)
 
 
+def bots_said(world: World, **wants: bool) -> None:
+    """Have bots leave a comment each on #7, which Claude makes of what `wants` says."""
+    was = world.github["1111-busy"].pr
+    assert was is not None
+    world.wants = wants
+    world.said = {id: github.Said(id, "greptile", f"what {id} says") for id in wants}
+    unjudged = tuple((id, "2026-09-30T09:00:00Z") for id in wants)
+    world.github["1111-busy"] = BranchStatus(pr=replace(was, unjudged=unjudged), pushed=True)
+
+
+def test_what_bots_say_is_judged_before_any_of_it_counts(world, tmp_path):
+    reviewed(world)
+    bots_said(world, C1=True, C2=False)
+    kept = tmp_path / "prompts" / "judged.json"
+
+    async def scenario(pilot: Pilot) -> None:
+        # GitHub was first asked with nothing judged, and again once Claude had been asked.
+        at = "2026-09-30T09:00:00Z"
+        assert world.judged[0] == {}
+        assert world.judged[-1] == {"C1": (at, True), "C2": (at, False)}
+        assert json.loads(kept.read_text()) == {
+            "asked": judge.ASKED,
+            "comments": {
+                "C1": {"written": at, "wants": True},
+                "C2": {"written": at, "wants": False},
+            },
+        }
+        # Nothing is asked twice, and the next sitting starts with what this one learned.
+        asked = len(world.judged)
+        await asked_again(pilot)
+        assert len(world.judged) == asked + 1 and not fleet(pilot)._judging
+        assert oo(pilot).judged == store.load_judged(judge.ASKED)
+
+    drive(scenario, size=(140, 40))
+
+
+def test_what_claude_cant_judge_counts_for_now_and_is_asked_about_next_time(world, tmp_path):
+    reviewed(world)
+    bots_said(world, C1=False)
+    world.cant_judge = "Claude Code isn't installed on this machine."
+
+    async def scenario(pilot: Pilot) -> None:
+        assert world.judged[-1] == {"C1": ("2026-09-30T09:00:00Z", True)}
+        assert not (tmp_path / "prompts" / "judged.json").exists()
+        assert logged(pilot).count("Couldn't have Claude sort what bots said") == 1
+        assert "isn't installed" in logged(pilot)
+
+    drive(scenario, size=(140, 40))
+
+
+def test_whats_done_with_is_forgotten_at_the_start_and_now_and_then(world, tmp_path, monkeypatch):
+    reviewed(world)
+    folder = tmp_path / "prompts"
+    folder.mkdir()
+    gone = "https://github.com/acme/widgets/pull/99"
+    (folder / "ignored.json").write_text('{"T1": 1, "T2": 2}')
+    judged = {"C1": {"written": "t", "wants": False}, "C2": {"written": "t", "wants": True}}
+    (folder / "judged.json").write_text(json.dumps({"asked": judge.ASKED, "comments": judged}))
+    # An environment Ona no longer lists is in a group, and in the Claude desktop app.
+    grouped = [{"name": "billing", "environments": ["2222-idle", "9999-gone"]}]
+    (folder / "groups.json").write_text(json.dumps({"groups": grouped}))
+    app = claude.ssh_configs_path()
+    app.parent.mkdir(parents=True, exist_ok=True)
+    hosts = [ssh.host("1111-busy"), ssh.host("9999-gone"), "devbox.example.com"]
+    connections = [{"id": str(i), "name": host, "sshHost": host} for i, host in enumerate(hosts)]
+    app.write_text(json.dumps({"configs": connections, "trustedHosts": hosts}))
+    (folder / "manual.json").write_text(json.dumps({"pulls": [PR_URL, gone]}))
+    # What a write that was cut short left behind, an hour and more ago, and one just now.
+    old, fresh = folder / ".settings.json.abcd1234", folder / ".ran.json.wxyz5678"
+    old.write_text("{")
+    fresh.write_text("{")
+    long_ago = time.time() - 2 * 60 * 60
+    os.utime(old, (long_ago, long_ago))
+    world.over = {"T1", "C2", gone}
+
+    async def scenario(pilot: Pilot) -> None:
+        # GitHub is asked about every thread and comment remembered, and about the pull
+        # requests no environment is on any more. Only what it says is done with goes.
+        assert world.swept == [{"T1", "T2", "C1", "C2"}, {gone}]
+        assert json.loads((folder / "ignored.json").read_text()) == {"T2": 2}
+        assert json.loads((folder / "judged.json").read_text())["comments"] == {"C1": judged["C1"]}
+        # The one that's gone has left its group and the app. What isn't oo's stays.
+        assert json.loads((folder / "groups.json").read_text()) == {
+            "groups": [{"name": "billing", "environments": ["2222-idle"]}]
+        }
+        assert json.loads(app.read_text())["trustedHosts"] == [hosts[0], hosts[2]]
+        assert json.loads((folder / "manual.json").read_text()) == {"pulls": [PR_URL]}
+        assert not old.exists() and fresh.exists()
+        said = "✓ Forgot what's done with 1 ignored thread, 1 judged comment, "
+        said += "1 pull request left out of updates, 1 deleted environment in a group, "
+        assert said + "1 Claude app connection, 1 leftover file" in logged(pilot)
+        # It's not done again for a while, however often GitHub answers.
+        await asked_again(pilot)
+        assert len(world.swept) == 2
+        # Then it is, without oo being started again. With nothing more to forget, it says nothing.
+        monkeypatch.setattr(tui, "SWEEP_EVERY", 0.0)
+        await asked_again(pilot)
+        assert world.swept[2:] == [{"T2", "C1"}]
+        assert logged(pilot).count("Forgot what's done with") == 1
+
+    drive(scenario, size=(140, 40))
+
+
+def test_a_bots_thread_oo_set_aside_can_be_brought_back(world, tmp_path):
+    at = "2026-09-30T09:00:00Z"
+    report = github.Remark(
+        "thread", "greptile", "Reviewed 3 files.", where="a.py:1", id="T1", bot=True,
+        aside=True, bots=(("C1", at),),
+    )  # fmt: skip
+    asks = github.Remark("thread", "kim", "Why?", where="b.py:2", id="T2")
+    world.pull = github.Detail(7, PR_URL, "open", threads=(report, asks))
+    kept = tmp_path / "prompts" / "judged.json"
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.pause()
+        # Only the one that wants something is listed, but both are there to choose from.
+        assert thread_rows(screen) == ["▸ kim · b.py:2\n    Why?"]
+        await pilot.press("i")
+        await pilot.pause()
+        choosing = pilot.app.screen
+        assert isinstance(choosing, ThreadsScreen)
+        listed = choosing.query_one(OptionList)
+        marks = [str(listed.get_option_at_index(i).prompt)[:9] for i in range(2)]
+        assert marks == ["set aside", "         "]
+        await pilot.press("enter", "escape")
+        await pilot.pause()
+        # What the bot said there is taken to want something after all.
+        assert json.loads(kept.read_text())["comments"] == {"C1": {"written": at, "wants": True}}
+        assert (
+            not (tmp_path / "prompts" / "ignored.json").exists()
+            or json.loads((tmp_path / "prompts" / "ignored.json").read_text()) == {}
+        )
+
+    drive(scenario)
+
+
 def test_a_thread_can_be_ignored_until_more_is_said_in_it(world, tmp_path):
     def pull(*, ignored: bool = False, replies: int = 0) -> github.Detail:
         thread = github.Remark(
@@ -979,6 +1170,18 @@ def failing(world: World, head: str = "c" * 40, state: str = "open", **more) -> 
     world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, state, PR_URL, **about), pushed=True)
 
 
+async def on_github(pilot: Pilot, key: str) -> GitHubScreen:
+    """Press g for what to do about the pull request of what's showing, and then the key
+    for one of them."""
+    await pilot.press("g")
+    await until(pilot, lambda: isinstance(pilot.app.screen, GitHubScreen), "what to do")
+    menu = pilot.app.screen
+    assert isinstance(menu, GitHubScreen)
+    await pilot.press(key)
+    await pilot.pause()
+    return menu
+
+
 async def asked_again(pilot: Pilot) -> None:
     """Have GitHub asked again, and wait for all that follows from its answer."""
     fleet(pilot).action_reload()
@@ -992,18 +1195,22 @@ def updating(world, tmp_path):
     (tmp_path / "prompts" / "settings.json").write_text('{"auto_update": true}')
 
 
-def test_m_updates_a_pull_requests_branch_once_its_checks_have_failed(world):
+def test_g_then_m_updates_a_pull_requests_branch_once_its_checks_have_failed(world):
     async def scenario(pilot: Pilot) -> None:
-        # With nothing failed there's nothing to run again, so there's no key for it.
-        assert "update branch" not in keys(fleet(pilot))
-        await pilot.press("m")
+        # With nothing failed there's nothing to run again, so it can't be chosen.
+        assert "g GitHub" in keys(fleet(pilot))
+        menu = await on_github(pilot, "m")
+        assert pilot.app.screen is menu
+        assert menu.missing[GitHubScreen.UPDATE] == "its checks haven't failed"
+        assert menu.query_one(OptionList).get_option(GitHubScreen.UPDATE).disabled
+        await pilot.press("escape")
         await settle(pilot)
         assert world.updated == []
         failing(world)
         await asked_again(pilot)
         # It's yours to ask for: nothing is updated until the settings say so.
-        assert world.updated == [] and "m update branch" in keys(fleet(pilot))
-        await pilot.press("m")
+        assert world.updated == []
+        await on_github(pilot, "m")
         await until(pilot, lambda: world.updated, "GitHub to be asked")
         await settle(pilot)
         # Only if its branch is still where oo last saw it, and by merging unless told not to.
@@ -1011,14 +1218,14 @@ def test_m_updates_a_pull_requests_branch_once_its_checks_have_failed(world):
         assert "✓ Merged its base into the branch of #7 on sam/busy" in logged(pilot)
         # The same key does the same in its details. What GitHub won't do, it says.
         screen = await open_details(pilot)
-        assert "m update branch" in keys(screen)
+        assert "g GitHub" in keys(screen)
         world.wont_update = github.UpToDate("There are no new commits on the base branch.")
-        await pilot.press("m")
+        await on_github(pilot, "m")
         await until(pilot, lambda: len(world.updated) == 2, "GitHub to be asked")
         await settle(pilot)
         assert "! #7 on sam/busy already has all of its base" in logged(pilot)
         world.wont_update = github.GitHubError("merge conflict between base and head")
-        await pilot.press("m")
+        await on_github(pilot, "m")
         await until(pilot, lambda: len(world.updated) == 3, "GitHub to be asked")
         await settle(pilot)
         said = "! Couldn't update the branch of #7 on sam/busy.\n  merge conflict between"
@@ -1101,12 +1308,12 @@ def test_a_pull_request_can_be_left_out_of_the_updates_oo_makes_itself(world, up
     kept = tmp_path / "prompts" / "manual.json"
 
     async def scenario(pilot: Pilot) -> None:
-        assert "M stop auto-update" in keys(fleet(pilot))
-        await pilot.press("M")
-        await pilot.pause()
+        menu = await on_github(pilot, "u")
+        assert "Leave its branch for you to update" in str(menu.things[2][2])
         assert json.loads(kept.read_text()) == {"pulls": [PR_URL]}
         assert "✓ Leaving the branch of #7 on sam/busy for you to update" in logged(pilot)
-        assert "M auto-update again" in keys(fleet(pilot))
+        menu = await on_github(pilot, "escape")
+        assert menu.things[2][2] == "Have oo update its branch again when its checks fail"
         # The list says so beside its checks, since that's what it changes.
         assert rows(pilot)[0][5] == "✓ · manual"
         failing(world, title="Add it")
@@ -1115,14 +1322,14 @@ def test_a_pull_request_can_be_left_out_of_the_updates_oo_makes_itself(world, up
         assert rows(pilot)[0][5] == "✕ 1 · manual"
         assert "left for you to update" in shown(fleet(pilot).query_one("#detail", Static))
         # Put back, it's updated there and then: its checks have failed already.
-        await pilot.press("M")
+        await on_github(pilot, "u")
         await until(pilot, lambda: world.updated, "GitHub to be asked")
         await settle(pilot)
         assert world.updated == [("PR_7", "c" * 40, "merge")]
         assert json.loads(kept.read_text()) == {"pulls": []}
         assert rows(pilot)[0][5] == "✕ 1"
         # One left out is forgotten once it's merged.
-        await pilot.press("M")
+        await on_github(pilot, "u")
         world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, "merged", PR_URL), pushed=True)
         await asked_again(pilot)
         assert json.loads(kept.read_text()) == {"pulls": []}
@@ -1284,7 +1491,7 @@ def test_the_strip_says_who_is_being_asked_for_as_long_as_they_are(world, monkey
         ona_answers.wait(5)
         return listed(timeout)
 
-    def lookup(envs, more=False, ignored=None, blocking=()):
+    def lookup(envs, more=False, ignored=None, blocking=(), judged=None):
         github_answers.wait(5)
         return dict(world.github)
 
@@ -1298,12 +1505,12 @@ def test_the_strip_says_who_is_being_asked_for_as_long_as_they_are(world, monkey
                 return text_of(fleet(pilot), "#asking").strip()
 
             # From the start, before there's a list to show.
-            await until(pilot, lambda: asking().endswith("asking Ona"), "Ona to be asked")
+            await until(pilot, lambda: asking().endswith("syncing Ona"), "Ona to be asked")
             first = asking()
             await until(pilot, lambda: asking() != first, "the spinner to turn")
-            assert asking().endswith("asking Ona")
+            assert asking().endswith("syncing Ona")
             ona_answers.set()
-            await until(pilot, lambda: asking().endswith("asking GitHub"), "GitHub to be asked")
+            await until(pilot, lambda: asking().endswith("syncing GitHub"), "GitHub to be asked")
             assert len(rows(pilot)) == 4  # the list is up while GitHub is still being asked
             github_answers.set()
             await settle(pilot)
@@ -1311,7 +1518,7 @@ def test_the_strip_says_who_is_being_asked_for_as_long_as_they_are(world, monkey
             # And each time it's asked again.
             ona_answers.clear()
             await pilot.press("r")
-            await until(pilot, lambda: asking().endswith("asking Ona"), "Ona to be asked again")
+            await until(pilot, lambda: asking().endswith("syncing Ona"), "Ona to be asked again")
             ona_answers.set()
             await settle(pilot)
             assert asking() == ""
@@ -1457,7 +1664,7 @@ def test_the_keys_say_what_each_does_and_not_whether_it_asks_first():
     assert [heading for heading, _ in key_help.fleet(key_help.NOTHING)] == ["The list"]
     group = key_help.fleet(key_help.GROUP)
     assert [heading for heading, _ in group] == ["The group under the cursor", "The list"]
-    assert dict(group[0][1]) == {"g": "Rename it", "d": "Delete it. Its environments stay."}
+    assert dict(group[0][1]) == {"G": "Rename it", "d": "Delete it. Its environments stay."}
     assert dict(group[1][1])["n"] == "Create an environment, with this group chosen"
     asking = key_help.details(key_help.PERMISSION)
     assert [key for key, _ in asking[0][1]] == ["y", "a", "n"]
@@ -2139,7 +2346,7 @@ def test_one_on_its_way_follows_its_group_to_a_new_name(world, tmp_path, monkeyp
         await open_form(pilot)
         await pilot.press("enter")
         await until(pilot, lambda: world.calls, "Ona to be asked")
-        await pilot.press("g")
+        await pilot.press("G")
         await pilot.pause()
         await pilot.press(*"Stock", "enter")  # typed over the name it had
         await pilot.pause()
@@ -4111,3 +4318,169 @@ def test_oo_ui_needs_a_terminal():
 
 def test_refresh_is_often_enough_to_feel_live():
     assert tui.REFRESH <= 10
+
+
+def blue(pilot: Pilot, row: int = 0) -> bool:
+    """Whether the pull request's number in a row of the list is blue."""
+    number = fleet(pilot).query_one(EnvTable).get_row_at(row)[4]
+    color = number.get_style_at_offset(Console(), 0).color
+    return color is not None and color.name == render.BLUE
+
+
+def test_g_then_a_has_github_merge_a_pull_request_itself_and_its_number_goes_blue(world):
+    waiting = PullRequest(7, "open", PR_URL, title="Add it", id="PR_7", mine=True)
+    world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert not blue(pilot)
+        menu = await on_github(pilot, "a")
+        assert menu.things[0][2] == "Have GitHub merge it once it can"
+        await until(pilot, lambda: world.merging, "GitHub to be asked")
+        await settle(pilot)
+        assert world.merging == [("PR_7", True)]
+        assert "✓ GitHub will merge #7 on sam/busy itself once it can" in logged(pilot)
+        # The number says so there and then, and goes on saying so once GitHub does.
+        assert blue(pilot) and rows(pilot)[0][4] == "#7 open"  # the colour is all that says so
+        world.github["1111-busy"] = BranchStatus(pr=replace(waiting, automerge=True), pushed=True)
+        await asked_again(pilot)
+        assert blue(pilot)
+        # The same key turns it off again, here or in its details.
+        await open_details(pilot)
+        menu = await on_github(pilot, "a")
+        assert menu.things[0][2] == "Stop GitHub merging it once it can"
+        await until(pilot, lambda: len(world.merging) == 2, "GitHub to be asked")
+        await settle(pilot)
+        assert world.merging[1] == ("PR_7", False)
+        assert "✓ GitHub won't merge #7 on sam/busy itself any more" in logged(pilot)
+        await pilot.press("escape")
+        await pilot.pause()
+        assert not blue(pilot)
+        # Turning it off yourself isn't news when GitHub next answers.
+        world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+        await asked_again(pilot)
+        assert "won't be merging" not in logged(pilot)
+
+    drive(scenario)
+
+
+def test_github_saying_no_to_auto_merge_is_passed_on(world):
+    ready = PullRequest(7, "approved", PR_URL, id="PR_7", checks=github.Checks("passing", passed=3))
+    world.github["1111-busy"] = BranchStatus(pr=ready, pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        # With no merge queue to join, one that's ready has nothing for GitHub to wait for.
+        world.wont_merge = github.Clean("Pull request is in clean status")
+        await on_github(pilot, "a")
+        await until(pilot, lambda: world.merging, "GitHub to be asked")
+        await settle(pilot)
+        assert isinstance(pilot.app.screen, FleetScreen)
+        assert "! #7 on sam/busy can be merged as it stands" in logged(pilot)
+        world.wont_merge = github.GitHubError("Auto merge is not allowed for this repository")
+        await on_github(pilot, "a")
+        await until(pilot, lambda: len(world.merging) == 2, "GitHub to be asked")
+        await settle(pilot)
+        said = "! Couldn't turn auto-merge on for #7 on sam/busy.\n  Auto merge is not allowed"
+        assert said in logged(pilot) and not blue(pilot)
+
+    drive(scenario)
+
+
+def test_one_thats_ready_goes_in_the_merge_queue_only_once_you_say_so(world):
+    passed = github.Checks("passing", passed=3)
+    ready = PullRequest(7, "approved", PR_URL, id="PR_7", checks=passed)
+    world.github["1111-busy"] = BranchStatus(pr=ready, pushed=True, queue=21)
+
+    async def scenario(pilot: Pilot) -> None:
+        await on_github(pilot, "a")
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen) and asked.key == "y"
+        assert asked.question == "Put #7 on sam/busy in the merge queue?"
+        await pilot.press("n")
+        await settle(pilot)
+        assert world.merging == []
+        await on_github(pilot, "a")
+        await pilot.press("y")
+        await until(pilot, lambda: world.merging, "GitHub to be asked")
+        await settle(pilot)
+        assert world.merging == [("PR_7", True)]
+        # Going into the queue is the news then, and not that it's no longer waiting to.
+        world.github["1111-busy"] = BranchStatus(
+            pr=replace(ready, queued=22, queue=22), pushed=True, queue=22
+        )
+        await asked_again(pilot)
+        assert "#7 on sam/busy: it's in the merge queue" in logged(pilot)
+        assert "won't be merging" not in logged(pilot)
+
+    drive(scenario)
+
+
+def test_g_then_a_takes_a_pull_request_out_of_the_merge_queue_once_you_mean_it(world):
+    queued = PullRequest(7, "approved", PR_URL, id="PR_7", queued=3, queue=22)
+    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True, queue=22)
+
+    async def scenario(pilot: Pilot) -> None:
+        menu = await on_github(pilot, "a")
+        assert menu.things[0][2] == "Take it out of the merge queue"
+        assert menu.missing[GitHubScreen.UPDATE] == "the merge queue sees to that"
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen)
+        assert asked.caution == "It loses its place there, 3 of 22."
+        await pilot.press("y")  # it takes the capital
+        await pilot.pause()
+        assert pilot.app.screen is asked and world.dequeued == []
+        await pilot.press("Y")
+        await until(pilot, lambda: world.dequeued, "GitHub to be asked")
+        await settle(pilot)
+        assert world.dequeued == ["PR_7"] and world.merging == []
+        assert "✓ Took #7 on sam/busy out of the merge queue" in logged(pilot)
+        assert rows(pilot)[0][5] == ""  # it's no longer queued 3
+        # An answer GitHub was already putting together doesn't put it back.
+        fleet(pilot)._github_answered(dict(world.github), time.monotonic() - 60)
+        assert rows(pilot)[0][5] == ""
+        assert "out of the merge queue\n" not in logged(pilot).replace("✓ Took", "")
+
+    drive(scenario)
+
+
+def test_github_no_longer_merging_a_pull_request_itself_is_bad_news(world):
+    waiting = PullRequest(7, "open", PR_URL, id="PR_7", automerge=True)
+    world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert blue(pilot)
+        world.github["1111-busy"] = BranchStatus(pr=replace(waiting, automerge=False), pushed=True)
+        await asked_again(pilot)
+        assert "! #7 on sam/busy: GitHub won't be merging it itself any more" in logged(pilot)
+        assert not blue(pilot)
+
+    drive(scenario)
+
+
+def test_the_github_menu_greys_out_what_cant_be_done_and_needs_a_pull_request(world):
+    async def scenario(pilot: Pilot) -> None:
+        # sam/idle has no pull request, so there's nothing to ask about, and no key for it.
+        await pilot.press("down")
+        assert chosen(pilot) == "2222-idle" and "g GitHub" not in keys(fleet(pilot))
+        await pilot.press("g")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
+        # sam/wrapped's is merged, with nowhere GitHub said it is.
+        await pilot.press("down", "down")
+        assert chosen(pilot) == "4444-done"
+        menu = await on_github(pilot, "a")
+        assert pilot.app.screen is menu and world.merging == []
+        assert menu.missing == {
+            GitHubScreen.MERGE: "it's merged",
+            GitHubScreen.UPDATE: "it's merged",
+            GitHubScreen.LEAVE: "that's off in the settings",
+            GitHubScreen.OPEN: "it has no address yet",
+        }
+        await pilot.press("g")  # the key that brought it up puts it away
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
+        # o opens the pull request in the browser, as o then p does.
+        await pilot.press("up", "up", "up")
+        await on_github(pilot, "o")
+        assert world.opened == [PR_URL]
+
+    drive(scenario)

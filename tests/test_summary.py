@@ -73,6 +73,13 @@ def test_generate_asks_claude_code_here_with_nothing_to_act_with(claude):
     assert kwargs["cwd"]
 
 
+def test_generate_can_be_someone_other_than_a_writer_of_summaries(claude):
+    ran, _ = claude
+    summary.generate("x", role="You sort comments.")
+    [(args, _)] = ran
+    assert args[args.index("--system-prompt") + 1] == "You sort comments."
+
+
 def test_generate_takes_your_choice_of_model(claude, monkeypatch):
     ran, _ = claude
     monkeypatch.setenv("OO_SUMMARY_MODEL", "opus")

@@ -149,6 +149,77 @@ class OpenScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+class GitHubScreen(ModalScreen[str | None]):
+    """What to do about an environment's pull request on GitHub: move to one and press
+    Enter, or press its key.
+
+    `doing` says what each would do as things stand, for the ones that go either way. One
+    that can't be done is listed all the same, greyed out, with why not from `missing`, and
+    can't be chosen.
+    """
+
+    # What it gives back for each.
+    MERGE, UPDATE, LEAVE, OPEN = "merge", "update", "leave", "open"
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("a", f"choose('{MERGE}')", show=False),
+        Binding("m", f"choose('{UPDATE}')", show=False),
+        Binding("u", f"choose('{LEAVE}')", show=False),
+        Binding("o,p", f"choose('{OPEN}')", show=False),
+        Binding("escape,g,q", "cancel", show=False),
+    ]
+
+    def __init__(
+        self,
+        what: str,
+        doing: Mapping[str, str] | None = None,
+        missing: Mapping[str, str] | None = None,
+    ):
+        super().__init__()
+        self.what = what
+        self.missing = missing or {}
+        doing = doing or {}
+        # The key for each, and what it does.
+        self.things: list[tuple[str, str, str]] = [
+            ("a", self.MERGE, doing.get(self.MERGE) or "Have GitHub merge it once it can"),
+            ("m", self.UPDATE, "Update its branch from its base"),
+            ("u", self.LEAVE, doing.get(self.LEAVE) or "Leave its branch for you to update"),
+            ("o p", self.OPEN, "Open it on GitHub, in your browser"),
+        ]
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box fit"):
+            yield Label(self.what, classes="title", markup=False)
+            yield OptionList(*(self._option(*thing) for thing in self.things), id="things")
+            yield Static(footer.line([("enter", "do it"), ("esc", "cancel")]), classes="keys")
+
+    def _option(self, key: str, thing: str, label: str) -> Option:
+        why = self.missing.get(thing, "")
+        said = Text.assemble(
+            (f"{key:<5}", render.FAINT if why else "bold"),
+            (label, render.FAINT if why else ""),
+            (f"  {why}" if why else "", render.FAINT),
+        )
+        return Option(said, id=thing, disabled=bool(why))
+
+    def on_mount(self) -> None:
+        # The cursor starts on the first thing that can be done.
+        able = [i for i, (_, thing, _) in enumerate(self.things) if thing not in self.missing]
+        self.query_one(OptionList).highlighted = able[0] if able else None
+
+    @on(OptionList.OptionSelected)
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(event.option.id)
+
+    def action_choose(self, thing: str) -> None:
+        if thing in self.missing:
+            self.app.bell()  # it can't be done as things stand
+        else:
+            self.dismiss(thing)
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
 class SettingsScreen(ModalScreen[Settings | None]):
     """What oo ui does of its own accord, for you to turn on or off. It's kept on this machine."""
 
@@ -167,8 +238,8 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 "Flag comments that are new to me",
                 "A pull request is flagged as wanting you when its threads have comments "
                 "new to you: someone else's, made since you last commented on it, with no "
-                "reaction of yours. So is one with comments like those under it, unless a "
-                "bot wrote them.",
+                "reaction of yours. So is one with comments like those under it. A bot's "
+                "only count once Claude has found something in them for you to do.",
             ),
             attention.BLOCK: (
                 "Treat them as blocking",
@@ -368,6 +439,9 @@ class ThreadsScreen(ModalScreen[set[str] | None]):
     An ignored thread is treated as if it weren't there, until someone says more in it.
     It's for the ones that want no answer and shouldn't be resolved either. Gives back the
     IDs of the ones to ignore.
+
+    Ones oo has set aside itself are here too: a program's, with nothing in them judged to
+    want anything of you. Those start out chosen, and leaving one out brings it back.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "done", "Done")]
@@ -375,14 +449,15 @@ class ThreadsScreen(ModalScreen[set[str] | None]):
     def __init__(self, threads: list[Remark]):
         super().__init__()
         self.threads = threads
-        self.chosen = {thread.id for thread in threads if thread.ignored}
+        self.chosen = {thread.id for thread in threads if thread.ignored or thread.aside}
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box wide threads"):
             yield Label("Review threads to ignore", classes="title")
             yield Static(
                 "An ignored thread isn't counted or listed as unresolved, until more is "
-                "said in it.",
+                "said in it. oo sets aside a bot's thread itself when Claude finds nothing "
+                "in it for you to do: stop ignoring one to bring it back.",
                 classes="note",
                 markup=False,
             )
@@ -403,7 +478,7 @@ class ThreadsScreen(ModalScreen[set[str] | None]):
             listed.add_option(
                 Option(
                     Text.assemble(
-                        ("ignored  " if thread.id in self.chosen else "         ", render.AMBER),
+                        (self._mark(thread), render.AMBER),
                         (thread.where or "general", "bold"),
                         (f"  {thread.author}  ", render.FAINT),
                         first[:120],
@@ -412,6 +487,12 @@ class ThreadsScreen(ModalScreen[set[str] | None]):
                 )
             )
         listed.highlighted = min(cursor, max(listed.option_count - 1, 0))
+
+    def _mark(self, thread: Remark) -> str:
+        """Whether a thread is out of the count, and whose doing that is: yours or oo's."""
+        if thread.id not in self.chosen:
+            return "           "
+        return "set aside  " if thread.aside else "ignored    "
 
     @on(OptionList.OptionSelected)
     def _picked(self, event: OptionList.OptionSelected) -> None:

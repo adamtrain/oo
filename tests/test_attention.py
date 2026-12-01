@@ -38,10 +38,10 @@ def test_a_stopped_environment_is_never_idle():
     assert kinds(env(active="2026-09-01T12:00:00Z"), None) == []
 
 
-def test_a_merged_pull_request_makes_it_safe_to_delete():
+def test_a_merged_pull_request_is_said_without_saying_what_to_do_about_it():
     [flag] = attention.flags(env(), MERGED, now=NOW)
     assert (flag.kind, flag.short) == ("merged", "merged")
-    assert "#12" in flag.detail and "safe to delete" in flag.detail
+    assert flag.detail == "Pull request #12 is merged."
 
 
 def test_a_merged_pull_request_with_work_left_behind_says_so():
@@ -143,6 +143,15 @@ def test_a_pull_request_thats_ready_is_good_news():
     ready = pull("approved", checks=Checks("passing", passed=3), reviews=Reviews(approved=("s",)))
     [flag] = attention.review(ready)
     assert (flag.kind, flag.short, flag.good) == ("ready", "ready to merge", True)
+
+
+def test_one_github_is_to_merge_itself_isnt_said_to_be_ready():
+    passing, approved = Checks("passing", passed=3), Reviews(approved=("s",))
+    ready = pull("approved", checks=passing, reviews=approved, automerge=True)
+    assert shorts(ready) == []
+    # What holds it up is still said.
+    failing = pull(checks=Checks("failing", failed=1, passed=2), automerge=True)
+    assert shorts(failing) == ["CI failing"]
 
 
 def test_in_the_merge_queue_a_pull_request_wants_nothing_of_you():

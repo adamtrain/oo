@@ -6,8 +6,8 @@ import contextlib
 import os
 import threading
 import time
-from collections.abc import Callable
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from functools import partial
 from typing import Any, ClassVar
@@ -24,7 +24,7 @@ from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import DataTable, Static
 
-from .. import attention, github, ona, prompts, render, store, tmux
+from .. import attention, claude, github, judge, ona, prompts, render, store, tmux
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
 from ..envs import Env, branch_prefix, by_branch
@@ -37,6 +37,7 @@ from .help import HelpScreen
 from .library import BACKGROUND, COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import (
     ConfirmScreen,
+    GitHubScreen,
     GroupScreen,
     LogScreen,
     NameScreen,
@@ -52,6 +53,10 @@ REFRESH = 10.0
 GITHUB_EVERY = 60.0
 # And how often it's asked while a pull request is in the merge queue, where things move.
 QUEUED_EVERY = 30.0
+# How often oo forgets what it keeps that nothing wants any more, and how many lines of what
+# it's done it goes on holding.
+SWEEP_EVERY = 15 * 60.0
+HISTORY = 2000
 # Seconds between the keeper's own looks at whether bk needs signing in anywhere, and how old
 # the list on screen can get before it asks Ona what's running for itself.
 KEEP_EVERY = REFRESH
@@ -66,6 +71,9 @@ FLAG = "▲"
 NO_PR = "-"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
+# What can be changed about how a pull request merges: GitHub is to merge it itself once it
+# can, or isn't any more, or it comes out of the merge queue.
+ON, OFF, OUT = "on", "off", "out"
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Agents", "Attention", "Review", "Active", "CI", "Changes")
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
@@ -128,12 +136,11 @@ class FleetScreen(Screen[None]):
         Binding("o", "open", show=False),
         Binding("l", "library", show=False),
         Binding("b", "results", show=False),
-        Binding("m", "update_branch", show=False),
-        Binding("M", "auto_update", show=False),
         Binding("s", "start_stop", show=False),
         Binding("d", "delete", show=False),
         Binding("n", "new", show=False),
-        Binding("g", "group", show=False),
+        Binding("g", "github", show=False),
+        Binding("G", "group", show=False),
         Binding("comma", "settings", show=False),
         Binding("question_mark", "help", show=False),
         Binding("L", "log", show=False),
@@ -149,6 +156,8 @@ class FleetScreen(Screen[None]):
         self.settings = Settings.load()
         self.groups = Groups.load()
         self._arriving: list[Arriving] = []
+        # The ones Ona has said it made, and put in a group, that it has yet to list.
+        self._unlisted: set[str] = set()
         self.keeper = Keeper()
         self.keeper.off = not self.settings.keep_bk
         self.threads: list[threading.Thread] = []
@@ -160,6 +169,7 @@ class FleetScreen(Screen[None]):
         self._leaving = threading.Event()
         self._listed = 0.0  # when Ona last gave us the list, on the monotonic clock
         self._loading = False
+        self._again = False  # whether to ask again once what's being asked has answered
         self._asking = ""  # who's being asked just now, Ona or GitHub, if either is
         self._spinner: Timer | None = None
         self._frame = 0
@@ -181,7 +191,14 @@ class FleetScreen(Screen[None]):
         # how many times running oo has updated each without being asked.
         self.manual: set[str] = store.load_manual()
         self._updated: dict[str, str] = {}
+        # What you've changed about a pull request's merging, by address, and when: an
+        # answer GitHub was asked for before then doesn't know of it.
+        self._ours: dict[str, tuple[float, dict[str, Any]]] = {}
         self._tries: dict[str, int] = {}
+        # The comments programs have left that are with Claude to be judged just now, by ID.
+        self._judging: set[str] = set()
+        self._judge_warned = False
+        self._swept: float | None = None  # when oo last forgot what nothing wants, if it has
         # The watch kept on the Claude Code sessions of each running environment, by its ID.
         self._watches: dict[str, tmux.Watch] = {}
         self._ssh_setup = threading.Lock()
@@ -258,8 +275,16 @@ class FleetScreen(Screen[None]):
             self.spawn(self._load)
 
     def action_reload(self) -> None:
+        """Ask Ona and GitHub again now. If they're being asked already, that may be with
+        what's since changed, so they're asked once more when it's done."""
         self._github_asked = 0.0
+        self._again = self._loading
         self.reload()
+
+    def _catch_up(self) -> None:
+        if self._again:
+            self._again = False
+            self.reload()
 
     def _watch_sessions(self) -> None:
         """Keep a watch on the Claude Code sessions of each running environment, and no other.
@@ -332,9 +357,10 @@ class FleetScreen(Screen[None]):
             # Said before the next round can start, so that it can't unsay that one's.
             self.on_ui(self.asking, "")
             self._loading = False
+            self.on_ui(self._catch_up)
 
     def asking(self, who: str) -> None:
-        """Say at the end of the strip that `who` is being asked, or with "" that nobody is."""
+        """Say at the end of the strip that `who` is being synced, or with "" that nobody is."""
         self._asking = who
         self._busy()
 
@@ -359,7 +385,7 @@ class FleetScreen(Screen[None]):
         said = Text()
         if self._working or self._asking:
             said = Text(f"{SPINNER[self._frame % len(SPINNER)]} ", style=render.ACCENT)
-            said.append_text(self._working or Text(f"asking {self._asking}", style=render.FAINT))
+            said.append_text(self._working or Text(f"syncing {self._asking}", style=render.FAINT))
         self.query_one("#asking", Static).update(said)
 
     def _ask_github(self, envs: list[Env]) -> None:
@@ -371,10 +397,15 @@ class FleetScreen(Screen[None]):
         if self._no_gh or (about == self._github_about and waited < every):
             return
         self._github_asked, self._github_about = time.monotonic(), about
+        sent = self._github_asked
         self.on_ui(self.asking, "GitHub")
         try:
             found = github.lookup(
-                envs, more=True, ignored=dict(self.oo.ignored), blocking=self.settings.blocking
+                envs,
+                more=True,
+                ignored=dict(self.oo.ignored),
+                blocking=self.settings.blocking,
+                judged=self.oo.verdicts(),
             )
         except NoGh:
             self._no_gh = True
@@ -382,10 +413,11 @@ class FleetScreen(Screen[None]):
         except GitHubError as e:
             self.on_ui(self._github_failed, str(e))
             return
-        self.on_ui(self._github_answered, found)
+        self.on_ui(self._github_answered, found, sent)
 
     def _loaded(self, envs: list[Env]) -> None:
         self.envs = envs
+        self._unlisted -= {env.id for env in envs}
         self._expect()
         self._answered = True
         if self._problem:
@@ -394,6 +426,8 @@ class FleetScreen(Screen[None]):
         self.draw()
         self._tidy()
         self._watch_sessions()
+        if self._no_gh or self._github_problem:
+            self._sweep_if_due()  # with no word from GitHub, there's still some tidying to do
         # Something may have started running, so the keeper looks now rather than in a while.
         self._listed = time.monotonic()
         self._nudge.set()
@@ -401,8 +435,8 @@ class FleetScreen(Screen[None]):
     def _tidy(self) -> None:
         """Put away the close-ups of environments that no longer exist, and their sessions."""
         here = {e.id for e in self.envs}
-        # Only ones deleted from here leave their groups. Ona not listing one could just mean
-        # you're signed in somewhere else for now.
+        # Ones deleted from here leave their groups at once. The rest that Ona stops listing
+        # leave when oo next forgets what's done with.
         if gone := self._deleting - here:
             self._deleting -= gone
             for env_id in gone:
@@ -420,12 +454,159 @@ class FleetScreen(Screen[None]):
             self.log_line(render.error_line(message), detail)
         self._title()
 
-    def _github_answered(self, found: dict[str, BranchStatus]) -> None:
+    def _github_answered(self, found: dict[str, BranchStatus], sent: float = 0.0) -> None:
+        found = self._with_ours(found, sent or time.monotonic())
         before, self.github, self._github_problem = self.github, found, ""
         if before is not None:
             self._news(before, found)  # the first answer is how things stand, not news
         self._keep_up()
         self.draw()
+        self.judge(pair for status in found.values() if status.pr for pair in status.pr.unjudged)
+        self._sweep_if_due()
+
+    # What programs say on pull requests, which Claude sorts into what wants you and what
+    # doesn't. Nothing of theirs is counted until it has.
+
+    def judge(self, comments: Iterable[tuple[str, str]]) -> None:
+        """Have Claude judge what programs have said, off to one side, and GitHub asked again
+        once it has. Each comment comes as its ID, and when it was written."""
+        due = {id: written for id, written in comments if id not in self._judging}
+        if due:
+            self._judging |= due.keys()
+            self.spawn(partial(self._judge, due))
+
+    def _judge(self, due: dict[str, str]) -> None:
+        """Get what was said from GitHub and ask Claude about it. Runs off to one side.
+
+        Where GitHub won't say what was said, it waits for the next time it's asked. Where
+        Claude can't be asked, each is taken to want something of you, for this sitting.
+        """
+        kept: dict[str, tuple[str, bool]] = {}
+        taken: dict[str, tuple[str, bool]] = {}
+        try:
+            comments = github.said(due.keys())
+        except GitHubError:
+            comments = []
+        if comments:
+            try:
+                found = judge.judge(comments)
+            except judge.JudgeError as e:
+                taken = {comment.id: (due[comment.id], True) for comment in comments}
+                self.on_ui(self._judge_failed, str(e))
+            else:
+                kept = {id: (due[id], wants) for id, wants in found.items()}
+        self.on_ui(self._judged, set(due), kept, taken)
+
+    def _judge_failed(self, why: str) -> None:
+        said = "Couldn't have Claude sort what bots said on your pull requests, so it all counts."
+        if not self._judge_warned:  # once a sitting is enough
+            self._judge_warned = True
+            self.log_line(render.warning_line(said), why)
+
+    def _judged(
+        self,
+        asked: set[str],
+        kept: dict[str, tuple[str, bool]],
+        taken: dict[str, tuple[str, bool]],
+    ) -> None:
+        self._judging -= asked
+        self.oo.assumed.update(taken)
+        if kept:
+            self.oo.judged.update(kept)
+            store.save_judged(self.oo.judged, judge.ASKED)
+        if kept or taken:
+            # What's counted has changed, in the list and in any close-up that lists threads.
+            self.action_reload()
+            for details in self.oo.details.values():
+                if details.is_mounted:
+                    details.look_at_pull()
+
+    # Forgetting what oo keeps once nothing wants it: at the start, and now and then after.
+
+    def _sweep_if_due(self) -> None:
+        """Start on that, if it's been a while or hasn't been done yet."""
+        now = time.monotonic()
+        if self._swept is not None and now - self._swept < SWEEP_EVERY:
+            return
+        self._swept = now
+        self._bk_warned &= {env.id for env in self.envs}
+        if len(self.ran) > store.REMEMBERED:
+            # As many as are kept between sittings, and whatever is still going.
+            older = [ran for ran in self.ran[: -store.REMEMBERED] if ran.state == store.WORKING]
+            self.ran[:] = [*older, *self.ran[-store.REMEMBERED :]]
+        # Ona listing nothing at all is likelier you signed in somewhere else than every
+        # environment gone, so nothing is forgotten on the strength of that.
+        here = {env.id for env in self.envs}
+        ungrouped = (self.groups.of.keys() - here - self._unlisted) if here else set()
+        for env_id in ungrouped:
+            self.groups.forget(env_id)
+        if ungrouped:
+            self.groups.save()
+            self.draw()
+        strays: set[str] = set()
+        if self.github is not None:
+            pulls = ((env, self._pull(env)) for env in self.envs)
+            watched = {self._address(env, pull) for env, pull in pulls if pull and pull.open}
+            self._updated = {k: v for k, v in self._updated.items() if k in watched}
+            self._tries = {k: v for k, v in self._tries.items() if k in watched}
+            strays = self.manual - watched
+        ids = self.oo.ignored.keys() | self.oo.judged.keys() | self.oo.assumed.keys()
+        self.spawn(partial(self._sweep, set(ids), strays, here, len(ungrouped)))
+
+    def _sweep(self, ids: set[str], strays: set[str], here: set[str], ungrouped: int) -> None:
+        """Ask GitHub which review threads, comments and pull requests oo remembers are done
+        with, take the environments Ona no longer lists out of the Claude desktop app, and
+        clear away what writes that were cut short left behind. Runs off to one side.
+
+        Only what GitHub says outright is done with is forgotten. If it won't say, that
+        waits for next time. `here` is every environment Ona lists, and `ungrouped` how
+        many that it doesn't have just left their groups.
+        """
+        connections: list[str] = []
+        if here:
+            with contextlib.suppress(claude.ClaudeError):
+                connections = claude.forget(lambda env_id: env_id not in here)
+        done: set[str] = set()
+        shut: set[str] = set()
+        with contextlib.suppress(GitHubError):
+            done = github.over(ids) if ids else done
+            shut = github.closed(strays) if strays else shut
+        cleared = store.tidy()
+        self.on_ui(self._forget, done, shut, cleared, ungrouped, len(connections))
+
+    def _forget(
+        self, done: set[str], shut: set[str], cleared: int, ungrouped: int, connections: int
+    ) -> None:
+        """Drop what the sweep found is done with, and say so if there was any."""
+
+        def count(n: int, what: str) -> str:
+            return f"{n} {what}{'' if n == 1 else 's'}" if n else ""
+
+        threads = done & self.oo.ignored.keys()
+        comments = done & self.oo.judged.keys()
+        pulls = shut & self.manual
+        for thread in threads:
+            del self.oo.ignored[thread]
+        for comment in comments:
+            del self.oo.judged[comment]
+        self.oo.assumed = {k: v for k, v in self.oo.assumed.items() if k not in done}
+        self.manual -= pulls
+        if threads:
+            store.save_ignored(self.oo.ignored)
+        if comments:
+            store.save_judged(self.oo.judged, judge.ASKED)
+        if pulls:
+            store.save_manual(self.manual)
+        forgot = [
+            count(len(threads), "ignored thread"),
+            count(len(comments), "judged comment"),
+            count(len(pulls), "pull request left out of updates"),
+            count(ungrouped, "deleted environment") + " in a group" * bool(ungrouped),
+            count(connections, "Claude app connection"),
+            count(cleared, "leftover file"),
+        ]
+        if said := ", ".join(part for part in forgot if part):
+            self.log_line(render.success_line("Forgot what's done with", said))
 
     def _news(self, before: dict[str, BranchStatus], now: dict[str, BranchStatus]) -> None:
         """Say what's happened on your pull requests since GitHub was last asked."""
@@ -448,14 +629,18 @@ class FleetScreen(Screen[None]):
                 said.append("it's in the merge queue")
             elif new.open and old.queued is not None and not waiting:
                 said.append("it's out of the merge queue")
+            if old.automerge and not new.automerge and new.open and not waiting:
+                said.append("GitHub won't be merging it itself any more")
             if new.reviews and old.reviews and new.reviews.threads > old.reviews.threads:
                 more = new.reviews.threads - old.reviews.threads
                 said.append(f"{more} new review thread{'' if more == 1 else 's'}")
-            if new.comments > old.comments:
-                more = new.comments - old.comments
+            if new.reviews and old.reviews and new.reviews.under > old.reviews.under:
+                # Only what's new to you under it: not your own, nor what a program reported.
+                more = new.reviews.under - old.reviews.under
                 said.append(f"{more} new comment{'' if more == 1 else 's'}")
             if said:
-                bad = any(word in " ".join(said) for word in ("failing", "changes", "stale", "out"))
+                worse = ("failing", "changes", "stale", "out", "won't")
+                bad = any(word in " ".join(said) for word in worse)
                 line = f"#{new.number} on {names[env_id]}: {', '.join(said)}"
                 self.log_line(render.warning_line(line) if bad else render.success_line(line))
                 self.toast(line, "warning" if bad else "information", title="Pull request")
@@ -566,13 +751,9 @@ class FleetScreen(Screen[None]):
         # Its checks are starting again, so GitHub is asked about it next time round.
         self._github_asked = 0.0
 
-    def auto_key(self, env: Env) -> footer.Key:
-        """The key that leaves `env`'s pull request out of the updates oo makes of its own
-        accord, or puts it back. It's only there while they're on, for one they'd reach."""
-        pull = self._pull(env)
-        if not self.settings.auto_update or pull is None or not (pull.open and pull.mine):
-            return None
-        return ("M", "auto-update again" if self._left_out(env) else "stop auto-update")
+    def github_key(self, env: Env) -> footer.Key:
+        """The key that asks what to do about `env`'s pull request, once it has one."""
+        return ("g", "GitHub") if self._pull(env) else None
 
     def _left_out(self, env: Env) -> bool:
         """Whether `env`'s pull request is one oo would update itself, had you not said to
@@ -605,6 +786,145 @@ class FleetScreen(Screen[None]):
             self.toast(f"{said}.", title="Pull request")
             self._keep_up()
             self.draw()
+
+    # What's done about a pull request on GitHub, all from the one menu.
+
+    def github_menu(self, env: Env) -> None:
+        """Ask what to do about `env`'s pull request on GitHub, and do it."""
+        pull = self._pull(env)
+        if pull is None:
+            self.toast(f"{render.names([env])} has no pull request.", "warning")
+            return
+        menu = GitHubScreen
+        doing: dict[str, str] = {}
+        missing: dict[str, str] = {}
+        ended = f"it's {pull.state}"
+        if not pull.open:
+            missing[menu.MERGE] = missing[menu.UPDATE] = ended
+        elif pull.queued is not None:
+            doing[menu.MERGE] = "Take it out of the merge queue"
+            missing[menu.UPDATE] = "the merge queue sees to that"
+        else:
+            if pull.automerge:
+                doing[menu.MERGE] = "Stop GitHub merging it once it can"
+            if not pull.failing:
+                missing[menu.UPDATE] = "its checks haven't failed"
+        if not self.settings.auto_update:
+            missing[menu.LEAVE] = "that's off in the settings"
+        elif not pull.open:
+            missing[menu.LEAVE] = ended
+        elif not pull.mine:
+            missing[menu.LEAVE] = "it isn't yours"
+        elif self._left_out(env):
+            doing[menu.LEAVE] = "Have oo update its branch again when its checks fail"
+        if not pull.url:
+            missing[menu.OPEN] = "it has no address yet"
+        things = {
+            menu.MERGE: self.auto_merge,
+            menu.UPDATE: self.update_branch,
+            menu.LEAVE: self.auto_update,
+            menu.OPEN: self.pull_request,
+        }
+
+        def chosen(thing: str | None) -> None:
+            if thing:
+                things[thing](env)
+
+        what = f"GitHub: #{pull.number} on {render.names([env])}"
+        self.app.push_screen(GitHubScreen(what, doing, missing), chosen)
+
+    def auto_merge(self, env: Env) -> None:
+        """Have GitHub merge `env`'s pull request itself once it can, as its Enable auto-merge
+        button does, or stop it doing that. One in the merge queue is taken out of it.
+
+        It asks first where saying yes does something at once: taking one out of the queue,
+        or turning it on for one that's ready where there's a queue, which puts it in.
+        """
+        pull, status = self._pull(env), self._status(env)
+        if pull is None or not pull.open:
+            self.toast(f"{render.names([env])} has no open pull request.", "warning")
+            return
+        where = f"#{pull.number} on {render.names([env])}"
+        if pull.queued is not None:
+            place = pr.queued(pull.queued, pull.queue).removeprefix("queued ")
+            change = OUT
+            asked = ConfirmScreen(
+                f"Take {where} out of the merge queue?",
+                f"It loses its place there, {place}.",
+                yes="Take it out",
+            )
+        elif pull.ready and not pull.automerge and status and status.queue is not None:
+            change = ON
+            asked = ConfirmScreen(
+                f"Put {where} in the merge queue?",
+                yes="Queue it",
+                note="It's approved and passing, so it goes in now.",
+            )
+        else:
+            self.spawn(partial(self._merge, env, pull, OFF if pull.automerge else ON))
+            return
+
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.spawn(partial(self._merge, env, pull, change))
+
+        self.app.push_screen(asked, answered)
+
+    def _merge(self, env: Env, pull: PullRequest, change: str) -> None:
+        """Have GitHub make the `change`, and say how it went. Runs off to one side."""
+        where = f"#{pull.number} on {render.names([env])}"
+        doing, couldnt = {
+            ON: (f"Turning auto-merge on for {where}…", "Couldn't turn auto-merge on for"),
+            OFF: (f"Turning auto-merge off for {where}…", "Couldn't turn auto-merge off for"),
+            OUT: (f"Taking {where} out of the merge queue…", "Couldn't dequeue"),
+        }[change]
+        self.say.doing(doing)
+        try:
+            if change == OUT:
+                github.dequeue(pull.id)
+            else:
+                github.auto_merge(pull.id, on=change == ON)
+        except github.Clean:
+            ready = f"{where} can be merged as it stands, so GitHub has nothing to wait for."
+            self.on_ui(self._not_updated, ready, False)
+        except GitHubError as e:
+            self.on_ui(self._not_updated, f"{couldnt} {where}.", False, str(e))
+        else:
+            self.on_ui(self._merge_changed, env, pull, change)
+        finally:
+            self.say.doing("")
+
+    def _merge_changed(self, env: Env, pull: PullRequest, change: str) -> None:
+        where = f"#{pull.number} on {render.names([env])}"
+        said = {
+            ON: f"GitHub will merge {where} itself once it can",
+            OFF: f"GitHub won't merge {where} itself any more",
+            OUT: f"Took {where} out of the merge queue",
+        }[change]
+        self.log_line(render.success_line(said))
+        self.toast(f"{said}.", title="Pull request")
+        # What's on the screen says so right away, and GitHub is asked next time round. An
+        # answer it was already putting together is from before this, so it's put right.
+        now: dict[str, Any] = {"automerge": change == ON}
+        if change == OUT:
+            now["queued"] = None
+        self._ours[self._address(env, pull)] = (time.monotonic(), now)
+        if self.github is not None:
+            self.github = self._with_ours(self.github, 0.0)
+        self._github_asked = 0.0
+        self.draw()
+
+    def _with_ours(self, found: dict[str, BranchStatus], sent: float) -> dict[str, BranchStatus]:
+        """`found`, an answer GitHub was asked for at `sent`, with what you've changed about
+        a pull request's merging since then, which it's too old to know of."""
+        envs = {env.id: env for env in self.envs}
+        self._ours = {key: ours for key, ours in self._ours.items() if ours[0] > sent}
+        fixed = dict(found)
+        for env_id, status in found.items():
+            pull, env = status.pr, envs.get(env_id)
+            if pull and env and (ours := self._ours.get(self._address(env, pull))):
+                fixed[env_id] = replace(status, pr=replace(pull, **ours[1]))
+        return fixed
 
     # Keeping bk signed in.
 
@@ -913,7 +1233,8 @@ class FleetScreen(Screen[None]):
             lines.append(Text(f"Uncommitted: {listed}", style=render.FAINT))
         pull = status.pr if status else None
         if pull is not None and pull.title:
-            number = (f"#{pull.number}", links.to(pull.url, render.FAINT) if pull.url else "")
+            look = render.BLUE if pull.open and pull.automerge else render.FAINT
+            number = (f"#{pull.number}", links.to(pull.url, look) if pull.url else "")
             lines.append(Text.assemble(number, " ", pull.title))
             # In the merge queue its place there is all there is to say of it.
             reviews = pr.reviews(pull, self.settings.threads_block)
@@ -950,7 +1271,7 @@ class FleetScreen(Screen[None]):
         rest = [("n", "new"), ("r", "refresh"), ("L", "log"), (",", "settings"), ("?", "keys")]
         if self.selected_group:
             shown = [
-                ("g", "rename group"),
+                ("G", "rename group"),
                 ("d", "delete group"),
                 results,
                 ("n", "new in it"),
@@ -959,18 +1280,16 @@ class FleetScreen(Screen[None]):
         elif env is None:
             shown = [results, *rest]
         else:
-            pull = self._pull(env)
             stopped = env.phase == "stopped"
             shown = [
                 ("enter", "details"),
                 ("o", "open"),
-                ("m", "update branch") if pull and pull.failing else None,
+                self.github_key(env),
                 ("s", "start" if stopped else "stop"),
                 ("l", "library"),
                 results,
                 ("d", "delete"),
-                ("g", "group"),
-                self.auto_key(env),
+                ("G", "group"),
                 *rest,
             ]
         self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
@@ -980,6 +1299,7 @@ class FleetScreen(Screen[None]):
         self.history.append(line.plain)
         if detail:
             self.history.append(f"  {detail}")
+        del self.history[:-HISTORY]  # oo can be left open for weeks
 
     def action_log(self) -> None:
         self.app.push_screen(LogScreen(self.history))
@@ -1081,13 +1401,9 @@ class FleetScreen(Screen[None]):
         else:
             self.toast(f"{render.names([env])} has no pull request.", "warning")
 
-    def action_update_branch(self) -> None:
+    def action_github(self) -> None:
         if env := self._chosen():
-            self.update_branch(env)
-
-    def action_auto_update(self) -> None:
-        if env := self._chosen():
-            self.auto_update(env)
+            self.github_menu(env)
 
     def sessions_in(self, env: Env) -> int:
         """How many Claude Code sessions are going in `env`, as far as oo knows."""
@@ -1324,6 +1640,7 @@ class FleetScreen(Screen[None]):
                 other.guess = None  # not theirs after all, so they keep looking
         if due.group in self.groups.names:
             self.groups.assign(env.id, due.group)
+            self._unlisted.add(env.id)  # until Ona lists it, which it may not have yet
             self.log_line(render.success_line(f"Put {render.names([env])} in {due.group}"))
         self.groups.save()
         self.draw()
@@ -1552,6 +1869,14 @@ class OoApp(App[None]):
         self.leaving = False  # set once oo has been told to quit
         # The review threads you've said to ignore, and how many comments each had then.
         self.ignored: dict[str, int] = store.load_ignored()
+        # What Claude has made of the comments programs left, which is kept between runs,
+        # and what's been taken to want you because it couldn't be asked, which isn't.
+        self.judged: dict[str, tuple[str, bool]] = store.load_judged(judge.ASKED)
+        self.assumed: dict[str, tuple[str, bool]] = {}
+
+    def verdicts(self) -> dict[str, tuple[str, bool]]:
+        """What's been made of each comment a program left, by its ID, as GitHub is told."""
+        return {**self.assumed, **self.judged}
 
     def action_visit(self, url: str) -> None:
         """Open an address that was clicked on."""

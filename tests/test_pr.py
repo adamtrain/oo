@@ -4,6 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from rich.console import Console
 
+from oo import render
 from oo.github import Check, Checks, Detail, PullRequest, Remark, Reviews
 from oo.tui import pr
 
@@ -33,6 +34,7 @@ def test_checks_in_a_few_characters():
     queued = pull("approved", checks=Checks("running", running=4), queued=3, queue=22)
     assert pr.checks(queued).plain == "queued 3"
     assert pr.checks(pull(queued=1)).plain == "queued 1"
+    assert pr.checks(queued).style == render.BLUE  # on its way, which isn't yet done
     # One you've left out of the updates oo makes itself says so, whatever its checks say.
     failed = pull(checks=Checks("failing", passed=26, failed=1))
     assert pr.checks(failed, manual=True).plain == "✕ 1 · manual"
@@ -42,6 +44,7 @@ def test_checks_in_a_few_characters():
     # And for its reviews: who approved it and what's still open are behind it.
     waiting = pull("approved", reviews=Reviews(approved=("s",), threads=2), queued=3)
     assert pr.reviews(waiting, threads_block=True).plain == "queued"
+    assert pr.reviews(waiting).style == render.BLUE
 
 
 def test_reviews_in_a_few_words():
@@ -142,3 +145,16 @@ def test_checks_in_the_merge_queue_arent_yours_to_fix():
     assert "- bk: https://buildkite.com/b/1" in pr.fix(detail(checks=failed))
     assert pr.fix(detail(queued=2, queue=9, checks=failed)) == ""
     assert pr.fix(detail(checks=(Check("unit", "passed"),))) == ""
+
+
+def test_the_number_is_blue_while_github_is_to_merge_it_itself():
+    def color(pr: PullRequest) -> str | None:
+        style = pr_number(pr).style
+        return style.color.name if not isinstance(style, str) and style.color else None
+
+    pr_number = pr.number
+    assert color(pull(automerge=True)) == render.BLUE
+    assert color(pull("approved", automerge=True)) == render.BLUE
+    assert color(pull()) is None
+    assert color(pull("merged", automerge=True)) is None  # it's done with by then
+    assert pr.number(pull(automerge=True)).plain == "#12"  # and it's all that says so

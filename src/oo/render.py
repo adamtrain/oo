@@ -18,6 +18,7 @@ FAINT = "grey42"
 GREEN = "#1fbf8f"
 AMBER = "#eb9a12"
 PURPLE = "#a871f7"
+BLUE = "#3b9eff"
 
 PR_LOOKS = {
     "draft": FAINT,
@@ -81,7 +82,9 @@ def pull_request(status: BranchStatus | None) -> Text:
     if status is None or status.pr is None:
         return Text()
     pr = status.pr
-    number_style = f"link {pr.url}" if pr.url else ""
+    # Blue while GitHub is to merge it itself, which only the full-screen list asks about.
+    blue = BLUE if pr.open and pr.automerge else ""
+    number_style = f"{blue} link {pr.url}".strip() if pr.url else blue
     return Text.assemble(
         (f"#{pr.number}", number_style),
         " ",

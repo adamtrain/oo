@@ -21,8 +21,9 @@ SAID, REPLY = (0, 0, 0, 4), (0, 0, 0, 2)
 
 def number(pr: PullRequest) -> Text:
     """Its number, linked, and its state if that's anything other than open: draft, merged
-    or closed."""
-    cell = Text(f"#{pr.number}", style=links.to(pr.url) if pr.url else "")
+    or closed. The number is blue while GitHub is to merge it itself, once it can."""
+    look = render.BLUE if pr.open and pr.automerge else ""
+    cell = Text(f"#{pr.number}", style=links.to(pr.url, look) if pr.url else look)
     if pr.state in ("draft", "merged", "closed"):
         cell.append(f" {pr.state}", style=render.PR_LOOKS.get(pr.state, render.FAINT))
     return cell
@@ -46,7 +47,7 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     """
     found = pr.checks
     if pr.open and pr.queued is not None:
-        return Text(queued(pr.queued), style=render.GREEN)
+        return Text(queued(pr.queued), style=render.BLUE)
     if not pr.open:
         return Text("")
     if found is None or not found.total:
@@ -77,7 +78,7 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     """
     found = pr.reviews
     if pr.open and pr.queued is not None:
-        return Text("queued", style=render.GREEN)
+        return Text("queued", style=render.BLUE)
     if not pr.open or found is None:
         return Text("")
     if found.changes:

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 
 import pytest
 from conftest import raw_env
@@ -55,6 +57,45 @@ def test_unresolved_threads_flag_whats_new_to_you_until_you_choose_otherwise(fol
     assert Settings.load().threads == "block"
     store._write("settings.json", {"threads_block": False, "threads": "sometimes"})
     assert Settings.load().threads == "new"
+
+
+def test_what_was_made_of_what_bots_said_is_kept(folder):
+    assert store.load_judged("abc") == {}
+    judged = {"C1": ("2026-09-30T09:00:00Z", True), "C2": ("2026-09-30T10:00:00Z", False)}
+    store.save_judged(judged, "abc")
+    assert store.load_judged("abc") == judged
+    kept = json.loads((folder / "judged.json").read_text())
+    # Which instructions Claude had is kept once, as a few characters, not with each comment.
+    assert kept["asked"] == "abc"
+    assert kept["comments"]["C2"] == {"written": "2026-09-30T10:00:00Z", "wants": False}
+    # What was judged under other instructions is nothing, so it's all judged again.
+    assert store.load_judged("xyz") == {}
+    # What makes no sense is left out, not guessed at.
+    odd = {"C1": {"written": "t", "wants": "yes"}, "C2": 3, "C3": {}}
+    store._write("judged.json", {"asked": "abc", "comments": odd})
+    assert store.load_judged("abc") == {}
+    store._write("judged.json", {"asked": "abc", "comments": "none"})
+    assert store.load_judged("abc") == {}
+
+
+def test_tidying_clears_only_what_a_cut_short_write_left_long_ago(folder):
+    assert store.tidy() == 0  # with no folder yet, there's nothing to clear
+    (folder / "review").mkdir(parents=True)
+    long_ago = time.time() - 2 * 60 * 60
+    left = [folder / ".settings.json.abcd1234", folder / "review" / ".ab12cd34.tmp"]
+    kept = [
+        folder / ".ran.json.wxyz5678",  # just now: a write may still be going
+        folder / "settings.json",
+        folder / "review" / "pr.md",
+        folder / "review" / ".notes.tmp",  # hidden, but not oo's doing
+        folder / ".gitignore",
+    ]
+    for path in (*left, *kept):
+        path.write_text("x")
+    for path in (*left, *kept[1:]):
+        os.utime(path, (long_ago, long_ago))
+    assert store.tidy() == 2
+    assert not any(path.exists() for path in left) and all(path.exists() for path in kept)
 
 
 def test_a_mangled_file_counts_as_empty(folder):

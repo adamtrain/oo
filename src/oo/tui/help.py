@@ -94,9 +94,8 @@ def environment(stopped: bool) -> tuple[tuple[str, str], ...]:
         ("l", "Your library: send it a prompt or a swarm, or write them"),
         ("s", "Start it" if stopped else "Stop it"),
         ("d", "Delete it"),
-        ("g", "Put it in a group of yours"),
-        ("m", "Update its pull request's branch, once checks have failed"),
-        ("M", "Leave it out when oo updates branches itself, or put it back"),
+        ("g", "Its pull request on GitHub: auto-merge it, update its branch, open it"),
+        ("G", "Put it in a group of yours"),
     )
 
 
@@ -109,7 +108,7 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
         its = (("Enter", "Open its details"), *environment(stopped))
         under, library = (("The environment under the cursor", its),), None
     elif on == GROUP:
-        its = (("g", "Rename it"), ("d", "Delete it. Its environments stay."))
+        its = (("G", "Rename it"), ("d", "Delete it. Its environments stay."))
         under, new = (("The group under the cursor", its),), f"{new}, with this group chosen"
     rest = (
         ("↑ ↓", "Move"),

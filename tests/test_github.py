@@ -227,6 +227,55 @@ def test_github_says_when_it_wont_update_a_branch(gh):
     assert len(gh.calls) == 2
 
 
+def test_a_pull_request_knows_whether_github_is_to_merge_it_itself():
+    waiting = {"autoMergeRequest": {"enabledAt": "2026-09-30T12:00:00Z"}}
+    assert PullRequest.from_json({**MORE, **waiting}).automerge
+    assert not PullRequest.from_json({**MORE, "autoMergeRequest": None}).automerge
+    assert not PullRequest.from_json(MORE).automerge
+
+
+def test_auto_merge_is_turned_on_the_way_the_repository_merges_and_off_again(gh):
+    gh.answer = {
+        "data": {
+            "node": {"repository": {"viewerDefaultMergeMethod": "SQUASH"}},
+            "enablePullRequestAutoMerge": {"pullRequest": {"number": 12}},
+            "disablePullRequestAutoMerge": {"pullRequest": {"number": 12}},
+        }
+    }
+    github.auto_merge("PR_12")
+    asked, turned_on = gh.calls
+    assert "viewerDefaultMergeMethod" in asked[4]
+    assert "enablePullRequestAutoMerge" in turned_on[4]
+    assert turned_on[5:] == ["-f", "id=PR_12", "-f", "method=SQUASH"]
+    github.auto_merge("PR_12", on=False)
+    assert "disablePullRequestAutoMerge" in gh.calls[2][4]
+    assert gh.calls[2][5:] == ["-f", "id=PR_12"]
+
+
+def test_github_says_when_it_wont_turn_auto_merge_on(gh):
+    gh.answer = {"errors": [{"message": "Pull request Pull request is in clean status"}]}
+    with pytest.raises(github.Clean):
+        github.auto_merge("PR_12")
+    # With nothing said of how the repository merges, GitHub is left to choose.
+    assert gh.calls[1][5:] == ["-f", "id=PR_12"]
+    gh.answer = {"errors": [{"message": "Auto merge is not allowed for this repository"}]}
+    with pytest.raises(GitHubError, match="not allowed") as refused:
+        github.auto_merge("PR_12")
+    assert not isinstance(refused.value, github.Clean)
+    with pytest.raises(GitHubError, match="which pull request"):
+        github.auto_merge("")
+
+
+def test_a_pull_request_is_taken_out_of_the_merge_queue(gh):
+    gh.answer = {"data": {"dequeuePullRequest": {"clientMutationId": None}}}
+    github.dequeue("PR_12")
+    assert "dequeuePullRequest" in gh.calls[0][4]
+    assert gh.calls[0][5:] == ["-f", "id=PR_12"]
+    gh.answer = {"errors": [{"message": "Pull request is not in the merge queue"}]}
+    with pytest.raises(GitHubError, match="not in the merge queue"):
+        github.dequeue("PR_12")
+
+
 def commit(oid: str, when: str, generated: bool = False) -> dict:
     by = {"name": "GitHub", "email": "noreply@github.com"} if generated else {"name": "Sam"}
     parents = {"totalCount": 2 if generated else 1}
@@ -436,6 +485,168 @@ def test_what_people_say_under_a_pull_request_is_new_the_same_way():
     pr = threaded(thread("T1", by("Bot")), under=(by("Bot"), by("User")))
     reviews = PullRequest.from_json(pr).reviews
     assert (reviews.new, reviews.under) == (1, 1)
+
+
+AT = "2026-09-30T09:00:00Z"
+
+
+def bot(id: str, at: str = "09:00", edited: str = "") -> dict:
+    """A comment a program made at `at` o'clock, and may have rewritten since."""
+    made = {**said(at), "id": id, "author": {"__typename": "Bot", "login": "greptile"}}
+    return {**made, "lastEditedAt": f"2026-09-30T{edited}:00Z" if edited else None}
+
+
+def counted(pr: dict, judged: dict | None) -> tuple[int, int, int, list[str]]:
+    """Its unresolved threads, what's new in them and under it, and what wants judging."""
+    found = PullRequest.from_json(pr, judged=judged)
+    assert found.reviews is not None
+    reviews = found.reviews
+    return reviews.threads, reviews.new, reviews.under, [id for id, _ in found.unjudged]
+
+
+def test_what_a_program_says_counts_only_once_its_judged_to_want_something():
+    pr = threaded(thread("T1", bot("C1")), thread("T2", said("09:00")), under=(bot("C2"),))
+    # With nobody judging, it's as it was: theirs count in threads and not under it.
+    assert counted(pr, None) == (2, 2, 0, [])
+    # With someone judging, theirs are held back until they've been judged.
+    assert counted(pr, {}) == (1, 1, 0, ["C1", "C2"])
+    assert PullRequest.from_json(pr, judged={}).unjudged == (("C1", AT), ("C2", AT))
+    assert counted(pr, {"C1": (AT, True)}) == (2, 2, 0, ["C2"])
+    assert counted(pr, {"C1": (AT, True), "C2": (AT, True)}) == (2, 2, 1, [])
+    # Judged to want nothing, the thread is as good as ignored, and the comment isn't news.
+    assert counted(pr, {"C1": (AT, False), "C2": (AT, False)}) == (1, 1, 0, [])
+
+
+def test_a_programs_thread_counts_again_once_anyone_else_says_something_in_it():
+    noise = {"C1": (AT, False)}
+    assert counted(threaded(thread("T1", bot("C1"))), noise) == (0, 0, 0, [])
+    answered = threaded(thread("T1", bot("C1"), said("09:30")))
+    assert counted(answered, noise) == (1, 1, 0, [])
+    # Your own reply counts as someone saying something: it's a thread you're in now.
+    yours = threaded(thread("T1", bot("C1"), said("09:30", mine=True)))
+    assert counted(yours, noise) == (1, 0, 0, [])
+    # A program's reply in a person's thread is judged too, and only counts if it wants you.
+    mixed = threaded(thread("T1", said("09:00"), bot("C1", "09:30")))
+    assert counted(mixed, {}) == (1, 1, 0, ["C1"])
+    assert counted(mixed, noise | {"C1": ("2026-09-30T09:30:00Z", True)}) == (1, 2, 0, [])
+
+
+def test_a_comment_a_program_rewrites_is_judged_again_and_is_new_again():
+    rewritten = bot("C1", "09:00", edited="11:00")
+    pr = threaded(thread("T1", rewritten), under=(said("10:00", mine=True),))
+    # What was made of it as it was first written no longer holds.
+    assert counted(pr, {"C1": (AT, False)}) == (0, 0, 0, ["C1"])
+    # You'd answered since it was made, but not since it was rewritten.
+    assert counted(pr, {"C1": ("2026-09-30T11:00:00Z", True)}) == (1, 1, 0, [])
+    made = threaded(thread("T1", bot("C1", "09:00")), under=(said("10:00", mine=True),))
+    assert counted(made, {"C1": (AT, True)}) == (1, 0, 0, [])
+
+
+def test_only_what_could_count_is_put_up_for_judging():
+    pr = threaded(
+        thread("T1", bot("C1"), resolved=True),
+        thread("T2", bot("C2")),
+        thread("T3", bot("C3")),
+        under=(bot("C4", "08:00"), bot("C5", "12:00"), said("10:00", mine=True)),
+    )
+    # Not what's in a resolved thread or one you've ignored, nor what's under it from
+    # before you last said something. A thread's own is, whenever it was said.
+    assert counted(pr, {})[3] == ["C2", "C3", "C5"]
+    found = PullRequest.from_json(pr, ignored={"T2": 1}, judged={})
+    assert [id for id, _ in found.unjudged] == ["C3", "C5"]
+    # Nor anything on a pull request that's merged or closed, or one GitHub gave no ID for.
+    assert PullRequest.from_json({**pr, "state": "MERGED"}, judged={}).unjudged == ()
+    nameless = {**bot("C9"), "id": None}
+    assert counted(threaded(thread("T1", nameless)), {}) == (1, 1, 0, [])
+
+
+def test_the_details_say_which_of_a_programs_threads_are_set_aside_or_still_to_judge():
+    def detailed(judged: dict | None) -> github.Remark:
+        pr = {**threaded(thread("T1", bot("C1"))), "url": "u"}
+        [found] = github.parse_detail(pr, judged=judged).threads
+        return found
+
+    assert (detailed(None).aside, detailed(None).pending, detailed(None).new) == (False, False, 1)
+    waiting = detailed({})
+    assert (waiting.aside, waiting.pending, waiting.new) == (False, True, 0)
+    assert waiting.bots == (("C1", AT),)
+    aside = detailed({"C1": (AT, False)})
+    assert (aside.aside, aside.pending, aside.new) == (True, False, 0)
+    wanted = detailed({"C1": (AT, True)})
+    assert (wanted.aside, wanted.pending, wanted.new) == (False, False, 1)
+    # Neither kind is listed as unresolved, or handed to Claude to address.
+    pr = {**threaded(thread("T1", bot("C1")), thread("T2", bot("C2"))), "url": "u"}
+    found = github.parse_detail(pr, judged={"C1": (AT, False)})
+    assert found.unresolved == () and found.unjudged == (("C2", AT),)
+
+
+def test_what_was_said_is_asked_for_by_id(gh):
+    review = {
+        "__typename": "PullRequestReviewComment",
+        "id": "C1",
+        "body": "This can be None.",
+        "path": "src/a.py",
+        "author": {"login": "greptile"},
+    }
+    under = {"__typename": "IssueComment", "id": "C2", "body": "## Report", "author": None}
+    gh.answer = {"data": {"nodes": [review, under, None]}}
+    assert github.said(["C2", "C1", "C3"]) == [
+        github.Said("C1", "greptile", "This can be None.", "src/a.py"),
+        github.Said("C2", "someone", "## Report"),
+    ]
+    assert 'nodes(ids: ["C1", "C2", "C3"])' in gh.calls[0][4]
+    gh.answer = {"errors": [{"message": "Bad credentials"}]}
+    with pytest.raises(GitHubError, match="Bad credentials"):
+        github.said(["C1"])
+
+
+def test_whats_done_with_is_only_what_github_says_is(gh):
+    def on(state: str, **more) -> dict:
+        return {"pullRequest": {"state": state}, **more}
+
+    gh.answer = {
+        "data": {
+            "nodes": [
+                on("OPEN", isResolved=False),  # a thread still open on an open pull request
+                on("OPEN", isResolved=True),
+                on("MERGED", isResolved=False),
+                on("OPEN"),  # a comment on an open pull request
+                on("CLOSED"),
+                None,  # deleted
+                None,  # GitHub wouldn't say, which isn't the same thing
+            ]
+        },
+        "errors": [
+            {"type": "NOT_FOUND", "path": ["nodes", 5], "message": "Could not resolve"},
+            {"type": "FORBIDDEN", "path": ["nodes", 6], "message": "SAML"},
+        ],
+    }
+    assert github.over(["a", "b", "c", "d", "e", "f", "g"]) == {"b", "c", "e", "f"}
+    # Asked a hundred at a time, and nothing is done with if GitHub won't answer.
+    gh.answer = {"data": {"nodes": [on("MERGED")] * 100}}
+    with pytest.raises(GitHubError):
+        github.over([f"id{i:03}" for i in range(150)])
+    assert len(gh.calls) == 3
+    gh.calls.clear()
+    assert github.over([]) == set() and gh.calls == []
+
+
+def test_pull_requests_that_are_closed_are_found_by_where_they_are(gh):
+    gh.answer = {
+        "data": {"repository": {"q7": {"state": "OPEN"}, "q8": {"state": "MERGED"}, "q9": None}},
+        "errors": [{"type": "NOT_FOUND", "path": ["repository", "q9"], "message": "no"}],
+    }
+    addresses = [
+        "https://github.com/acme/widgets/pull/7",
+        "https://github.com/acme/widgets/pull/8",
+        "https://github.com/acme/widgets.git#9",
+        "somewhere else entirely",
+    ]
+    assert github.closed(addresses) == {addresses[1], addresses[2]}
+    assert len(gh.calls) == 1 and "owner=acme" in gh.calls[0] and "name=widgets" in gh.calls[0]
+    # A repository GitHub won't tell of has nothing closed that oo can say.
+    gh.answer = {"errors": [{"message": "Could not resolve to a Repository"}]}
+    assert github.closed(addresses) == set()
 
 
 def test_only_comments_in_threads_that_are_unresolved_and_not_ignored_are_new():

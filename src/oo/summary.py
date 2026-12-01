@@ -64,8 +64,11 @@ def prompt(env: Env, changes: Changes, status: BranchStatus | None = None) -> st
     return "\n\n".join(parts)
 
 
-def generate(text: str, timeout: float = 180) -> str:
-    """Have Claude Code answer `text`, with no tools and nothing kept. Raises SummaryError."""
+def generate(text: str, timeout: float = 180, role: str = ROLE) -> str:
+    """Have Claude Code answer `text`, with no tools and nothing kept. Raises SummaryError.
+
+    `role` is who it's to be for this, where that isn't someone who writes summaries.
+    """
     claude = shutil.which("claude")
     if not claude:
         raise SummaryError(
@@ -82,7 +85,7 @@ def generate(text: str, timeout: float = 180) -> str:
                 # It only has to read what it's given, so it gets nothing to act with,
                 # nothing extra to load, and no session left behind.
                 "--system-prompt",
-                ROLE,
+                role,
                 "--tools",
                 "",
                 "--strict-mcp-config",

@@ -190,11 +190,10 @@ These act on the environment the cursor is on:
 | `Enter` | Open the environment's [details](#an-environments-details): what it has changed, and Claude Code in it |
 | `o` | [Open it somewhere](#opening-an-environment): Claude Code, a terminal, your editor, its pull request or its ticket |
 | `l` | Open your [library](#the-library): send a prompt or a swarm to it, or write and change them |
-| `m` | [Update its pull request's branch](#updating-a-branch) from its base, once checks have failed, to have them run again |
-| `M` | Leave its pull request out when oo updates branches itself, or put it back |
+| `g` | [Its pull request on GitHub](#on-github): have GitHub merge it itself, update its branch, or open it |
 | `s` | Stop it if it's running, or start it if it's stopped |
 | `d` | Delete it |
-| `g` | Put it in a [group](#groups) of your own |
+| `G` | Put it in a [group](#groups) of your own |
 
 And these don't need one:
 
@@ -245,7 +244,7 @@ A pane too narrow for that column leaves it out, and the reason shows under the 
 | | |
 | --- | --- |
 | **idle 3h** | It's running, and nothing has happened in it for an hour or more |
-| **merged** | Its pull request is merged, so it can probably go |
+| **merged** | Its pull request is merged |
 | **not pushed** | It's stopped, with uncommitted files or a commit that isn't pushed |
 | **Claude needs you** | An agent or a session there has stopped at something only you can answer |
 
@@ -260,9 +259,9 @@ open in a browser to know:
 
 | Column | |
 | --- | --- |
-| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. `-` for a branch with no pull request. |
+| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. The number is blue while GitHub is set to [merge it itself](#on-github). `-` for a branch with no pull request. |
 | **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. Then `manual`, like `✕ 2 · manual`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
-| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in green, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. `changes` names whoever asked for changes and hasn't been asked to review again since: once they have, they're one more still to answer, and it's `in review`. |
+| **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in blue, and nothing else. It says how things stand and doesn't count approvals or who's still to answer: one approval that stands is `approved`. `changes` names whoever asked for changes and hasn't been asked to review again since: once they have, they're one more still to answer, and it's `in review`. |
 
 Only the checks a merge waits on count: the ones GitHub says are required of the pull
 request, and any you've named in the [settings](#settings) as holding it up without being
@@ -281,7 +280,8 @@ These add to what gets a `▲`: **CI failing** (not on a draft, or in the merge 
 whoever wanted them to review again, whatever GitHub goes on saying of the pull request
 itself. A stale approval adds nothing: the Review column says so, and that's all. In green, and not flagged, is **ready to merge**: an
 approved pull request that's passing and clear. A pull request in the merge queue adds
-nothing to the Attention column: it's on its way.
+nothing to the Attention column: it's on its way. Nor is one GitHub is set to merge itself
+said to be ready, since it goes without you.
 
 Unresolved review threads are counted but don't hold a pull request up, since GitHub merges
 with them open. What gets a `▲` is the comments in them that are new to you, as
@@ -291,25 +291,63 @@ with them open. What gets a `▲` is the comments in them that are new to you, a
 - it was made after your latest comment on the pull request, in any thread or under it, and
 - you haven't put a reaction on it.
 
-Comments under the pull request itself are new the same way and count along with them,
-unless a bot wrote them: those are mostly reports. A bot's comment in a review thread does
-count. So replying anywhere on the pull request, or reacting to a comment, is how you say
-you've seen it. A [setting](#settings) has threads only counted, with nothing flagged, or has
+Comments under the pull request itself are new the same way and count along with them. So
+replying anywhere on the pull request, or reacting to a comment, is how you say you've seen
+it.
+
+What a bot says is sorted first, by Claude Code on your machine, with the model that writes
+[summaries](#an-environments-details). Some of it is a review: a finding, a question,
+something to change. The rest is a report: what was reviewed, how the tests went, where the
+preview is, that it still needs someone's approval. One bot leaves both, so it's what a comment says that tells them apart, not
+who wrote it. Only the first kind counts, in a thread or under the pull request:
+
+- Nothing a bot said counts until it's been sorted, so nothing is flagged and then taken
+  back. That's a few seconds after GitHub mentions it.
+- A thread that's all a bot's, with nothing in it for you to do, is set aside as if you'd
+  [ignored](#an-environments-details) it: not counted, not listed, not handed to Claude.
+  It's back as soon as anyone says more in it, and you can bring it back yourself.
+- Where Claude can't tell, or can't be asked, the comment counts.
+- Each comment is sorted once, and again only if the bot rewrites it. What was made of it
+  is kept in `judged.json`, until its pull request is merged or closed. A newer oo that
+  asks Claude differently sorts them all again: the file says which instructions it was
+  sorted under, as a few characters that stand for them.
+
+A person's comments always count, and are never sorted. A [setting](#settings) has threads only counted, with nothing flagged, or has
 every unresolved one flagged as **2 threads** and kept out of **ready to merge**. Whichever
 it is, a thread that wants no answer can be [ignored](#an-environments-details) until more
 is said in it.
 
 When GitHub next answers, a minute later at most, oo tells you what's new: checks that have
 finished, an approval, one gone stale, a request for changes, going into or coming out of
-the merge queue, and new comments or review threads. While a pull request is in the merge
-queue, GitHub is asked every 30 seconds.
+the merge queue, GitHub no longer being set to merge it itself, and new comments or
+review threads. While a pull request is in the merge queue, GitHub is asked every 30 seconds.
 
 A narrow pane drops columns in this order, so that the list still fits: Agents, Attention,
 Review, Active, CI, Changes.
 
+##### On GitHub
+
+`g` asks what to do about the environment's pull request: move to one and press `Enter`, or
+press its key. What can't be done as things stand is greyed out, and says why.
+
+| Key | |
+| --- | --- |
+| `a` | Have GitHub merge it itself once it can, or stop it doing that. In the merge queue, take it out. |
+| `m` | [Update its branch](#updating-a-branch) from its base, once checks have failed, to have them run again |
+| `u` | Leave it out when oo updates branches itself, or put it back |
+| `o` or `p` | Open it on GitHub, in your browser, as `o` then `p` does |
+
+`a` is GitHub's own **Enable auto-merge**: the pull request merges once it's approved and
+everything required of it has passed, the way you last merged in that repository, or the
+way the repository usually does. Where there's a merge queue, that's joining it. While
+it's on, the pull request's number is blue in the list. oo asks first where `a` does
+something at once: for one that's already approved and passing where there's a queue,
+which goes straight in, and for one in the queue, which loses its place. Elsewhere GitHub
+turns down one that's ready as it stands, having nothing to wait for, and oo says so.
+
 ##### Updating a branch
 
-Once checks its merge waits on have failed, `m` has GitHub update the pull request's branch
+Once checks its merge waits on have failed, `g` then `m` has GitHub update the pull request's branch
 from its base, as the **Update branch** button on its page does. That starts its checks
 again, which is the way past one that failed for being behind, or for no good reason. It's
 only done if the branch is still at the commit oo last saw, and never in the merge queue.
@@ -323,7 +361,7 @@ failing, for as long as `oo ui` is open. It keeps to pull requests you opened, s
 environment can be on someone else's branch, and leaves alone a draft and one with
 conflicts. A pull request still failing after 5 updates running is left to you, and oo
 says so: how many is a [setting](#settings) too. The count starts again once its checks
-pass, or when you press `m` yourself. `M` leaves one pull request out of it, or puts it
+pass, or when you update it yourself. `g` then `u` leaves one pull request out of it, or puts it
 back, and that's remembered until it's merged or closed. The list says `manual` in the CI
 column of one that's left out. It's the pull request that's left out, not the environment: a
 new one from the same branch is updated like any other.
@@ -342,11 +380,11 @@ their own, so leaving one puts back what was there. Programs can't use the mouse
 Groups are your own way of sorting the list, like "Server Driven Inventory" for the
 environments on that project. Ona knows nothing about them.
 
-- `g` on an environment puts it in a group: pick one you have, type the name of a new one, or
+- `G` on an environment puts it in a group: pick one you have, type the name of a new one, or
   choose no group. An environment is in one group at a time.
 - With any groups, the list has a heading for each, A to Z, and "No group" for the rest.
   The environments in a group are set in under its heading, each joined to it by a line.
-- `g` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
+- `G` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
 - The form for a new environment has a drop-down of your groups, and "No group". It starts on
   the group whose heading the cursor is on, or the one the environment under the cursor is in.
   The new environment is under its group's heading from when Ona first lists it, while it's
@@ -356,8 +394,21 @@ environments on that project. Ona knows nothing about them.
 
 They're kept in `groups.json` in the same folder as your [library](#the-library), by
 environment ID, so an environment stays in its group when its branch changes.
-`ignored.json` beside it holds the review threads you've said to ignore, and `manual.json`
-the pull requests you've left out of [automatic updates](#updating-a-branch).
+`ignored.json` beside it holds the review threads you've said to ignore, `judged.json` what
+Claude made of each bot's comment, and `manual.json` the pull requests you've left out of
+[automatic updates](#updating-a-branch).
+
+oo forgets what's in those once nothing wants it: when `oo ui` starts, and every 15 minutes
+while it's open. It asks GitHub about every thread, comment and pull request it remembers,
+and drops the ones GitHub says are done with: a thread that's resolved or deleted, and
+anything on a pull request that's merged or closed. What GitHub won't tell of stays. Hidden
+files left by a write that was cut short go too, once they're an hour old. The log says what
+was forgotten, when anything was.
+
+An environment Ona no longer lists goes the same way: out of its group, and out of the
+Claude desktop app's SSH connections. One you delete from `oo ui` goes at once, and one
+deleted anywhere else goes at the next of these. If Ona lists nothing at all, nothing is
+dropped: that's likelier you signed in somewhere else than every environment gone.
 
 #### Settings
 
@@ -376,8 +427,9 @@ the pull requests you've left out of [automatic updates](#updating-a-branch).
   - **Only count them.** They show in the Review column, and that's all.
   - **Flag comments that are new to me.** What it is to begin with. A comment in one that's
     someone else's, made since you last commented on the pull request and with no reaction
-    of yours, flags it as wanting you. So does one like it under the pull request, unless
-    a bot wrote it. It can still be ready to merge.
+    of yours, flags it as wanting you. So does one like it under the pull request. A bot's
+    only counts once Claude has found something in it for you to do. It can still be ready
+    to merge.
   - **Treat them as blocking.** Any unresolved thread flags it as wanting you, and it isn't
     called ready to merge until they're resolved.
 - **Checks that block a merge without being required.** Their names, with commas between:
@@ -394,7 +446,7 @@ the pull requests you've left out of [automatic updates](#updating-a-branch).
 - **Rebase to update a branch, rather than merge.** Off to begin with. Off, a branch is
   updated by merging its base in, which leaves approvals standing. On, it's rebased onto
   its base, which rewrites its commits: oo counts approvals from before as stale, and
-  GitHub may dismiss them. It goes for `m` as well as for the updates oo makes itself.
+  GitHub may dismiss them. It goes for `g` then `m` as well as for the updates oo makes itself.
 - **Where your tickets live.** Empty to begin with. The address of a ticket, with `{}`
   where its name goes, like `https://example.atlassian.net/browse/{}`. It's what `o` then
   `j` opens for the ticket a branch is named for. Left empty, `OO_TICKET_URL` says where,
@@ -407,7 +459,7 @@ the pull requests you've left out of [automatic updates](#updating-a-branch).
 ### An environment's details
 
 `Enter` opens one environment, with tabs. Every key that acts on an environment in the list
-does the same here, to this one: `o`, `l`, `m`, `M`, `s`, `d` and `g`. The ones about no
+does the same here, to this one: `o`, `l`, `g`, `s`, `d` and `G`. The ones about no
 environment in particular work here too: `b`, `L`, `,` and `q`.
 
 The tabs are the top line. The first is named for the environment, with a `▲` if it wants
@@ -444,7 +496,7 @@ Three more keys in the overview deal with its pull request's loose ends:
 | --- | --- |
 | `a` | Have Claude Code address the unresolved review threads, in a new session in the environment: each one's file, line and what was said go in the prompt |
 | `f` | Have Claude Code fix the failed checks, starting from their names and links |
-| `i` | Choose review threads to ignore. An ignored thread isn't counted, listed as unresolved or handed to Claude, here or in the list, until someone says more in it. It's for the ones that want no answer and shouldn't be resolved either. |
+| `i` | Choose review threads to ignore. An ignored thread isn't counted, listed as unresolved or handed to Claude, here or in the list, until someone says more in it. It's for the ones that want no answer and shouldn't be resolved either. A bot's thread that oo set aside itself is there too, marked `set aside`: stop ignoring it to bring it back. |
 
 `a` and `f` tell Claude not to push, and to say what it did. oo itself only reads pull
 requests, but for [updating a branch](#updating-a-branch): it doesn't reply, resolve,
@@ -776,9 +828,10 @@ latest commit exists on GitHub. If `gh` isn't installed, oo skips that column. I
 fails, oo says so and lists everything else. For `oo ui` the same query also asks for each
 pull request's checks, its latest reviews with the commit each was of, its recent commits,
 its review threads and the latest comments under it, with when each comment was made,
-whether it's yours and whether you've reacted to it, and its place in the merge queue. A pull request with more than a hundred
+whether it's yours and whether you've reacted to it, its place in the merge queue, and whether GitHub is set to merge it itself. A pull request with more than a hundred
 check runs is asked about again for the rest. An environment's details ask once more, for
-the one pull request's checks by name and what was said in its review threads.
+the one pull request's checks by name and what was said in its review threads. What a bot
+wrote is asked for once more, by each comment's ID, the first time it's seen, to be sorted.
 
 `oo cp` hands the copy to `scp`, using the `<id>.ona.environment` host names that
 `ona environment ssh-config` sets up. It uses scp's original protocol (`-O`) rather than SFTP,
@@ -882,6 +935,7 @@ src/oo/
 ├── attention.py # which environments want a look, and why
 ├── changes.py   # what an environment has changed since main, asked of git there
 ├── summary.py   # what those changes are for, written by Claude Code here
+├── judge.py     # whether what a bot said on a pull request wants anything of you, likewise
 ├── prompts.py   # your library of prompts and swarms, and the blanks in them
 ├── store.py     # what `oo ui` keeps on this machine: your groups, settings, and what it ran
 ├── render.py    # everything you see

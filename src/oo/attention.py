@@ -79,7 +79,7 @@ def flags(
             Flag(
                 "merged",
                 "merged",
-                f"Pull request #{pr.number} is merged, so it's safe to delete.",
+                f"Pull request #{pr.number} is merged.",
             )
         )
     elif env.phase == "stopped" and work:
@@ -102,7 +102,7 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
 
     A draft's failing checks aren't flagged: it's a draft because it isn't finished. And
     nothing at all is said of one in the merge queue: it's on its way, and wants nothing of
-    you.
+    you. Nor is one GitHub is to merge itself said to be ready, for the same reason.
     """
     found = []
     if not pr.open or pr.queued is not None:
@@ -144,7 +144,8 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
         )
     if pr.conflicts:
         found.append(Flag("conflicts", "conflicts", f"#{pr.number} conflicts with its base."))
-    if pr.ready and not held:
+    # One GitHub is to merge itself is on its way as soon as it's ready, with nothing for you to do.
+    if pr.ready and not held and not pr.automerge:
         found.append(
             Flag(
                 "ready",

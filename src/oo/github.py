@@ -226,27 +226,101 @@ def _last_said(pr: dict[str, Any]) -> datetime | None:
     return max((when for when in yours if when), default=None)
 
 
-def _new(of: dict[str, Any], since: datetime | None, people: bool = False) -> int:
-    """How many comments are new to you, in a review thread or under a pull request.
+# What's been made of the comments programs leave, by each comment's ID: when it was written
+# as it was judged, and whether it wants anything of you. One rewritten since wants judging
+# again.
+Judged = Mapping[str, tuple[str, bool]]
 
-    Those are somebody else's, made after you last said anything on the pull request, which
-    was `since`, and that you haven't put a reaction on. Either is you having seen it.
 
-    With `people`, what a program said isn't counted: under a pull request that's mostly
-    reports. Where GitHub doesn't say who or what wrote a comment, it counts.
+def _bot(comment: dict[str, Any]) -> bool:
+    """Whether a program wrote a comment. Where GitHub doesn't say who did, a person did."""
+    return _dig(comment, "author", "__typename") == "Bot"
+
+
+def _written(comment: dict[str, Any]) -> str:
+    """When a comment was last written: rewritten, or else made. Programs often rewrite theirs."""
+    return comment.get("lastEditedAt") or comment.get("createdAt") or ""
+
+
+def _wants(comment: dict[str, Any], judged: Judged) -> bool | None:
+    """Whether a program's comment wants anything of you. None until it's judged as it stands.
+
+    One GitHub gave no ID for can't be judged, so it's taken to.
     """
+    if not comment.get("id"):
+        return True
+    found = judged.get(comment["id"])
+    return found[1] if found and found[0] == _written(comment) else None
 
-    def new(comment: dict[str, Any]) -> bool:
-        when = _when(comment.get("createdAt"))
-        groups = comment.get("reactionGroups")
-        reacted = any(
-            isinstance(group, dict) and group.get("viewerHasReacted") is True
-            for group in (groups if isinstance(groups, list) else [])
-        )
-        bot = people and _dig(comment, "author", "__typename") == "Bot"
-        return not (_mine(comment) or bot or reacted or (since and when and when <= since))
 
-    return sum(new(comment) for comment in _nodes(of, "comments"))
+def _counts(comment: dict[str, Any], judged: Judged | None, people: bool = False) -> bool:
+    """Whether a comment is one to tell you about: a person's, or a program's that's been
+    judged to want something of you. Until one has been, it isn't.
+
+    With nothing `judged` at all, a program's counts unless only `people` do.
+    """
+    if not _bot(comment):
+        return True
+    return not people if judged is None else _wants(comment, judged) is True
+
+
+def _held(thread: dict[str, Any], judged: Judged | None) -> bool:
+    """Whether a review thread is held back: all of it a program's, and none of it judged to
+    want anything of you, so far or at all. Once anyone else says something in it, it isn't.
+    """
+    said = _nodes(thread, "comments")
+    return judged is not None and bool(said) and not any(_counts(c, judged) for c in said)
+
+
+def _fresh(comment: dict[str, Any], since: datetime | None) -> bool:
+    """Whether you've yet to see a comment: it's somebody else's, made after you last said
+    anything on the pull request, which was `since`, and you haven't put a reaction on it.
+    Either is you having seen it. A program's goes by when it was last rewritten.
+    """
+    when = _when(_written(comment) if _bot(comment) else comment.get("createdAt"))
+    groups = comment.get("reactionGroups")
+    reacted = any(
+        isinstance(group, dict) and group.get("viewerHasReacted") is True
+        for group in (groups if isinstance(groups, list) else [])
+    )
+    return not (_mine(comment) or reacted or (since and when and when <= since))
+
+
+def _new(
+    of: dict[str, Any],
+    since: datetime | None,
+    judged: Judged | None = None,
+    people: bool = False,
+) -> int:
+    """How many comments are new to you, in a review thread or under a pull request: the
+    ones you've yet to see, that count. See `_fresh` and `_counts`."""
+    return sum(
+        _fresh(comment, since) and _counts(comment, judged, people)
+        for comment in _nodes(of, "comments")
+    )
+
+
+def _unjudged(
+    pr: dict[str, Any], ignored: Mapping[str, int], judged: Judged | None
+) -> tuple[tuple[str, str], ...]:
+    """What programs have said on an open pull request that wants judging, and hasn't been:
+    each comment's ID, and when it was written.
+
+    That's everything of theirs in its unresolved threads, which decides whether each is
+    counted as one, and what's under it that you've yet to see.
+    """
+    if judged is None or pr.get("state") != "OPEN":
+        return ()
+    since = _last_said(pr)
+    said = [
+        comment
+        for thread in _nodes(pr, "reviewThreads")
+        if _unresolved(thread, ignored)
+        for comment in _nodes(thread, "comments")
+    ]
+    said += [comment for comment in _nodes(pr, "comments") if _fresh(comment, since)]
+    due = (c for c in said if _bot(c) and _wants(c, judged) is None)
+    return tuple({c["id"]: _written(c) for c in due}.items())
 
 
 def _asked(pr: dict[str, Any]) -> bool | None:
@@ -273,18 +347,30 @@ class Reviews:
     waiting: int = 0  # how many people and teams have been asked and haven't answered
     threads: int = 0  # how many review threads aren't resolved, leaving out ignored ones
     new: int = 0  # how many comments in those you've neither answered nor reacted to
-    under: int = 0  # how many under the pull request, from people, that you haven't either
+    under: int = 0  # how many under the pull request that you haven't either
 
     @classmethod
     def from_json(
-        cls, pr: dict[str, Any], ignored: Mapping[str, int] | None = None
+        cls,
+        pr: dict[str, Any],
+        ignored: Mapping[str, int] | None = None,
+        judged: Judged | None = None,
     ) -> Reviews | None:
-        """Reviews from a pull request that came with them. None if it didn't."""
+        """Reviews from a pull request that came with them. None if it didn't.
+
+        With `judged`, what a program said only counts once it's been judged to want
+        something of you, and a thread that's all a program's only counts once some of it
+        has. Without, a program's comments count in threads and not under the pull request.
+        """
         if "latestReviews" not in pr:
             return None
         by_state: dict[str, list[str]] = {}
         since = _last_said(pr)
-        threads = [t for t in _nodes(pr, "reviewThreads") if _unresolved(t, ignored or {})]
+        threads = [
+            thread
+            for thread in _nodes(pr, "reviewThreads")
+            if _unresolved(thread, ignored or {}) and not _held(thread, judged)
+        ]
         for review in _nodes(pr, "latestReviews"):
             state = review.get("state") or ""
             if state == "APPROVED" and _stale(pr, review):
@@ -297,8 +383,8 @@ class Reviews:
             commented=tuple(by_state.get("COMMENTED", [])),
             waiting=(pr.get("reviewRequests") or {}).get("totalCount") or 0,
             threads=len(threads),
-            new=sum(_new(thread, since) for thread in threads),
-            under=_new(pr, since, people=True),
+            new=sum(_new(thread, since, judged) for thread in threads),
+            under=_new(pr, since, judged, people=True),
         )
 
 
@@ -319,6 +405,10 @@ class PullRequest:
     id: str = ""  # what GitHub knows it by, which is what it takes to change anything about it
     head: str = ""  # the latest commit on its branch
     mine: bool = False  # whether you opened it
+    automerge: bool = False  # whether GitHub is to merge it itself, once it can
+    # What programs have said on it that hasn't been judged yet: each comment's ID, and when
+    # it was written. They're kept from you until it has.
+    unjudged: tuple[tuple[str, str], ...] = ()
 
     @property
     def open(self) -> bool:
@@ -351,9 +441,10 @@ class PullRequest:
         data: dict[str, Any],
         ignored: Mapping[str, int] | None = None,
         blocking: Collection[str] = (),
+        judged: Judged | None = None,
     ) -> PullRequest:
         state = (data.get("state") or "").lower()
-        reviews = Reviews.from_json(data, ignored)
+        reviews = Reviews.from_json(data, ignored, judged)
         asked = _asked(data)
         if asked is None:
             asked = data.get("reviewDecision") == "CHANGES_REQUESTED"
@@ -383,6 +474,8 @@ class PullRequest:
             id=data.get("id") or "",
             head=data.get("headRefOid") or "",
             mine=data.get("viewerDidAuthor") is True,
+            automerge=isinstance(data.get("autoMergeRequest"), dict),
+            unjudged=_unjudged(data, ignored or {}, judged),
         )
 
 
@@ -428,14 +521,16 @@ BRIEF = (
 MORE = (
     " id headRefOid viewerDidAuthor"
     " title mergeable updatedAt reviewRequests { totalCount }"
-    " comments(last: 30) { totalCount nodes { createdAt viewerDidAuthor"
+    " comments(last: 30) { totalCount nodes { id createdAt lastEditedAt viewerDidAuthor"
     " author { __typename } reactionGroups { viewerHasReacted } } }"
     " mergeQueueEntry { position mergeQueue { entries { totalCount } } }"
+    " autoMergeRequest { enabledAt }"
     " latestReviews(first: 30) { nodes { state submittedAt author { login } commit { oid } } }"
     " recent: commits(last: 30) { nodes { commit {"
     " oid committedDate parents { totalCount } committer { name email } } } }"
     " reviewThreads(first: 100) { nodes { id isResolved comments(last: 20) { totalCount"
-    " nodes { createdAt viewerDidAuthor reactionGroups { viewerHasReacted } } } } }"
+    " nodes { id createdAt lastEditedAt viewerDidAuthor author { __typename }"
+    " reactionGroups { viewerHasReacted } } } } }"
     " commits(last: 1) { nodes { commit { statusCheckRollup { "
     + CONTEXTS.replace("@after", "")
     + " } } } }"
@@ -504,6 +599,7 @@ def _ask(
     more: bool,
     ignored: Mapping[str, int],
     blocking: Collection[str],
+    judged: Judged | None = None,
 ) -> dict[str, BranchStatus]:
     """One GraphQL query per repository, covering every environment in it.
 
@@ -550,7 +646,7 @@ def _ask(
     for i, env in enumerate(envs):
         pushed = repository[f"c{i}"] is not None if f"c{i}" in repository else None
         statuses[env.id] = BranchStatus(
-            pr=PullRequest.from_json(pulls[i], ignored, blocking) if i in pulls else None,
+            pr=PullRequest.from_json(pulls[i], ignored, blocking, judged) if i in pulls else None,
             pushed=pushed,
             queue=queue if isinstance(queue, int) else None,
         )
@@ -562,13 +658,16 @@ def lookup(
     more: bool = False,
     ignored: Mapping[str, int] | None = None,
     blocking: Collection[str] = (),
+    judged: Judged | None = None,
 ) -> dict[str, BranchStatus]:
     """Each environment's pull request and push status, keyed by environment ID.
 
     Environments on main are left out: it has no pull request of its own to show. With
     `more`, each pull request comes with how its checks and reviews stand. Review threads
     in `ignored` aren't counted, until more is said in them. Only the checks its merge
-    waits on are: the required ones, and any named in `blocking`.
+    waits on are: the required ones, and any named in `blocking`. With `judged`, what
+    programs have said only counts once it's been judged to want something of you, and
+    each pull request comes with what of theirs hasn't been judged yet.
     """
     if not shutil.which("gh"):
         raise NoGh("gh isn't installed.")
@@ -578,7 +677,7 @@ def lookup(
             by_repo.setdefault(repo, []).append(env)
     statuses: dict[str, BranchStatus] = {}
     with ThreadPoolExecutor() as pool:
-        ask = lambda repo: _ask(repo, by_repo[repo], more, ignored or {}, blocking)  # noqa: E731
+        ask = lambda repo: _ask(repo, by_repo[repo], more, ignored or {}, blocking, judged)  # noqa: E731
         asked = pool.map(ask, by_repo)
         for found in asked:
             statuses.update(found)
@@ -600,6 +699,12 @@ class Remark:
     ignored: bool = False  # for a thread, whether you've said to ignore it as it stands
     new: int = 0  # for a thread, how many comments in it you've neither answered nor reacted to
     bot: bool = False  # whether a program said it, not a person
+    # For a thread that's all a program's: whether none of it has been judged to want
+    # anything of you, which sets it aside, or it's still to be judged, which keeps it back.
+    aside: bool = False
+    pending: bool = False
+    # For a thread, what programs said in it: each comment's ID, and when it was written.
+    bots: tuple[tuple[str, str], ...] = ()
     follows: tuple[Remark, ...] = ()  # for a thread, what was said in reply, oldest first
 
 
@@ -615,11 +720,18 @@ class Detail:
     queue: int = 0  # how many are in that queue with it
     checks: tuple[Check, ...] = ()
     threads: tuple[Remark, ...] = ()  # oldest first
+    # What programs have said on it that hasn't been judged yet, as a pull request has it.
+    unjudged: tuple[tuple[str, str], ...] = ()
 
     @property
     def unresolved(self) -> tuple[Remark, ...]:
-        """Its review threads that aren't resolved, leaving out the ones you've ignored."""
-        return tuple(t for t in self.threads if not t.resolved and not t.ignored)
+        """Its review threads that aren't resolved, leaving out the ones you've ignored, and
+        the ones that are all a program's with nothing in them judged to want you."""
+        return tuple(
+            thread
+            for thread in self.threads
+            if not (thread.resolved or thread.ignored or thread.aside or thread.pending)
+        )
 
 
 DETAIL = """
@@ -628,10 +740,11 @@ query($owner: String!, $name: String!, $number: Int!) {
     number url state
     mergeQueueEntry { position mergeQueue { entries { totalCount } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { @contexts } } } }
-    comments(last: 30) { nodes { createdAt viewerDidAuthor } }
+    comments(last: 30) { nodes { id createdAt lastEditedAt viewerDidAuthor
+      author { __typename } reactionGroups { viewerHasReacted } } }
     reviewThreads(last: 50) { nodes { id isResolved path line
-      comments(first: 30) { totalCount nodes { createdAt body author { __typename login }
-        viewerDidAuthor reactionGroups { viewerHasReacted } } }
+      comments(first: 30) { totalCount nodes { id createdAt lastEditedAt body
+        author { __typename login } viewerDidAuthor reactionGroups { viewerHasReacted } } }
     } }
   } }
 }
@@ -639,9 +752,15 @@ query($owner: String!, $name: String!, $number: Int!) {
 
 
 def parse_detail(
-    pr: dict[str, Any], ignored: Mapping[str, int] | None = None, blocking: Collection[str] = ()
+    pr: dict[str, Any],
+    ignored: Mapping[str, int] | None = None,
+    blocking: Collection[str] = (),
+    judged: Judged | None = None,
 ) -> Detail:
-    """A pull request's checks and review threads, from what GitHub sent about it."""
+    """A pull request's checks and review threads, from what GitHub sent about it.
+
+    `judged` is as `lookup` has it.
+    """
     ignored = ignored or {}
     since = _last_said(pr)
 
@@ -661,6 +780,10 @@ def parse_detail(
         comments = thread.get("comments") or {}
         first, *rest = _nodes(comments) or [{}]
         line = f":{thread['line']}" if thread.get("line") else ""
+        open_ = _unresolved(thread, ignored)
+        theirs = [c for c in _nodes(comments) if _bot(c) and c.get("id")]
+        held = open_ and _held(thread, judged)
+        waiting = held and any(_wants(c, judged or {}) is None for c in theirs)
         threads.append(
             said(
                 "thread",
@@ -670,7 +793,10 @@ def parse_detail(
                 replies=max((comments.get("totalCount") or 1) - 1, 0),
                 id=thread.get("id") or "",
                 ignored=not thread.get("isResolved") and not _unresolved(thread, ignored),
-                new=_new(thread, since) if _unresolved(thread, ignored) else 0,
+                new=_new(thread, since, judged) if open_ and not held else 0,
+                aside=held and not waiting,
+                pending=waiting,
+                bots=tuple((c["id"], _written(c)) for c in theirs),
                 follows=tuple(said("comment", reply) for reply in rest),
             )
         )
@@ -683,6 +809,7 @@ def parse_detail(
         queue=_dig(pr, "mergeQueueEntry", "mergeQueue", "entries", "totalCount") or 0,
         checks=tuple(_checks(pr, blocking)),
         threads=tuple(threads),
+        unjudged=_unjudged(pr, ignored, judged),
     )
 
 
@@ -691,6 +818,7 @@ def detail(
     number: int,
     ignored: Mapping[str, int] | None = None,
     blocking: Collection[str] = (),
+    judged: Judged | None = None,
 ) -> Detail:
     """One pull request's checks and review threads. Raises GitHubError if GitHub won't say."""
     if not shutil.which("gh"):
@@ -704,7 +832,120 @@ def detail(
         errors = [e.get("message", "") for e in data.get("errors") or []]
         raise GitHubError("; ".join(errors) or problem or f"No pull request #{number}.")
     _rest_of_checks(repo, pr)
-    return parse_detail(pr, ignored, blocking)
+    return parse_detail(pr, ignored, blocking, judged)
+
+
+@dataclass(frozen=True, slots=True)
+class Said:
+    """What a program said on a pull request, for judging whether it wants anything of you."""
+
+    id: str
+    author: str
+    body: str
+    where: str = ""  # the file it's about, if it's in a review thread
+
+
+# How many things GitHub is asked about by ID at once: it takes no more.
+AT_ONCE = 100
+SAID = (
+    "{ nodes(ids: @ids) { __typename ... on PullRequestReviewComment"
+    " { id body path author { login } } ... on IssueComment { id body author { login } } } }"
+)
+# A thread's comments and a pull request's own are each asked which pull request they're on.
+OVER = (
+    "{ nodes(ids: @ids) { __typename"
+    " ... on PullRequestReviewThread { isResolved pullRequest { state } }"
+    " ... on PullRequestReviewComment { pullRequest { state } }"
+    " ... on IssueComment { pullRequest { state } } } }"
+)
+
+
+def _by_id(query: str, ids: Collection[str]) -> list[tuple[str, dict[str, Any] | None, bool]]:
+    """Ask GitHub about things by their IDs: each with what it said of it, and whether it
+    said there's no such thing any more. Raises GitHubError if it won't answer.
+    """
+    if not shutil.which("gh"):
+        raise NoGh("gh isn't installed.")
+    asked = sorted(ids)
+    found: list[tuple[str, dict[str, Any] | None, bool]] = []
+    for start in range(0, len(asked), AT_ONCE):
+        some = asked[start : start + AT_ONCE]
+        data, problem = _gh(query.replace("@ids", json.dumps(some)))
+        nodes = _dig(data, "data", "nodes")
+        if not isinstance(nodes, list) or len(nodes) != len(some):
+            errors = [e.get("message", "") for e in data.get("errors") or [] if isinstance(e, dict)]
+            raise GitHubError("; ".join(errors) or problem or "GitHub didn't answer.")
+        missing = {
+            e["path"][1]
+            for e in data.get("errors") or []
+            if isinstance(e, dict)
+            and e.get("type") == "NOT_FOUND"
+            and isinstance(e.get("path"), list)
+            and len(e["path"]) == 2
+            and e["path"][0] == "nodes"
+        }
+        for i, (id, node) in enumerate(zip(some, nodes, strict=True)):
+            found.append((id, node if isinstance(node, dict) else None, i in missing))
+    return found
+
+
+def said(ids: Collection[str]) -> list[Said]:
+    """What was written in the comments with these IDs, leaving out any that are gone."""
+    return [
+        Said(id, _who(node.get("author")), node.get("body") or "", node.get("path") or "")
+        for id, node, _ in _by_id(SAID, ids)
+        if node is not None
+    ]
+
+
+def over(ids: Collection[str]) -> set[str]:
+    """Which of these review threads and comments, by ID, are done with: the thread is
+    resolved, the pull request it's on is merged or closed, or it's not there any more.
+
+    Only what GitHub says outright is taken for it: one it won't tell of isn't done with.
+    """
+    done = set()
+    for id, node, gone in _by_id(OVER, ids):
+        state = _dig(node, "pullRequest", "state")
+        if gone or (node is not None and (node.get("isResolved") is True or state != "OPEN")):
+            done.add(id)
+    return done
+
+
+PULL_URL = re.compile(r"github\.com[/:]([^/]+)/([^/]+?)(?:\.git)?/?(?:/pull/|#)(\d+)/?$")
+
+
+def closed(addresses: Collection[str]) -> set[str]:
+    """Which of these pull requests, by where they are on GitHub, are merged, closed or gone.
+
+    One whose address makes no sense, or that GitHub won't tell of, is left out.
+    """
+    if not shutil.which("gh"):
+        raise NoGh("gh isn't installed.")
+    by_repo: dict[tuple[str, str], dict[int, str]] = {}
+    for address in addresses:
+        if match := PULL_URL.search(address):
+            by_repo.setdefault((match[1], match[2]), {})[int(match[3])] = address
+    done = set()
+    query = (
+        "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { %s } }"
+    )
+    for repo, pulls in by_repo.items():
+        fields = " ".join(f"q{n}: pullRequest(number: {n}) {{ state }}" for n in pulls)
+        data, _ = _gh(query % fields, owner=repo[0], name=repo[1])
+        repository = _dig(data, "data", "repository")
+        if not isinstance(repository, dict):
+            continue
+        gone = {
+            e["path"][-1]
+            for e in data.get("errors") or []
+            if isinstance(e, dict) and e.get("type") == "NOT_FOUND" and e.get("path")
+        }
+        for n, address in pulls.items():
+            state = _dig(repository, f"q{n}", "state")
+            if (state is not None and state != "OPEN") or f"q{n}" in gone:
+                done.add(address)
+    return done
 
 
 # The two ways GitHub has of bringing a branch up to date with its base.
@@ -743,3 +984,80 @@ def update_branch(id: str, head: str = "", method: str = MERGE) -> None:
     if "no new commits" in said.lower():
         raise UpToDate(said)
     raise GitHubError(said or "GitHub wouldn't update the branch.")
+
+
+# Which way the repository a pull request is in merges them, as far as you're concerned:
+# the way you last did there, or its own usual one.
+METHOD = (
+    "query($id: ID!) { node(id: $id) { ... on PullRequest {"
+    " repository { viewerDefaultMergeMethod } } } }"
+)
+AUTO_ON = (
+    "mutation($id: ID!, $method: PullRequestMergeMethod) {"
+    " enablePullRequestAutoMerge(input: {pullRequestId: $id, mergeMethod: $method})"
+    " { pullRequest { number } } }"
+)
+AUTO_OFF = (
+    "mutation($id: ID!) { disablePullRequestAutoMerge(input: {pullRequestId: $id})"
+    " { pullRequest { number } } }"
+)
+DEQUEUE = "mutation($id: ID!) { dequeuePullRequest(input: {id: $id}) { clientMutationId } }"
+
+
+class Clean(GitHubError):
+    """The pull request can be merged as it stands, so there's nothing for GitHub to wait for."""
+
+
+def _change(query: str, done: str, wouldnt: str, **values: str) -> None:
+    """Have GitHub change something about a pull request, as `query` says to.
+
+    `done` is what it sends back once it has. Raises GitHubError with what it said if it
+    wouldn't, or `wouldnt` if it said nothing.
+    """
+    if not shutil.which("gh"):
+        raise NoGh("gh isn't installed.")
+    if not values.get("id"):
+        raise GitHubError("GitHub hasn't said which pull request that is yet.")
+    data, problem = _gh(query, **values)
+    if isinstance(_dig(data, "data", done), dict):
+        return
+    errors = [e.get("message", "") for e in data.get("errors") or [] if isinstance(e, dict)]
+    raise GitHubError("; ".join(error for error in errors if error) or problem or wouldnt)
+
+
+def auto_merge(id: str, on: bool = True) -> None:
+    """Have GitHub merge a pull request itself once everything its merge waits on is done,
+    as its Enable auto-merge button does, or with `on` false, stop it doing that.
+
+    Where the repository has a merge queue, that's joining it as soon as it can: at once,
+    if it already can. It's merged the way you last merged there, or the way the repository
+    usually does. `id` is GitHub's own for it. Raises Clean if there's nothing left for it
+    to wait for and no queue to join, and GitHubError if GitHub won't.
+    """
+    if not on:
+        wouldnt = "GitHub wouldn't turn auto-merge off."
+        return _change(AUTO_OFF, "disablePullRequestAutoMerge", wouldnt, id=id)
+    method = ""
+    if id and shutil.which("gh"):
+        data, _ = _gh(METHOD, id=id)
+        method = _dig(data, "data", "node", "repository", "viewerDefaultMergeMethod") or ""
+    try:
+        _change(
+            AUTO_ON,
+            "enablePullRequestAutoMerge",
+            "GitHub wouldn't turn auto-merge on.",
+            id=id,
+            **({"method": method} if method else {}),
+        )
+    except NoGh:
+        raise
+    except GitHubError as e:
+        if "clean status" in str(e).lower():
+            raise Clean(str(e)) from e
+        raise
+
+
+def dequeue(id: str) -> None:
+    """Take a pull request out of the merge queue. `id` is GitHub's own for it. Raises
+    GitHubError if GitHub won't."""
+    _change(DEQUEUE, "dequeuePullRequest", "GitHub wouldn't take it out of the queue.", id=id)
