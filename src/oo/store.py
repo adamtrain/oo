@@ -21,6 +21,7 @@ from .github import MERGE, REBASE
 SETTINGS = "settings.json"
 GROUPS = "groups.json"
 IGNORED = "ignored.json"
+JUDGED = "judged.json"
 MANUAL = "manual.json"
 RAN = "ran.json"
 
@@ -87,6 +88,9 @@ class Settings:
     # How many of those updates running oo ui makes to one pull request, with its checks
     # failing again after each, before it leaves it to you. None is no limit at all.
     max_updates: int = UPDATES
+    # Where your tickets live on the web, with {} where a ticket's name goes, for opening
+    # the one a branch is named for. Empty, $OO_TICKET_URL says where, if it's set.
+    ticket_url: str = ""
 
     @classmethod
     def load(cls) -> Settings:
@@ -95,6 +99,7 @@ class Settings:
         args = kept.get("claude_args")
         most = kept.get("max_updates")
         threads = kept.get("threads")
+        tickets = kept.get("ticket_url")
         if threads not in attention.THREADS:
             # What was kept before there were three to choose from: whether they hold it up.
             threads = attention.BLOCK if kept.get("threads_block") is True else attention.NEW
@@ -110,6 +115,7 @@ class Settings:
             update_method=REBASE if kept.get("update_method") == REBASE else MERGE,
             # True is a whole number to Python, and isn't one here.
             max_updates=most if type(most) is int and most >= 0 else UPDATES,
+            ticket_url=tickets.strip() if isinstance(tickets, str) else "",
         )
 
     def save(self) -> None:
@@ -117,7 +123,8 @@ class Settings:
         checks = {"threads": self.threads, "blocking": list(self.blocking)}
         updates = {"auto_update": self.auto_update, "update_method": self.update_method}
         updates["max_updates"] = self.max_updates
-        _write(SETTINGS, {**kept, **checks, "claude_args": self.claude_args, **updates})
+        rest = {"claude_args": self.claude_args, "ticket_url": self.ticket_url}
+        _write(SETTINGS, {**kept, **checks, **rest, **updates})
 
     @property
     def threads_block(self) -> bool:
@@ -147,6 +154,27 @@ def load_ignored() -> dict[str, int]:
 
 def save_ignored(ignored: dict[str, int]) -> None:
     _write(IGNORED, dict(ignored))
+
+
+def load_judged() -> dict[str, tuple[str, bool]]:
+    """What's been made of the comments programs left on your pull requests, by each one's
+    ID: when it was written as it was judged, and whether it wants anything of you.
+
+    One rewritten since wants judging again.
+    """
+    found = {}
+    for comment, kept in _read(JUDGED).items():
+        written, wants = (
+            (kept.get("written"), kept.get("wants")) if isinstance(kept, dict) else (0, 0)
+        )
+        if isinstance(written, str) and isinstance(wants, bool):
+            found[comment] = (written, wants)
+    return found
+
+
+def save_judged(judged: dict[str, tuple[str, bool]]) -> None:
+    kept = {comment: {"written": at, "wants": wants} for comment, (at, wants) in judged.items()}
+    _write(JUDGED, kept)
 
 
 def load_manual() -> set[str]:

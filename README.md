@@ -180,23 +180,21 @@ stays where it is when it starts or stops. Nothing in it takes the screen away: 
 library and each environment's details all open over the list, which carries on underneath.
 
 The bottom line names the keys that do something where you are, most useful first, and `?`
-shows them all. Keys are only ever named there: what's on the screen above says how things
-stand. These act on the environment the cursor is on:
+shows all the ones that work there, with what each does: in the list, the list's and those
+for what the cursor is on, and in an environment's details, those for the tab that's
+showing. Keys are only ever named there: what's on the screen above says how things stand.
+These act on the environment the cursor is on:
 
 | Key | |
 | --- | --- |
 | `Enter` | Open the environment's [details](#an-environments-details): what it has changed, and Claude Code in it |
-| `t` | SSH into it, in a terminal over the list |
+| `o` | [Open it somewhere](#opening-an-environment): Claude Code, a terminal, your editor, its pull request or its ticket |
 | `l` | Open your [library](#the-library): send a prompt or a swarm to it, or write and change them |
-| `c` | Open it in the Claude desktop app, as `oo claude` does |
-| `o` | Open it in your editor, `$OO_EDITOR` if you set one |
-| `p` | Open its pull request in your browser |
 | `m` | [Update its pull request's branch](#updating-a-branch) from its base, once checks have failed, to have them run again |
 | `M` | Leave its pull request out when oo updates branches itself, or put it back |
 | `s` | Stop it if it's running, or start it if it's stopped |
-| `d` | Delete it, once you've said yes |
+| `d` | Delete it |
 | `g` | Put it in a [group](#groups) of your own |
-| `j` | Open the ticket its branch is named for, like `FDE-390` for `adam/fde-390-1`, once `OO_TICKET_URL` says where tickets live |
 
 And these don't need one:
 
@@ -220,10 +218,25 @@ has done since it opened, where most lines end with the command that does the sa
 Anything oo shows that has an address opens it when clicked: a pull request's number or
 link, a check's name, a ticket, and links in what people wrote.
 
-**oo asks before anything is lost.** Deleting an environment, stopping one that has Claude
-Code sessions going, ending a session and quitting while agents are at work all ask first,
-and say what would go. Where something would, the answer is a capital `Y`, so that a `y`
-typed out of habit does nothing.
+**oo asks before anything is lost.** Starting, stopping and deleting an environment, ending
+a session and quitting while agents are at work all ask first, and say what would go, like
+the Claude Code sessions that stopping an environment ends. Where something would, the
+answer is a capital `Y`, so that a `y` typed out of habit does nothing.
+
+#### Opening an environment
+
+`o` asks where to open the environment: move to a place and press `Enter`, or press its key.
+
+| Key | |
+| --- | --- |
+| `n` | A new Claude Code session in it, in a tab of its [details](#an-environments-details) |
+| `c` | The Claude desktop app, as `oo claude` does |
+| `t` | A terminal over what you're looking at, SSHed into it |
+| `e` | Your editor, `$OO_EDITOR` if you set one |
+| `p` or `g` | Its pull request on GitHub, in your browser |
+| `j` | The ticket its branch is named for, like `FDE-390` for `adam/fde-390-1`, once the [settings](#settings) or `OO_TICKET_URL` say where tickets live |
+
+A place it can't be opened is greyed out, and says why: it has no pull request, say.
 
 A `▲` marks an environment that wants something of you, and the Attention column says what.
 A pane too narrow for that column leaves it out, and the reason shows under the list instead.
@@ -319,7 +332,7 @@ running again some other way. The environment's own copy of the branch is behind
 afterwards, so pull there before pushing more.
 
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
-and `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
+and `o` then `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
 It's `xterm-256color` to what runs in it, and full-screen programs like `vim` get a page of
 their own, so leaving one puts back what was there. Programs can't use the mouse in it.
 
@@ -381,6 +394,10 @@ the pull requests you've left out of [automatic updates](#updating-a-branch).
   updated by merging its base in, which leaves approvals standing. On, it's rebased onto
   its base, which rewrites its commits: oo counts approvals from before as stale, and
   GitHub may dismiss them. It goes for `m` as well as for the updates oo makes itself.
+- **Where your tickets live.** Empty to begin with. The address of a ticket, with `{}`
+  where its name goes, like `https://example.atlassian.net/browse/{}`. It's what `o` then
+  `j` opens for the ticket a branch is named for. Left empty, `OO_TICKET_URL` says where,
+  if it's set.
 - **Arguments for Claude Code.** None to begin with. Whatever you'd add to `claude`, like
   `--permission-mode acceptEdits`: every Claude Code that `oo ui` runs in an environment is
   given them, after any in `OO_CLAUDE_ARGS`. A prompt or swarm can [add its
@@ -389,7 +406,7 @@ the pull requests you've left out of [automatic updates](#updating-a-branch).
 ### An environment's details
 
 `Enter` opens one environment, with tabs. Every key that acts on an environment in the list
-does the same here, to this one: `t`, `l`, `c`, `o`, `p`, `m`, `M`, `s`, `d`, `g` and `j`.
+does the same here, to this one: `o`, `l`, `m`, `M`, `s`, `d` and `g`.
 
 The tabs are the top line. The first is named for the environment, with a `▲` if it wants
 something of you, and is its overview:
@@ -435,17 +452,17 @@ The summary is written by Claude Code on your machine, from the diff git gave in
 environment, with no tools. It uses the latest Haiku, for speed, unless you set
 `OO_SUMMARY_MODEL`. Diffs over 60,000 bytes are cut short.
 
-Every other tab is Claude Code. `n` opens a new session: oo SSHes into the environment and
+Every other tab is Claude Code. `o` then `n` opens a new session: oo SSHes into the environment and
 runs the real `claude` there, in a terminal in the tab. It's Claude Code as you know it, with
 its own prompts, slash commands and `/login`.
 
 | Key | |
 | --- | --- |
-| `n` | Open Claude Code in a new session |
+| `o` `n` | Open Claude Code in a new session |
 | `Enter` | Go into the tab. In a session, every key is then Claude Code's, and oo says so. |
 | `ctrl+\` | Come back out of a session, to oo's keys |
 | `[` `]` | Go to the previous or next tab |
-| `x` | End the session or agent in the tab, once you've said yes |
+| `x` | End the session or agent in the tab |
 | `u` | Copy what the tab is for: the summary, the last link on a session's screen (such as the one `/login` gives you), or what an agent said |
 | `r` | Check the changes again and rewrite the summary |
 | `Esc` | Back to the list |
@@ -518,7 +535,7 @@ from. Typing is for narrowing down, so what's done to them is on keys with ctrl 
 | `ctrl+g` | Put together a new swarm |
 | `ctrl+e` | Change the one under the cursor |
 | `ctrl+y` | Start a new one from a copy of it |
-| `ctrl+d` | Delete it, once you've said yes. Its file goes for good. |
+| `ctrl+d` | Delete it. Its file goes for good. |
 
 Beside each one is what oo makes of it: its file, its agents, its blanks, where it's sent
 and the model that runs it.
@@ -740,7 +757,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits`. Its settings can add more, and so can a prompt or swarm. |
-| `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for `j` in `oo ui` |
+| `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
 ## How it works

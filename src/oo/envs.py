@@ -131,7 +131,15 @@ class Env:
     @property
     def ticket_url(self) -> str:
         """Where that ticket is on the web, if $OO_TICKET_URL says where tickets are."""
-        where = os.environ.get(TICKET_VAR, "").strip()
+        return self.ticket_at()
+
+    def ticket_at(self, where: str = "") -> str:
+        """Where that ticket is on the web, with tickets living at `where`.
+
+        `where` has `{}` for the ticket to go in, or the ticket goes on the end of it. With
+        none given, $OO_TICKET_URL says where they live, if it's set.
+        """
+        where = where.strip() or os.environ.get(TICKET_VAR, "").strip()
         if not where or not self.ticket:
             return ""
         return where.replace("{}", self.ticket) if "{}" in where else f"{where}/{self.ticket}"

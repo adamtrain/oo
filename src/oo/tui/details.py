@@ -31,7 +31,7 @@ from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
 from ..prompts import Run
-from . import clipboard, footer, links, ops, pr
+from . import clipboard, footer, help, links, ops, pr
 from .asking import Permission, Question
 from .help import HelpScreen
 from .kept import KeptTab
@@ -73,7 +73,6 @@ class DetailsScreen(Screen[None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "back", show=False),
         Binding("question_mark", "help", show=False),
-        Binding("n", "new_session", show=False),
         Binding("enter", "into", show=False),
         Binding("up", "move(-1)", show=False),
         Binding("down", "move(1)", show=False),
@@ -83,17 +82,13 @@ class DetailsScreen(Screen[None]):
         Binding("left_square_bracket", "step(-1)", show=False),
         Binding("r", "refresh", show=False),
         Binding("u", "copy", show=False),
-        Binding("t", "terminal", show=False),
+        Binding("o", "open", show=False),
         Binding("l", "library", show=False),
-        Binding("c", "claude_app", show=False),
-        Binding("o", "editor", show=False),
-        Binding("p", "pull_request", show=False),
         Binding("m", "update_branch", show=False),
         Binding("M", "auto_update", show=False),
         Binding("s", "start_stop", show=False),
         Binding("d", "delete", show=False),
         Binding("g", "group", show=False),
-        Binding("j", "ticket", show=False),
         Binding("a", "hand_on('address')", show=False),
         Binding("f", "hand_on('fix')", show=False),
         Binding("comma", "settings", show=False),
@@ -199,17 +194,9 @@ class DetailsScreen(Screen[None]):
         focused, lead = self.focused, ""
         tabs = self.query_one(TabbedContent)
         shown: list[footer.Key]
-        around: list[footer.Key] = [("[ ]", "tabs"), ("n", "new session"), ("esc", "list")]
+        around: list[footer.Key] = [("[ ]", "tabs"), ("o", "open"), ("esc", "list")]
         env, status = self.env, self.status
         pull = status.pr if status else None
-        its: list[footer.Key] = [
-            ("s", "start" if env.phase == "stopped" else "stop"),
-            ("t", "terminal"),
-            ("l", "library"),
-            ("c", "Claude app"),
-            ("o", "editor"),
-            ("d", "delete"),
-        ]
         if self.in_session:
             lead = "Typing to Claude Code"
             shown = [("ctrl+\\", "back to oo's keys")]
@@ -246,10 +233,9 @@ class DetailsScreen(Screen[None]):
                 *around,
                 ("r", "refresh"),
                 ("u", "copy summary") if self.summary else None,
-                *its[:3],
-                ("p", "pull request") if pull else None,
-                ("j", "ticket") if env.ticket_url else None,
-                *its[3:],
+                ("s", "start" if env.phase == "stopped" else "stop"),
+                ("l", "library"),
+                ("d", "delete"),
                 ("g", "group"),
                 self.fleet.auto_key(env),
                 ("?", "all keys"),
@@ -313,7 +299,7 @@ class DetailsScreen(Screen[None]):
             ("Branch", env.branch, "", ""),
             ("Folder", env.checkout, "", ""),
             ("Name", env.name, "", ""),
-            ("Ticket", env.ticket, env.ticket_url, ""),
+            ("Ticket", env.ticket, self.fleet.ticket_url(env), ""),
             ("Pull request", pull.url, pull.url, pr.standing(pull)) if pull else ("", "", "", ""),
             ("Created", render.created(env.created) if env.created else "", "", ""),
             ("Last active", active, "", ""),
@@ -811,10 +797,22 @@ class DetailsScreen(Screen[None]):
     # The keys.
 
     def action_help(self) -> None:
-        self.app.push_screen(HelpScreen("details"))
-
-    async def action_new_session(self) -> None:
-        await self.add_kept()
+        """Show the keys that work in the tab that's showing."""
+        focused, tabs = self.focused, self.query_one(TabbedContent)
+        if isinstance(focused, Permission):
+            tab = help.PERMISSION
+        elif focused is not None and any(isinstance(a, Question) for a in focused.ancestors):
+            tab = help.QUESTION
+        elif self._active_kept():
+            tab = help.SESSION
+        elif self._active_pane():
+            tab = help.AGENT
+        elif tabs.active in self._reports:
+            tab = help.REPORT
+        else:
+            tab = help.OVERVIEW
+        stopped = self.env.phase == "stopped"
+        self.app.push_screen(HelpScreen(help.details(tab, stopped)))
 
     async def action_close_tab(self) -> None:
         tabs = self.query_one(TabbedContent)
@@ -928,20 +926,11 @@ class DetailsScreen(Screen[None]):
 
     # The environment's own keys: the list's, for this environment.
 
-    def action_terminal(self) -> None:
-        self.fleet.connect(self.env)
+    def action_open(self) -> None:
+        self.fleet.open_in(self.env)
 
     def action_library(self) -> None:
         self.fleet.open_library(self.env)
-
-    def action_claude_app(self) -> None:
-        self.fleet.claude_app(self.env)
-
-    def action_editor(self) -> None:
-        self.fleet.editor(self.env)
-
-    def action_pull_request(self) -> None:
-        self.fleet.pull_request(self.env)
 
     def action_update_branch(self) -> None:
         self.fleet.update_branch(self.env)
@@ -958,9 +947,6 @@ class DetailsScreen(Screen[None]):
 
     def action_group(self) -> None:
         self.fleet.group(self.env)
-
-    def action_ticket(self) -> None:
-        self.fleet.ticket(self.env)
 
     def action_hand_on(self, what: str) -> None:
         """Start Claude Code on the pull request's unresolved threads, or its failed checks."""

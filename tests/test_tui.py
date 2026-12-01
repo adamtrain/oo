@@ -52,6 +52,7 @@ from oo.projects import EnvClass, Project
 from oo.tui import app as tui
 from oo.tui import asking, clipboard, ops
 from oo.tui import details as details_module
+from oo.tui import help as key_help
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
@@ -62,6 +63,7 @@ from oo.tui.modals import (
     ConfirmScreen,
     GroupScreen,
     NameScreen,
+    OpenScreen,
     SettingsScreen,
     ThreadsScreen,
 )
@@ -345,6 +347,14 @@ async def settle(pilot: Pilot) -> None:
     await pilot.pause()
 
 
+async def open_in(pilot: Pilot, key: str) -> None:
+    """Press o for where to open what the cursor is on, and then the key for one of them."""
+    await pilot.press("o")
+    await until(pilot, lambda: isinstance(pilot.app.screen, OpenScreen), "where to open it")
+    await pilot.press(key)
+    await pilot.pause()
+
+
 def drive(scenario: Callable[[Pilot], Awaitable[None]], size: tuple[int, int] = (120, 40)) -> None:
     """Run the app without a terminal, and put `scenario` at the keyboard."""
 
@@ -519,7 +529,7 @@ def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world, tmp
         await pilot.press("up")
         assert fleet(pilot).selected_group == "Inventory" and fleet(pilot).selected is None
         assert "is a group of yours" in shown(pilot.app.screen.query_one("#detail", Static))
-        await pilot.press("s", "c", "t", "enter")  # there's no environment here to act on
+        await pilot.press("s", "o", "enter")  # there's no environment here to act on
         await settle(pilot)
         assert world.calls == [] and isinstance(pilot.app.screen, FleetScreen)
         await pilot.press("g")
@@ -1144,21 +1154,42 @@ def test_the_settings_turn_updating_on_and_say_whether_to_rebase(world, tmp_path
     drive(scenario)
 
 
-def test_j_opens_the_ticket_a_branch_is_named_for(world, monkeypatch):
+def test_a_branchs_ticket_opens_once_oo_knows_where_tickets_live(world, monkeypatch, tmp_path):
     world.envs[0] = Env.from_json(raw_env("1111-busy", "sam/fde-390-1", "running", active=ago()))
 
     async def scenario(pilot: Pilot) -> None:
         assert "Ticket FDE-390" in shown(fleet(pilot).query_one("#detail", Static))
-        await pilot.press("j")  # oo doesn't know where tickets live yet
-        assert world.opened == [] and "j ticket" not in keys(fleet(pilot))
+        await open_in(pilot, "j")  # oo doesn't know where tickets live yet, and says so
+        asked = pilot.app.screen
+        assert isinstance(asked, OpenScreen) and world.opened == []
+        assert asked.missing[OpenScreen.TICKET] == "the settings don't say where tickets live"
+        await pilot.press("escape")
         monkeypatch.setenv("OO_TICKET_URL", "https://tickets.example/browse/{}")
-        await pilot.press("j")
+        await open_in(pilot, "j")
         assert world.opened == ["https://tickets.example/browse/FDE-390"]
+        # The settings say where they live too, and are what's gone by when they do.
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        where = settings.query_one("#ticket-url", Input)
+        where.value = "jira.example/browse"
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        assert pilot.app.screen is settings
+        assert "starts with https://" in shown(settings.query_one("#problem", Static))
+        where.value = "https://jira.example/browse"
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
+        assert kept["ticket_url"] == "https://jira.example/browse"
+        await open_in(pilot, "j")
+        assert world.opened[1:] == ["https://jira.example/browse/FDE-390"]
         # And from its details, where it's named too.
         screen = await open_details(pilot)
         assert "Ticket        FDE-390" in text_of(screen, "#facts")
-        await pilot.press("j")
-        assert len(world.opened) == 2
+        await open_in(pilot, "j")
+        assert len(world.opened) == 3
 
     drive(scenario)
 
@@ -1324,7 +1355,7 @@ def test_no_environments_points_at_making_one(world):
             "You don't have any environments yet."
         )
         assert keys(fleet(pilot)).startswith("n new  ·  r refresh")
-        await pilot.press("s", "d", "c", "t", "enter")  # nothing to act on, and nothing breaks
+        await pilot.press("s", "d", "o", "enter")  # nothing to act on, and nothing breaks
         await settle(pilot)
         assert world.calls == []
 
@@ -1350,11 +1381,84 @@ def test_every_key_in_the_keys_fits_on_a_line_of_its_own(world):
     drive(scenario)
 
 
-def test_s_stops_a_running_environment_and_starts_a_stopped_one(world):
+def test_the_keys_are_the_ones_that_work_where_you_are(world):
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("s")
+        async def listed() -> str:
+            await pilot.press("question_mark")
+            await until(pilot, lambda: isinstance(pilot.app.screen, HelpScreen), "the keys")
+            said = "\n".join(shown(static) for static in pilot.app.screen.query(Static))
+            await pilot.press("escape")
+            await pilot.pause()
+            return said
+
+        # In the list it's the list's keys, and those for what the cursor is on.
+        said = await listed()
+        assert "The environment under the cursor" in said and "s       Stop it\n" in said
+        assert "o       Open it somewhere" in said
+        for elsewhere in ("ctrl+n", "Previous and next tab", "Deny it", "Rename it"):
+            assert elsewhere not in said
+        await pilot.press("down", "down")
+        assert "s       Start it\n" in await listed()
+        # In an environment's details it's the keys for the tab that's showing.
+        screen = await open_details(pilot, "up", "up")
+        said = await listed()
+        assert "The overview" in said and "Previous and next tab" in said
+        assert "This session" not in said and "under the cursor" not in said
+        await open_in(pilot, "n")
+        await kept_tab(pilot, screen, "oo-1")
+        await pilot.press("ctrl+backslash")
+        said = await listed()
+        assert "This session" in said and "x       End it\n" in said
+        assert "The overview" not in said and "review threads" not in said
+
+    drive(scenario)
+
+
+def test_the_keys_say_what_each_does_and_not_whether_it_asks_first():
+    cursor = (key_help.ENV, key_help.GROUP, key_help.NOTHING)
+    places = [key_help.fleet(on, stopped) for on in cursor for stopped in (True, False)]
+    places += [key_help.details(tab, stopped) for tab in key_help.TABS for stopped in (True, False)]
+    for sections in places:
+        for _, listed in sections:
+            for key, does in listed:
+                assert "said yes" not in does and "confirm" not in does.lower(), does
+                assert len(key) < 8 and len(does) <= 70, does  # it fits a line of the box
+    assert [heading for heading, _ in key_help.fleet(key_help.NOTHING)] == ["The list"]
+    group = key_help.fleet(key_help.GROUP)
+    assert [heading for heading, _ in group] == ["The group under the cursor", "The list"]
+    assert dict(group[0][1]) == {"g": "Rename it", "d": "Delete it. Its environments stay."}
+    assert dict(group[1][1])["n"] == "Create an environment, with this group chosen"
+    asking = key_help.details(key_help.PERMISSION)
+    assert [key for key, _ in asking[0][1]] == ["y", "a", "n"]
+
+
+async def asked(pilot: Pilot, key: str) -> ConfirmScreen:
+    """Press `key`, and wait to be asked whether you meant it."""
+    await pilot.press(key)
+    await until(pilot, lambda: isinstance(pilot.app.screen, ConfirmScreen), "the question")
+    confirm = pilot.app.screen
+    assert isinstance(confirm, ConfirmScreen)
+    return confirm
+
+
+def test_s_stops_a_running_environment_and_starts_a_stopped_one_once_youve_said_yes(world):
+    async def scenario(pilot: Pilot) -> None:
+        confirm = await asked(pilot, "s")
+        assert (confirm.question, confirm.caution, confirm.yes) == ("Stop sam/busy?", "", "Stop it")
+        await pilot.press("n")
         await settle(pilot)
-        await pilot.press("down", "down", "s")
+        assert world.calls == [] and isinstance(pilot.app.screen, FleetScreen)
+        await asked(pilot, "s")
+        await pilot.press("y")
+        await settle(pilot)
+        await pilot.press("down", "down")
+        confirm = await asked(pilot, "s")
+        assert (confirm.question, confirm.yes) == ("Start sam/work?", "Start it")
+        await pilot.press("escape")
+        await settle(pilot)
+        assert len(world.calls) == 1
+        await asked(pilot, "s")
+        await pilot.press("y")
         await settle(pilot)
         assert world.calls == [
             ("environment", "stop", "1111-busy", "--dont-wait"),
@@ -1366,11 +1470,30 @@ def test_s_stops_a_running_environment_and_starts_a_stopped_one(world):
     drive(scenario)
 
 
+def test_stopping_an_environment_with_a_session_going_takes_a_capital_y(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await open_in(pilot, "n")
+        await kept_tab(pilot, screen, "oo-1")
+        await pilot.press("ctrl+backslash")
+        confirm = await asked(pilot, "s")
+        assert confirm.caution == "That ends its 1 Claude Code session."
+        await pilot.press("y")
+        await settle(pilot)
+        assert world.calls == [] and pilot.app.screen is confirm
+        await pilot.press("Y")
+        await settle(pilot)
+        assert world.calls == [("environment", "stop", "1111-busy", "--dont-wait")]
+
+    drive(scenario)
+
+
 def test_a_failure_goes_in_the_log_with_what_ona_said(world):
     world.fail["stop"] = "quota exceeded"
 
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("s")
+        await asked(pilot, "s")
+        await pilot.press("y")
         await settle(pilot)
         assert "✗ Ona couldn't stop sam/busy." in logged(pilot)
         assert "quota exceeded" in logged(pilot)
@@ -1404,15 +1527,15 @@ def test_d_asks_before_deleting_and_mentions_work_left_behind(world):
     drive(scenario)
 
 
-async def open_ssh(pilot: Pilot, key: str = "t") -> TerminalScreen:
-    await pilot.press(key)
+async def open_ssh(pilot: Pilot) -> TerminalScreen:
+    await open_in(pilot, "t")
     await until(pilot, lambda: isinstance(pilot.app.screen, TerminalScreen), "the terminal")
     screen = pilot.app.screen
     assert isinstance(screen, TerminalScreen)
     return screen
 
 
-def test_t_opens_ssh_in_a_terminal_over_the_list(world):
+def test_o_then_t_opens_ssh_in_a_terminal_over_the_list(world):
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("down")
         screen = await open_ssh(pilot)
@@ -1572,9 +1695,49 @@ def test_keys_typed_with_option_held_work_a_word_at_a_time():
     assert typed("super+c", None) == ""
 
 
-def test_c_opens_the_environment_in_the_claude_app(world):
+def test_o_asks_where_to_open_an_environment_and_takes_a_key_or_the_cursor(world, monkeypatch):
+    monkeypatch.setenv("OO_EDITOR", "cursor")
+
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("c")
+        await pilot.press("o")
+        await until(pilot, lambda: isinstance(pilot.app.screen, OpenScreen), "where to open it")
+        asked = pilot.app.screen
+        assert isinstance(asked, OpenScreen)
+        assert shown(asked.query_one(".title", Label)) == "Open sam/busy"
+        places = asked.query_one(OptionList)
+        listed = [str(places.get_option_at_index(i).prompt) for i in range(places.option_count)]
+        assert listed == [
+            "n    A new Claude Code session, here in oo ui",
+            "c    The Claude desktop app",
+            "t    A terminal, over SSH",
+            "e    Your editor",
+            "p g  Its pull request on GitHub, #7",
+            "j    Its ticket  its branch isn't named for one",
+        ]
+        # Escape leaves it be, and so does o again.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
+        await pilot.press("o", "o")
+        await settle(pilot)
+        assert isinstance(pilot.app.screen, FleetScreen) and world.calls == []
+        # The cursor starts on the first, and Enter opens the one it's on.
+        await pilot.press("o", "down", "down", "down", "enter")
+        await settle(pilot)
+        assert world.calls == [
+            ("environment", "open", "1111-busy", "--start", "--editor", "cursor")
+        ]
+        # Its key does the same.
+        await open_in(pilot, "e")
+        await settle(pilot)
+        assert len(world.calls) == 2
+
+    drive(scenario)
+
+
+def test_o_then_c_opens_the_environment_in_the_claude_app(world):
+    async def scenario(pilot: Pilot) -> None:
+        await open_in(pilot, "c")
         await settle(pilot)
         assert world.opened == [
             claude.link("1111-busy", "/workspaces/widgets", host="1111-busy.claude.oo")
@@ -1584,9 +1747,10 @@ def test_c_opens_the_environment_in_the_claude_app(world):
     drive(scenario)
 
 
-def test_c_starts_a_stopped_environment_first(world):
+def test_the_claude_app_starts_a_stopped_environment_first(world):
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("down", "down", "c")
+        await pilot.press("down", "down")
+        await open_in(pilot, "c")
         await settle(pilot)
         assert world.calls == [("environment", "start", "3333-work")]
         assert len(world.opened) == 1
@@ -1594,24 +1758,34 @@ def test_c_starts_a_stopped_environment_first(world):
     drive(scenario)
 
 
-def test_o_opens_your_editor(world, monkeypatch):
-    monkeypatch.setenv("OO_EDITOR", "cursor")
-
+def test_o_then_n_opens_claude_code_in_a_new_session_from_the_list(world):
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("o")
-        await settle(pilot)
-        assert world.calls == [
-            ("environment", "open", "1111-busy", "--start", "--editor", "cursor")
-        ]
+        await open_in(pilot, "n")
+        await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
+        screen = pilot.app.screen
+        assert isinstance(screen, DetailsScreen)
+        tab = await kept_tab(pilot, screen, "oo-1")
+        assert tab_names(screen)[:2] == ["Overview", "Claude 1"]
+        assert pilot.app.focused is tab.terminal
 
     drive(scenario)
 
 
-def test_p_opens_the_pull_request_or_says_there_isnt_one(world):
+def test_o_then_p_or_g_opens_the_pull_request_unless_there_isnt_one(world):
     async def scenario(pilot: Pilot) -> None:
-        await pilot.press("p", "down", "p")
+        await open_in(pilot, "p")
+        await open_in(pilot, "g")
+        assert world.opened == [PR_URL, PR_URL]
+        # One without a pull request says so where it would be, and can't be chosen.
+        await pilot.press("down")
+        await open_in(pilot, "p")
+        asked = pilot.app.screen
+        assert isinstance(asked, OpenScreen)
+        assert asked.missing[OpenScreen.PULL] == "it has none"
+        assert asked.query_one(OptionList).get_option(OpenScreen.PULL).disabled
+        await pilot.press("g")
         await pilot.pause()
-        assert world.opened == [PR_URL]
+        assert pilot.app.screen is asked and len(world.opened) == 2
 
     drive(scenario)
 
@@ -1668,11 +1842,11 @@ def test_the_keeper_never_waits_on_the_screen(world, monkeypatch, bk_on):
             time.sleep(0.01)
         during.append(len(world.signed_in))
 
-    monkeypatch.setattr(FleetScreen, "action_pull_request", stuck)
+    monkeypatch.setattr(FleetScreen, "action_log", stuck)
 
     async def scenario(pilot: Pilot) -> None:
         await signed_in(pilot, world, 2)
-        await pilot.press("p")
+        await pilot.press("L")
         assert during == [4]
         assert world.signed_in[2:] == [("1111-busy", "tok-2"), ("2222-idle", "tok-2")]
         # What it did while the screen was away shows up once the screen is back.
@@ -1715,6 +1889,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "threads": "new",
             "blocking": ["branch-freshness"],
             "claude_args": "",
+            "ticket_url": "",
             "auto_update": False,
             "update_method": "merge",
             "max_updates": 5,
@@ -3080,11 +3255,11 @@ def terminal_of(tab: KeptTab) -> Terminal:
     return tab.terminal
 
 
-def test_n_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(world):
+def test_o_then_n_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         tabs = screen.query_one(TabbedContent)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         tab = await kept_tab(pilot, screen, "oo-1")
         assert tab_names(screen)[:2] == ["Overview", "Claude 1"] and tabs.active == "kept-oo-1"
         assert tab.terminal is not None and pilot.app.focused is tab.terminal
@@ -3093,7 +3268,8 @@ def test_n_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(world):
         await until(pilot, lambda: "got:nx" in terminal_of(tab).text, "the echo")
         assert len(screen.kept) == 1 and isinstance(pilot.app.screen, DetailsScreen)
         # ctrl+backslash is the way out to the tabs, where oo's keys work again.
-        await pilot.press("ctrl+backslash", "n")
+        await pilot.press("ctrl+backslash")
+        await open_in(pilot, "n")
         other = await kept_tab(pilot, screen, "oo-2")
         assert tabs.active == "kept-oo-2" and other.heading == "Claude 2"
         await pilot.press("ctrl+backslash", "left_square_bracket")
@@ -3108,7 +3284,7 @@ def test_n_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(world):
 def test_x_ends_a_session_for_good_once_youve_said_so(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         await kept_tab(pilot, screen, "oo-1")
         await pilot.press("ctrl+backslash", "x")
         await pilot.pause()
@@ -3133,7 +3309,7 @@ def test_x_ends_a_session_for_good_once_youve_said_so(world):
 def test_a_session_whose_claude_exits_loses_its_tab(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         await kept_tab(pilot, screen, "oo-1")
         await pilot.press(*"/exit", "enter")
         await until(pilot, lambda: not screen.kept, "its tab to go")
@@ -3156,7 +3332,7 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
         tab = await kept_tab(pilot, screen, "oo-3")
         assert screen.kept[1].terminal is None
         # A new one takes the next number up from what's there.
-        await pilot.press("n")
+        await open_in(pilot, "n")
         new = await kept_tab(pilot, screen, "oo-6")
         assert new.heading == "Claude 6" and tab.heading == "Self-review"
         # Coming back finds nothing new, and doesn't double up.
@@ -3243,7 +3419,7 @@ def test_a_session_without_hooks_is_never_said_to_be_doing_anything(world, monke
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         tab = await kept_tab(pilot, screen, "oo-1")
         await until(pilot, lambda: "drawing" in terminal_of(tab).text, "it to draw")
         # It's drawing, and ringing the bell, and oo reads nothing into either.
@@ -3267,7 +3443,7 @@ def test_u_copies_the_link_on_a_sessions_screen_even_when_its_wrapped(world, mon
 
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         await until(pilot, lambda: screen.kept and screen.kept[0].terminal, "the tab")
         terminal = screen.kept[0].terminal
         assert terminal is not None
@@ -3287,7 +3463,7 @@ def test_what_a_session_copies_lands_on_your_clipboard(world, monkeypatch):
 
     async def scenario(pilot: Pilot) -> None:
         await open_details(pilot)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         await until(pilot, lambda: copied, "the copy")
         assert copied == ["hello there"]
 
@@ -3526,7 +3702,7 @@ def test_the_settings_keep_arguments_for_every_claude_code_oo_runs(world, tmp_pa
         assert kept["claude_args"] == "--model 'my model'"
         # A session started by hand gets them too.
         screen = await open_details(pilot)
-        await pilot.press("n")
+        await open_in(pilot, "n")
         tab = await kept_tab(pilot, screen, "oo-1")
         assert "claude oo-1: --model my model" in terminal_of(tab).text
 

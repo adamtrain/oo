@@ -31,11 +31,18 @@ from ..envs import Env, branch_prefix, by_branch
 from ..github import BranchStatus, GitHubError, NoGh, PullRequest
 from ..ona import OnaError
 from ..store import Groups, Ran, Settings
-from . import clipboard, footer, links, ops, pr
+from . import clipboard, footer, help, links, ops, pr
 from .details import DetailsScreen
 from .help import HelpScreen
 from .library import BACKGROUND, COPY, DESKTOP, RUN, Chosen, LibraryScreen
-from .modals import ConfirmScreen, GroupScreen, LogScreen, NameScreen, SettingsScreen
+from .modals import (
+    ConfirmScreen,
+    GroupScreen,
+    LogScreen,
+    NameScreen,
+    OpenScreen,
+    SettingsScreen,
+)
 from .new import NewScreen
 from .results import ResultsScreen
 from .terminal import TerminalScreen
@@ -118,19 +125,15 @@ class FleetScreen(Screen[None]):
     # The line along the bottom names the ones that apply where the cursor is, and ? lists
     # them all.
     BINDINGS: ClassVar[list[BindingType]] = [
-        Binding("t", "connect", show=False),
+        Binding("o", "open", show=False),
         Binding("l", "library", show=False),
         Binding("b", "results", show=False),
-        Binding("c", "claude", show=False),
-        Binding("o", "open", show=False),
-        Binding("p", "pull_request", show=False),
         Binding("m", "update_branch", show=False),
         Binding("M", "auto_update", show=False),
         Binding("s", "start_stop", show=False),
         Binding("d", "delete", show=False),
         Binding("n", "new", show=False),
         Binding("g", "group", show=False),
-        Binding("j", "ticket", show=False),
         Binding("comma", "settings", show=False),
         Binding("question_mark", "help", show=False),
         Binding("L", "log", show=False),
@@ -921,7 +924,8 @@ class FleetScreen(Screen[None]):
             if stands:
                 lines.append(Text("  ").join(stands))
         if env.ticket:
-            ticket = links.to(env.ticket_url, render.FAINT) if env.ticket_url else render.FAINT
+            url = self.ticket_url(env)
+            ticket = links.to(url, render.FAINT) if url else render.FAINT
             lines.append(Text.assemble(("Ticket ", render.FAINT), (env.ticket, ticket)))
         detail.update(Text("\n").join(lines))
 
@@ -959,17 +963,13 @@ class FleetScreen(Screen[None]):
             stopped = env.phase == "stopped"
             shown = [
                 ("enter", "details"),
+                ("o", "open"),
                 ("m", "update branch") if pull and pull.failing else None,
-                ("t", "terminal"),
                 ("s", "start" if stopped else "stop"),
-                ("p", "pull request") if pull else None,
                 ("l", "library"),
                 results,
-                ("c", "Claude app"),
-                ("o", "editor"),
                 ("d", "delete"),
                 ("g", "group"),
-                ("j", "ticket") if env.ticket_url else None,
                 self.auto_key(env),
                 *rest,
             ]
@@ -1017,9 +1017,39 @@ class FleetScreen(Screen[None]):
             self.app.push_screen(screen)
         return screen
 
-    def action_connect(self) -> None:
+    def action_open(self) -> None:
         if env := self._chosen():
-            self.connect(env)
+            self.open_in(env)
+
+    def open_in(self, env: Env) -> None:
+        """Ask where to open `env`, and open it there."""
+        pull = self._pull(env)
+        number = f"#{pull.number}" if pull and pull.url else ""
+        missing = {} if number else {OpenScreen.PULL: "it has none"}
+        if not env.ticket:
+            missing[OpenScreen.TICKET] = "its branch isn't named for one"
+        elif not self.ticket_url(env):
+            missing[OpenScreen.TICKET] = "the settings don't say where tickets live"
+        places = {
+            OpenScreen.SESSION: self.new_session,
+            OpenScreen.DESKTOP: self.claude_app,
+            OpenScreen.TERMINAL: self.connect,
+            OpenScreen.EDITOR: self.editor,
+            OpenScreen.PULL: self.pull_request,
+            OpenScreen.TICKET: self.ticket,
+        }
+
+        def chosen(place: str | None) -> None:
+            if place:
+                places[place](env)
+
+        asked = OpenScreen(render.names([env]), number, env.ticket, missing)
+        self.app.push_screen(asked, chosen)
+
+    def new_session(self, env: Env) -> None:
+        """Open Claude Code in a new session in `env`, in a tab of its details."""
+        details = self.open_details(env)
+        details.call_after_refresh(details.add_kept)
 
     def connect(self, env: Env) -> None:
         """Open an SSH session in `env` over what's showing, or come back to one left running."""
@@ -1034,24 +1064,12 @@ class FleetScreen(Screen[None]):
     # What the keys do to an environment: the one under the cursor here, or the one whose
     # details are showing, which has the same keys.
 
-    def action_claude(self) -> None:
-        if env := self._chosen():
-            self.claude_app(env)
-
     def claude_app(self, env: Env) -> None:
         self.job(partial(ops.open_in_claude, env, list(self.envs), self.say))
-
-    def action_open(self) -> None:
-        if env := self._chosen():
-            self.editor(env)
 
     def editor(self, env: Env) -> None:
         editor = os.environ.get("OO_EDITOR") or None
         self.job(partial(ops.open_editor, env, editor, self.say))
-
-    def action_pull_request(self) -> None:
-        if env := self._chosen():
-            self.pull_request(env)
 
     def pull_request(self, env: Env) -> None:
         status = self._status(env)
@@ -1089,23 +1107,27 @@ class FleetScreen(Screen[None]):
             self.start_stop(env)
 
     def start_stop(self, env: Env) -> None:
+        """Start `env` if it's stopped, or stop it if it's running, once you've said yes."""
         label = render.names([env])
-        if env.phase == "stopped":
-            self.job(partial(ops.start, env, self.say))
-        elif env.phase not in ACTIVE:
+        stopped = env.phase == "stopped"
+        if not stopped and env.phase not in ACTIVE:
             self.toast(f"{label} is {env.phase}. Give it a moment.", "warning")
-        elif going := self._at_stake(env):
-            # Stopping it ends what's running in it, which is worth a question.
+            return
+        # Stopping it ends what's running in it, which the question says.
+        going = "" if stopped else self._at_stake(env)
 
-            def answered(yes: bool | None) -> None:
-                if yes:
-                    self.job(partial(ops.stop, env, self.say))
+        def answered(yes: bool | None) -> None:
+            if yes:
+                self.job(partial(ops.start if stopped else ops.stop, env, self.say))
 
-            self.app.push_screen(
-                ConfirmScreen(f"Stop {label}?", f"That ends its {going}.", yes="Stop it"), answered
-            )
-        else:
-            self.job(partial(ops.stop, env, self.say))
+        self.app.push_screen(
+            ConfirmScreen(
+                f"{'Start' if stopped else 'Stop'} {label}?",
+                f"That ends its {going}." if going else "",
+                yes="Start it" if stopped else "Stop it",
+            ),
+            answered,
+        )
 
     def action_delete(self) -> None:
         if group := self.selected_group:
@@ -1173,18 +1195,14 @@ class FleetScreen(Screen[None]):
         elif env := self._chosen():
             self.group(env)
 
-    def action_ticket(self) -> None:
-        if env := self._chosen():
-            self.ticket(env)
+    def ticket_url(self, env: Env) -> str:
+        """Where the ticket `env`'s branch is named for is, if oo knows where tickets live."""
+        return env.ticket_at(self.settings.ticket_url)
 
     def ticket(self, env: Env) -> None:
-        """Open the ticket `env`'s branch is named for, if oo knows where tickets live."""
-        if not env.ticket:
-            self.toast(f"{render.names([env])} isn't named for a ticket.", "warning")
-        elif not env.ticket_url:
-            self.toast(f"It's for {env.ticket}. Set $OO_TICKET_URL to open tickets from oo.")
-        else:
-            self.app.open_url(env.ticket_url)
+        """Open the ticket `env`'s branch is named for."""
+        if url := self.ticket_url(env):
+            self.app.open_url(url)
             self.log_line(render.success_line(f"Opened {env.ticket}"))
 
     def group(self, env: Env) -> None:
@@ -1201,7 +1219,11 @@ class FleetScreen(Screen[None]):
         self.app.push_screen(GroupScreen(render.names([env]), names, current), chosen)
 
     def action_help(self) -> None:
-        self.app.push_screen(HelpScreen("list"))
+        """Show the keys that work on what the cursor is on."""
+        env = self.selected
+        where = help.GROUP if self.selected_group else help.ENV if env else help.NOTHING
+        stopped = env is not None and env.phase == "stopped"
+        self.app.push_screen(HelpScreen(help.fleet(where, stopped)))
 
     def action_settings(self) -> None:
         def chosen(settings: Settings | None) -> None:

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import shutil
+from collections.abc import Mapping
 from typing import ClassVar
 
 from rich.text import Text
@@ -67,24 +68,23 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
-# Where an environment can be opened, as OpenScreen gives each back.
-SESSION, DESKTOP, TERMINAL, EDITOR, PULL, TICKET = (
-    "session",
-    "desktop",
-    "terminal",
-    "editor",
-    "pull",
-    "ticket",
-)
-
-
 class OpenScreen(ModalScreen[str | None]):
     """Where to open an environment: move to one and press Enter, or press its key.
 
-    `pull` and `ticket` say what its pull request and its ticket are called. One it doesn't
-    have is listed all the same, greyed out and saying so, and can't be chosen.
+    `pull` and `ticket` say what its pull request and its ticket are called. A place that
+    can't be opened is listed all the same, greyed out, with why not from `missing`, and
+    can't be chosen.
     """
 
+    # What it gives back for each place.
+    SESSION, DESKTOP, TERMINAL, EDITOR, PULL, TICKET = (
+        "session",
+        "desktop",
+        "terminal",
+        "editor",
+        "pull",
+        "ticket",
+    )
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("n", f"choose('{SESSION}')", show=False),
         Binding("c", f"choose('{DESKTOP}')", show=False),
@@ -95,59 +95,51 @@ class OpenScreen(ModalScreen[str | None]):
         Binding("escape,o,q", "cancel", show=False),
     ]
 
-    def __init__(self, what: str, pull: str = "", ticket: str = ""):
+    def __init__(
+        self,
+        what: str,
+        pull: str = "",
+        ticket: str = "",
+        missing: Mapping[str, str] | None = None,
+    ):
         super().__init__()
         self.what = what
-        # The key for each, what it's called, and why it can't be chosen if it can't.
-        self.places: list[tuple[str, str, str, str]] = [
-            ("n", SESSION, "A new Claude Code session, here in oo", ""),
-            ("c", DESKTOP, "The Claude desktop app", ""),
-            ("t", TERMINAL, "A terminal, over SSH", ""),
-            ("e", EDITOR, "Your editor", ""),
-            (
-                "p",
-                PULL,
-                f"Pull request {pull} on GitHub" if pull else "Its pull request on GitHub",
-                "" if pull else "it has none",
-            ),
-            (
-                "j",
-                TICKET,
-                f"Ticket {ticket}" if ticket else "Its ticket",
-                "" if ticket else "its branch isn't named for one",
-            ),
+        self.missing = missing or {}
+        # The key for each, and what it's called.
+        self.places: list[tuple[str, str, str]] = [
+            ("n", self.SESSION, "A new Claude Code session, here in oo ui"),
+            ("c", self.DESKTOP, "The Claude desktop app"),
+            ("t", self.TERMINAL, "A terminal, over SSH"),
+            ("e", self.EDITOR, "Your editor"),
+            ("p g", self.PULL, f"Its pull request on GitHub{f', {pull}' if pull else ''}"),
+            ("j", self.TICKET, f"Its ticket{f', {ticket}' if ticket else ''}"),
         ]
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box fit"):
-            yield Label(f"Open {self.what} in", classes="title", markup=False)
-            yield OptionList(
-                *(
-                    Option(
-                        Text.assemble(
-                            (f"{key}  ", render.FAINT if missing else "bold"),
-                            (label, render.FAINT if missing else ""),
-                            (f"  {missing}" if missing else "", render.FAINT),
-                        ),
-                        id=place,
-                        disabled=bool(missing),
-                    )
-                    for key, place, label, missing in self.places
-                ),
-                id="places",
-            )
-            yield Static(
-                footer.line([("enter", "open"), ("p g", "pull request"), ("esc", "cancel")]),
-                classes="keys",
-            )
+            yield Label(f"Open {self.what}", classes="title", markup=False)
+            yield OptionList(*(self._option(*place) for place in self.places), id="places")
+            yield Static(footer.line([("enter", "open"), ("esc", "cancel")]), classes="keys")
+
+    def _option(self, key: str, place: str, label: str) -> Option:
+        why = self.missing.get(place, "")
+        said = Text.assemble(
+            (f"{key:<5}", render.FAINT if why else "bold"),
+            (label, render.FAINT if why else ""),
+            (f"  {why}" if why else "", render.FAINT),
+        )
+        return Option(said, id=place, disabled=bool(why))
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).highlighted = 0
 
     @on(OptionList.OptionSelected)
     def _picked(self, event: OptionList.OptionSelected) -> None:
         self.dismiss(event.option.id)
 
     def action_choose(self, place: str) -> None:
-        if any(missing for _, known, _, missing in self.places if known == place):
-            self.app.bell()  # it has no such thing to open
+        if place in self.missing:
+            self.app.bell()  # there's no such thing to open
         else:
             self.dismiss(place)
 
@@ -294,6 +286,20 @@ class SettingsScreen(ModalScreen[Settings | None]):
                     classes="hint",
                     markup=False,
                 )
+                yield Label("Where your tickets live")
+                yield Input(
+                    self.settings.ticket_url,
+                    placeholder="Like https://example.atlassian.net/browse/{}",
+                    id="ticket-url",
+                    compact=True,
+                )
+                yield Static(
+                    "The address of a ticket, with {} where its name goes. It's what opens "
+                    "for the ticket a branch is named for, like FDE-390 for sam/fde-390-1. "
+                    "Left empty, $OO_TICKET_URL says where, if it's set.",
+                    classes="hint",
+                    markup=False,
+                )
                 yield Label("Arguments for Claude Code")
                 yield Input(
                     self.settings.claude_args,
@@ -330,6 +336,11 @@ class SettingsScreen(ModalScreen[Settings | None]):
             said = "How many updates to make before stopping wants a whole number, 0 or more."
             self.query_one("#problem", Static).update(said)
             return
+        tickets = self.query_one("#ticket-url", Input).value.strip()
+        if tickets and not tickets.startswith(("https://", "http://")):
+            said = "Where your tickets live wants an address that starts with https://."
+            self.query_one("#problem", Static).update(said)
+            return
         self.dismiss(
             Settings(
                 keep_bk=self.query_one("#keep-bk", Checkbox).value,
@@ -340,6 +351,7 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 auto_update=self.query_one("#auto-update", Checkbox).value,
                 update_method=REBASE if self.query_one("#rebase", Checkbox).value else MERGE,
                 max_updates=int(most),
+                ticket_url=tickets,
             )
         )
 

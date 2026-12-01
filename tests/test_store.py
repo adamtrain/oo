@@ -31,6 +31,7 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
         "threads": "new",
         "blocking": ["branch-freshness"],
         "claude_args": "",
+        "ticket_url": "",
         "auto_update": False,
         "update_method": "merge",
         "max_updates": 5,
