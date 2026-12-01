@@ -27,6 +27,7 @@ from textual import events, on
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import Vertical
+from textual.keys import key_to_character
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.strip import Strip
@@ -75,10 +76,6 @@ KEYS = {
     "down": "\x1b[B",
     "right": "\x1b[C",
     "left": "\x1b[D",
-    "ctrl+up": "\x1b[1;5A",
-    "ctrl+down": "\x1b[1;5B",
-    "ctrl+right": "\x1b[1;5C",
-    "ctrl+left": "\x1b[1;5D",
     "home": "\x1b[H",
     "end": "\x1b[F",
     "insert": "\x1b[2~",
@@ -98,6 +95,24 @@ KEYS = {
     "f11": "\x1b[23~",
     "f12": "\x1b[24~",
 }
+# Moving and deleting a word at a time, with option held as on a Mac, or ctrl as elsewhere.
+# These are what a Mac's terminals send for them, which every shell and Claude Code take
+# as read. That isn't so of xterm's own codes for an arrow with a key held. An option+arrow
+# reaches oo as a ctrl+arrow from a terminal that has already made it one of these.
+WORDS = {
+    "alt+backspace": "\x1b\x7f",
+    "ctrl+backspace": "\x17",
+    "alt+delete": "\x1bd",
+    "ctrl+delete": "\x1bd",
+    "alt+left": "\x1bb",
+    "ctrl+left": "\x1bb",
+    "alt+right": "\x1bf",
+    "ctrl+right": "\x1bf",
+    # A new line without sending what's typed, as Claude Code takes it.
+    "shift+enter": "\x1b\r",
+}
+# The keys held that oo can't pass on, since a terminal has no way to say them.
+UNSAYABLE = {"super", "hyper", "meta"}
 
 # pyte's names for the 16 colours, and Rich's.
 COLORS = {
@@ -121,17 +136,38 @@ COLORS = {
 
 
 def typed(key: str, character: str | None) -> str:
-    """What a terminal sends for a key press, given Textual's name for it and its character."""
+    """What a terminal sends for a key press, given Textual's name for it and its character.
+
+    Keys held come first in the name, like `alt+shift+left`. Option is alt.
+    """
+    if key in WORDS:
+        return WORDS[key]
     if key in KEYS:
         return KEYS[key]
-    if character:
+    *held, base = key.split("+")
+    if not held:
+        return character or ""
+    if UNSAYABLE & set(held):
+        return ""
+    plain = KEYS.get(base, "")
+    if plain.startswith(("\x1b[", "\x1bO")):
+        # An arrow or the like with keys held, as xterm says it: `ESC [ 1 ; 3 A` for alt+up.
+        code = 1 + ("shift" in held) + 2 * ("alt" in held) + 4 * ("ctrl" in held)
+        if plain.endswith("~"):
+            return f"{plain[:-1]};{code}~"
+        return f"\x1b[1;{code}{plain[-1]}"
+    alt = "\x1b" if "alt" in held else ""
+    if plain:
+        return alt + plain  # enter, tab, backspace or escape
+    if character and not alt:
         return character
-    held, _, letter = key.rpartition("+")
-    if held == "alt" and len(letter) == 1:
-        return f"\x1b{letter}"
-    if held == "ctrl" and len(letter) == 1:
-        return chr(ord(letter) & 0x1F)
-    return ""
+    letter = base if len(base) == 1 else key_to_character(base) or ""
+    if len(letter) != 1:
+        return ""
+    if "ctrl" in held:
+        letter = chr(ord(letter) & 0x1F)
+    # With alt held it's the letter after an escape, even when the letter came too.
+    return alt + letter
 
 
 def _color(name: str) -> str | None:

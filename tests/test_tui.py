@@ -1139,6 +1139,29 @@ def test_typed_keys_become_what_a_terminal_sends():
     assert typed("f20", None) == ""
 
 
+def test_keys_typed_with_option_held_work_a_word_at_a_time():
+    # Deleting a word, and moving by one, as a Mac's terminals send them.
+    assert typed("alt+backspace", None) == "\x1b\x7f"
+    assert typed("alt+left", None) == "\x1bb" and typed("alt+right", None) == "\x1bf"
+    assert typed("alt+delete", None) == "\x1bd"
+    # A terminal that has made option+arrow one of those already: Textual calls it ctrl+arrow.
+    assert typed("ctrl+left", None) == "\x1bb" and typed("ctrl+right", None) == "\x1bf"
+    # With alt held it's the letter after an escape, whether or not the letter came too.
+    assert typed("alt+d", "d") == "\x1bd"
+    assert typed("alt+full_stop", None) == "\x1b."
+    assert typed("alt+enter", None) == "\x1b\r" and typed("shift+enter", None) == "\x1b\r"
+    assert typed("alt+ctrl+c", None) == "\x1b\x03"
+    # Other keys with something held are said as xterm says them.
+    assert typed("alt+up", None) == "\x1b[1;3A" and typed("ctrl+up", None) == "\x1b[1;5A"
+    assert typed("shift+left", None) == "\x1b[1;2D"
+    assert typed("alt+shift+left", None) == "\x1b[1;4D"
+    assert typed("ctrl+shift+end", None) == "\x1b[1;6F"
+    assert typed("shift+delete", None) == "\x1b[3;2~" and typed("ctrl+f5", None) == "\x1b[15;5~"
+    assert typed("shift+f1", None) == "\x1b[1;2P"
+    # Nothing can be said for a key held that a terminal has no word for.
+    assert typed("super+c", None) == ""
+
+
 def test_c_opens_the_environment_in_the_claude_app(world):
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("c")

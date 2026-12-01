@@ -390,6 +390,10 @@ its own prompts, slash commands and `/login`.
 | `r` | Check the changes again and rewrite the summary |
 | `Esc` | Back to the list |
 
+In a terminal or a session, keys held with option work as they do in a Mac's own terminals:
+option+backspace deletes a word, option+left and option+right move by one, and
+option+delete deletes the word ahead. Shift+enter starts a new line in Claude Code.
+
 **Sessions outlive `oo ui`.** Each runs in a tmux session in the environment, so it carries on
 when you go back to the list, quit oo or lose your connection. The next `oo ui` asks each
 running environment what it has going, shows `2 sessions` beside it in the list, and gives
