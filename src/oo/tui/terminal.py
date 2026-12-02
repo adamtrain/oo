@@ -58,6 +58,9 @@ SGR_MOUSE = 1006
 # A program putting something on your clipboard, as OSC 52: the text is in base64.
 CLIPBOARD = re.compile(rb"\x1b\]52;[^;\x07\x1b]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)")
 CLIPBOARD_START = b"\x1b]52;"
+# Seconds within which the same text again is the same copy. In tmux, Claude Code hands what
+# it copies to tmux and sends it itself as well, and tmux passes both on.
+SAME_COPY = 2
 LINK = re.compile(r"https?://[^\s\"'<>]+")
 
 # How many lines that have scrolled off the top to keep, for the mouse wheel to bring back.
@@ -294,6 +297,7 @@ class Terminal(Widget, can_focus=True):
         self.code: int | None = None  # how the command ended, once it has
         self._vt = _Screen(80, 24, self.send)
         self._unfinished = b""  # the start of something for the clipboard, cut off mid-way
+        self._last_copy = ("", 0.0)  # what the command last copied, and when
         self._feed = pyte.ByteStream(self._vt)
         self._vt_lock = threading.Lock()
         self._looks: dict[tuple, Style] = {}
@@ -372,7 +376,9 @@ class Terminal(Widget, can_focus=True):
         for found in CLIPBOARD.finditer(data):
             with contextlib.suppress(ValueError):
                 text = base64.b64decode(found[1]).decode(errors="replace")
-                if text:
+                last, when = self._last_copy
+                self._last_copy = (text, time.monotonic())
+                if text and (text != last or time.monotonic() - when >= SAME_COPY):
                     self.post_message(self.Copied(self, text))
         # One that hasn't all arrived yet waits for the rest, within reason.
         start = data.rfind(CLIPBOARD_START)

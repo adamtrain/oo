@@ -3738,6 +3738,23 @@ def test_what_a_session_copies_lands_on_your_clipboard(world, monkeypatch):
     drive(scenario)
 
 
+def test_a_session_that_copies_the_same_thing_twice_at_once_has_copied_it_once(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+    # As Claude Code does in tmux: once by way of tmux, and once itself.
+    twice = f"{ESCAPE}]52;;aGVsbG8gdGhlcmU={BELL}{ESCAPE}]52;c;aGVsbG8gdGhlcmU={BELL}"
+    script = f"printf '{twice}'; sleep 0.2; printf '{ESCAPE}]52;c;bW9yZQ=={BELL}'; read x"
+    monkeypatch.setattr(tmux, "command", lambda *args, **kwargs: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_details(pilot)
+        await open_in(pilot, "o")
+        await until(pilot, lambda: "more" in copied, "the second copy")
+        assert copied == ["hello there", "more"]
+
+    drive(scenario)
+
+
 def test_the_wheel_is_passed_to_a_full_screen_program_that_asks_for_the_mouse(world, monkeypatch):
     on = f"{ESCAPE}[?1049h{ESCAPE}[?1000h{ESCAPE}[?1006h"
     script = f"printf '{on}'; stty -echo; cat -v"
