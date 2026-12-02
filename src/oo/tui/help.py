@@ -36,6 +36,7 @@ ALWAYS = (
     ("b", "What oo has run in the background, and what came of it"),
     ("L", "Everything oo has done since it opened"),
     (",", "Settings"),
+    ("S", "Shut down for the day: stop everything, until you start up again"),
     ("?", "These keys"),
     ("q", "Quit. Sessions carry on in their environments."),
 )

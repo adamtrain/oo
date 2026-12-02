@@ -15,6 +15,11 @@ like one an earlier oo started, has no state to show.
 
 oo hears of it through a watch: one connection to the environment, left open, down which a
 new listing comes whenever anything in the last one has changed.
+
+A session also keeps, the same way, which of Claude Code's conversations it is, and what its
+Claude Code was started with. That's what it takes to start it again where it left off, once
+stopping its environment has ended it: shutting down for the day does that to all of them, and
+starting up brings them back.
 """
 
 from __future__ import annotations
@@ -23,7 +28,7 @@ import json
 import re
 import shlex
 import subprocess
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -36,13 +41,18 @@ PREFIX = "oo-"
 # How a session's lines in a listing are divided up. Labels can't contain it.
 DIVIDER = "|"
 NO_TMUX = "tmux isn't installed there, so this session will end when oo does."
+NO_TMUX_AT_ALL = "tmux isn't installed there."
 
 # What a session can be doing: at its prompt with nothing asked of it, in the middle of a
 # turn, or stopped at something only you can answer, like leave to use a tool, or a question.
 IDLE, WORKING, WAITING = "idle", "working", "waiting"
 STATES = (IDLE, WORKING, WAITING)
-# Where tmux keeps a session's state, next to its label.
+# Where tmux keeps a session's state, next to its label. Then which of Claude Code's
+# conversations it is, by the ID Claude Code gives it, and the arguments its Claude Code was
+# started with, besides the ones every session gets.
 STATE = "@oo_state"
+SESSION = "@oo_session"
+ARGS = "@oo_args"
 # The hooks that say so: the event, what it has to match if anything, and the state it means.
 #
 # Permission to use a tool is asked for with PermissionRequest, and so are Claude's questions.
@@ -63,6 +73,31 @@ HOOKS = (
 )
 # Seconds a hook gets to tell tmux, so that one that hangs can't hold Claude Code up.
 HOOK_TIMEOUT = 5
+# What finds a conversation's ID in what Claude Code hands a hook, and in the file it keeps on
+# each of its running processes. Either way it's JSON, and the ID has nothing in it to escape.
+ID_IN_HOOK = r's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+ID_IN_FILE = r's/.*"sessionId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
+# Where Claude Code keeps those files, one to a process, named for its number.
+RUNNING = "$HOME/.claude/sessions"
+# The size a session is started at with nobody looking. It takes the size of whoever looks.
+UNSEEN = (200, 50)
+# Seconds a session started again gets to show that it couldn't be, by ending.
+SETTLE = 3
+
+# What a session that was in the middle of a turn is told, once it's been started again.
+RESTARTED = """\
+This session was ended at {stopped} by a routine end-of-day shut down to save compute, and \
+its environment has been started again at {now}. Nothing went wrong.
+
+Your last turn was cut off part-way. Before carrying on:
+- The last tool call may not have run, or may have half-finished. Check the actual state \
+(files, git status) instead of assuming either way.
+- Anything you had running in the background is gone: dev servers, watchers, background \
+shells, subagents. Start again whatever you still need.
+- Time has passed. CI runs, pull requests and remote branches may have moved.
+
+Then continue what you were doing. If your last turn was instead interrupted by the user \
+before the shut down, don't continue: say where things stand and wait."""
 
 # What a watch sends on a line of its own after each listing, and every so often when nothing
 # has changed. The second is how a watch that nobody's reading any more finds out, and stops.
@@ -96,6 +131,13 @@ class Kept:
     label: str  # what to call it in oo, like `Self-review`
     created: datetime | None = None
     state: str = ""  # one of STATES, as its hooks last said, or nothing if it has none
+    session: str = ""  # Claude Code's ID for the conversation in it, once that's known
+    args: tuple[str, ...] = ()  # what its Claude Code was started with, besides the usual
+
+    @property
+    def cut(self) -> bool:
+        """Whether ending it now would cut a turn short: it's at work, or waiting on you."""
+        return self.state in (WORKING, WAITING)
 
 
 def _tmux(*commands: str) -> str:
@@ -108,18 +150,66 @@ def clean(label: str) -> str:
     return re.sub(r"\s+", " ", label.replace(DIVIDER, "/")).strip()
 
 
+def pack(args: Iterable[str]) -> str:
+    """Arguments as tmux can keep them and a listing can carry them: on one line of JSON,
+    without the character listings are cut at."""
+    return json.dumps(list(args), separators=(",", ":")).replace(DIVIDER, "\\u007c")
+
+
+def unpack(kept: str) -> tuple[str, ...]:
+    """The arguments `pack` put away. Anything else is none."""
+    try:
+        args = json.loads(kept)
+    except ValueError:
+        return ()
+    good = isinstance(args, list) and all(isinstance(arg, str) for arg in args)
+    return tuple(args) if good else ()
+
+
+def _keep(name: str, option: str, value: str) -> str:
+    """The shell that has tmux keep `value`, already quoted, for the session `name`.
+
+    The session is in quotes whether or not it needs them: tmux runs what a session is
+    started with in your own shell there, and to zsh a bare `=name` is something to look up.
+    """
+    session = "'" + f"={name}:".replace("'", "'\"'\"'") + "'"
+    return _tmux(f"set -t {session} {option} {value}") + " >/dev/null 2>&1"
+
+
 def hooks(name: str) -> str:
-    """The settings that have Claude Code keep tmux told of the state of the session `name`.
+    """The settings that have Claude Code keep tmux told of the state of the session `name`,
+    and of which conversation is in it.
 
     They go to `claude` on its command line, so they add to whatever hooks the environment
     has of its own, and nothing in the environment is changed.
     """
     found: dict[str, list[dict[str, object]]] = {}
     for event, matcher, state in HOOKS:
-        told = _tmux(f"set -t {shlex.quote(f'={name}:')} {STATE} {state}") + " >/dev/null 2>&1"
-        hook = {"type": "command", "command": told, "timeout": HOOK_TIMEOUT}
+        hook = {"type": "command", "command": _keep(name, STATE, state), "timeout": HOOK_TIMEOUT}
         found[event] = [{"matcher": matcher, "hooks": [hook]} if matcher else {"hooks": [hook]}]
+    # Claude Code says which conversation it's in whenever that changes: at the start, and
+    # when you /clear it or /resume another.
+    noted = (
+        f"id=$(sed -n {shlex.quote(ID_IN_HOOK)} | head -n 1); "
+        f'[ -n "$id" ] && {_keep(name, SESSION, '"$id"')}'
+    )
+    found["SessionStart"].append(
+        {"hooks": [{"type": "command", "command": noted, "timeout": HOOK_TIMEOUT}]}
+    )
     return json.dumps({"hooks": found}, separators=(",", ":"))
+
+
+def _runs(name: str, prompt: str = "", args: Iterable[str] = (), resume: str = "") -> str:
+    """What a new session called `name` runs: Claude Code, with oo's hooks, once tmux has been
+    told what it was started with.
+
+    With `resume`, it picks up the conversation that has that ID rather than starting one.
+    """
+    args = list(args)
+    again = ["--resume", resume] if resume else []
+    asked = [prompt] if prompt else []
+    claude = ["claude", "--settings", hooks(name), *again, *headless.extra_args(), *args, *asked]
+    return f"{_keep(name, ARGS, shlex.quote(pack(args)))}; exec {shlex.join(claude)}"
 
 
 def attach(checkout: str, name: str, label: str, prompt: str = "", args: Iterable[str] = ()) -> str:
@@ -130,17 +220,15 @@ def attach(checkout: str, name: str, label: str, prompt: str = "", args: Iterabl
     that's already running is left exactly as it is. It goes through a login bash, so that
     `claude` and `tmux` are on the PATH as they are in your shell there.
     """
-    given = [*headless.extra_args(), *args]
-    asked = [prompt] if prompt else []
+    args = list(args)
     # Without tmux there's nowhere for its hooks to keep the state, so it goes without them.
-    bare = shlex.join(["claude", *given, *asked])
-    claude = shlex.join(["claude", "--settings", hooks(name), *given, *asked])
+    bare = shlex.join(["claude", *headless.extra_args(), *args, *([prompt] if prompt else [])])
     where = f"-c {shlex.quote(checkout)} " if checkout else ""
     session = shlex.quote(name)
     start = _tmux(
         "start-server",
         *SETTINGS,
-        f"new-session -A -s {session} {where}{shlex.quote(claude)}",
+        f"new-session -A -s {session} {where}{shlex.quote(_runs(name, prompt, args))}",
         f"set -t {session} @oo_label {shlex.quote(clean(label))}",
     )
     script = (
@@ -165,9 +253,37 @@ def command(
 def _listing() -> str:
     """The tmux command that lists oo's sessions, a line each. It fails if there are none."""
     fields = DIVIDER.join(
-        ("#{session_name}", "#{session_created}", f"#{{{STATE}}}", "#{@oo_label}")
+        (
+            "#{session_name}",
+            "#{session_created}",
+            f"#{{{STATE}}}",
+            f"#{{{SESSION}}}",
+            f"#{{{ARGS}}}",
+            "#{@oo_label}",
+        )
     )
     return _tmux(f"list-sessions -F {shlex.quote(fields)}") + " 2>/dev/null"
+
+
+def _filling() -> str:
+    """The shell that finds which conversation is in each session that hasn't said.
+
+    One an earlier oo started has no hook to say so. Claude Code keeps a file on each of its
+    running processes that does, which this goes by. That's nothing Claude Code promises, so
+    a session it turns nothing up for just goes on without.
+    """
+    fields = DIVIDER.join(("#{session_name}", "#{pane_pid}", f"#{{{SESSION}}}"))
+    listed = _tmux(f"list-sessions -F {shlex.quote(fields)}") + " 2>/dev/null"
+    told = _tmux(f'set -t "=$name:" {SESSION} "$id"') + " >/dev/null 2>&1"
+    return (
+        f"{listed} | while IFS='{DIVIDER}' read -r name pid id; do "
+        '[ -n "$id" ] && continue; '
+        'for p in $pid $(pgrep -P "$pid" 2>/dev/null); do '
+        f'[ -f "{RUNNING}/$p.json" ] || continue; '
+        f'id=$(sed -n {shlex.quote(ID_IN_FILE)} "{RUNNING}/$p.json" | head -n 1); '
+        f'[ -n "$id" ] && {{ {told}; break; }}; '
+        "done; done"
+    )
 
 
 def listing_script() -> str:
@@ -183,7 +299,7 @@ def watching_script() -> str:
     nobody left to send to, which it finds out by sending something.
     """
     script = (
-        "last=none; quiet=0; while :; do "
+        f"{_filling()}; last=none; quiet=0; while :; do "
         f"now=$({_listing()}); "
         'if [ "$now" != "$last" ]; then '
         f"last=$now; quiet=0; printf '%s\\n{END}\\n' \"$now\" || exit 0; "
@@ -203,10 +319,14 @@ def parse(output: str) -> list[Kept]:
     for line in output.splitlines():
         name, _, rest = line.partition(DIVIDER)
         created, _, rest = rest.partition(DIVIDER)
-        state, _, label = rest.partition(DIVIDER)
+        state, _, rest = rest.partition(DIVIDER)
+        session, _, rest = rest.partition(DIVIDER)
+        args, _, label = rest.partition(DIVIDER)
         if name.startswith(PREFIX):
             state = state if state in STATES else ""
-            found.append(Kept(name, label.strip() or name, _when(created), state))
+            found.append(
+                Kept(name, label.strip() or name, _when(created), state, session, unpack(args))
+            )
     return sorted(found, key=lambda kept: (number(kept.name), kept.name))
 
 
@@ -279,6 +399,88 @@ def end(env_id: str, name: str, timeout: float = 30) -> None:
         failed="Couldn't end the session in the environment.",
         timeout=timeout,
     )
+
+
+def ending_script() -> str:
+    """The shell that ends every one of oo's sessions in an environment, and lists them as
+    they were just before: a line each, as a listing has them. None is no lines."""
+    script = (
+        "command -v tmux >/dev/null || exit 0; "
+        f"{_filling()}; {_listing()}; {_tmux('kill-server')} 2>/dev/null; true"
+    )
+    return f"bash -lc {shlex.quote(script)}"
+
+
+def end_all(env_id: str, timeout: float = 60) -> list[Kept]:
+    """End every session in an environment, and Claude with each. Returns them as they were
+    at the last: what each was doing, and which conversation was in it."""
+    said = ssh.capture(
+        env_id,
+        ending_script(),
+        failed="Couldn't end the sessions in the environment.",
+        timeout=timeout,
+    )
+    return parse(said)
+
+
+def restarted(stopped: datetime, now: datetime | None = None) -> str:
+    """What a session that was cut short mid-turn at `stopped` is told when it's started again."""
+
+    def at(when: datetime) -> str:
+        return f"{when.astimezone(UTC):%Y-%m-%d %H:%M} UTC"
+
+    return RESTARTED.format(stopped=at(stopped), now=at(now or datetime.now(UTC)))
+
+
+def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
+    """The shell that starts sessions again in an environment, each where it left off, and
+    then lists what's running there.
+
+    Each comes as it was, with something to tell it once it's back, or nothing. It keeps its
+    name and its label, and Claude Code resumes the conversation that was in it, started the
+    way it was the first time. One that's already running is left alone, so this can be run
+    again. A conversation Claude Code can't find ends its session at once, which is why the
+    listing waits a moment: what isn't in it didn't come back.
+    """
+    width, height = UNSEEN
+    where = f"-c {shlex.quote(checkout)} " if checkout else ""
+    starts = []
+    for kept, prompt in sessions:
+        session = shlex.quote(kept.name)
+        runs = _runs(kept.name, prompt, kept.args, resume=kept.session)
+        there = _tmux(f"has-session -t {shlex.quote('=' + kept.name)}") + " 2>/dev/null"
+        start = _tmux(
+            "start-server",
+            *SETTINGS,
+            f"new-session -d -s {session} -x {width} -y {height} {where}{shlex.quote(runs)}",
+            f"set -t {session} @oo_label {shlex.quote(clean(kept.label))}",
+            f"set -t {session} {SESSION} {shlex.quote(kept.session)}",
+        )
+        starts.append(f"{there} || {start}; ")
+    script = (
+        (f"cd {shlex.quote(checkout)} 2>/dev/null; " if checkout else "")
+        + 'PATH="$HOME/.local/bin:$PATH"; export PATH; '
+        + f"command -v claude >/dev/null || {{ echo {shlex.quote(headless.NOT_INSTALLED)} >&2; "
+        + "exit 127; }; "
+        + f"command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}; "
+        + "".join(starts)
+        + f"sleep {SETTLE}; {_listing()}; true"
+    )
+    return f"bash -lc {shlex.quote(script)}"
+
+
+def revive(
+    env_id: str, checkout: str, sessions: Sequence[tuple[Kept, str]], timeout: float = 120
+) -> list[Kept]:
+    """Start sessions again in an environment, each where it left off. Returns the sessions
+    running there once that's done: one that isn't among them didn't come back."""
+    said = ssh.capture(
+        env_id,
+        reviving_script(checkout, sessions),
+        failed="Couldn't start the sessions again in the environment.",
+        timeout=timeout,
+    )
+    return parse(said)
 
 
 def number(name: str) -> int:

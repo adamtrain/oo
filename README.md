@@ -205,6 +205,7 @@ And these don't need one:
 | `r` | Ask Ona and GitHub again right now |
 | `L` | Show everything oo has done since it opened |
 | `,` | Open the [settings](#settings) |
+| `S` | [Shut down for the day](#shutting-down-for-the-day): end every session and stop every environment, until you start up again |
 | `q` | Quit. Claude Code sessions carry on in their environments. |
 
 Under the list is more about the environment the cursor is on: what it wants of you, its
@@ -220,7 +221,7 @@ Anything oo shows that has an address opens it when clicked: a pull request's nu
 link, a check's name, a ticket, and links in what people wrote.
 
 **oo asks before anything is lost.** Starting, stopping and deleting an environment, ending
-a session and quitting while agents are at work all ask first, and say what would go, like
+a session, shutting down and quitting while agents are at work all ask first, and say what would go, like
 the Claude Code sessions that stopping an environment ends. Where something would, the
 answer is a capital `Y`, so that a `y` typed out of habit does nothing.
 
@@ -463,7 +464,7 @@ dropped: that's likelier you signed in somewhere else than every environment gon
 
 `Enter` opens one environment, with tabs. Every key that acts on an environment in the list
 does the same here, to this one: `o`, `l`, `g`, `s`, `d` and `G`. The ones about no
-environment in particular work here too: `b`, `L`, `,` and `q`.
+environment in particular work here too: `b`, `L`, `,`, `S` and `q`.
 
 The tabs are the top line. The first is named for the environment, with a `▲` if it wants
 something of you, and is its overview:
@@ -580,6 +581,82 @@ cursor is on. Where several can be picked, Enter ticks them and Done moves on. "
 else…" lets you type an answer of your own, and "Don't answer" tells Claude so. `Esc` never
 answers anything. A tab whose agent is waiting on you shows `▲`, and so does the list. Agents
 end when oo does.
+
+### Shutting down for the day
+
+An environment that's running costs money whether or not anything is happening in it, and
+`oo ui` keeps a connection open to each one, so Ona never finds them idle enough to stop by
+itself. `S`, in the list or in an environment's details, shuts all of it down: it ends every
+Claude Code session, stops every environment that's running, and from then on asks nothing
+of Ona, GitHub or any environment until you start up again.
+
+It asks first, and says what's at stake: how many environments and sessions, and by name
+the sessions in the middle of a turn, the ones waiting on you, and any that can't come back.
+With nothing to lose, `y` shuts down. Otherwise:
+
+| Key | |
+| --- | --- |
+| `w` | Shut down when they finish: wait for every turn that's going to end, then shut down. The list carries on underneath, and `Y` or `n` still work while it waits. |
+| `Y` | Cut them short now |
+| `n` | Cancel |
+
+While it's shut down, oo is asleep, and that's all there is on screen: its eyes shut, how
+long it's been, the environments it stopped with what was going in each, and about how many
+environment-hours haven't been run since. Nothing else works. `q` quits, and oo opened again
+is still asleep: what it stopped is kept in `asleep.json`, beside your library, until it's
+back.
+
+`Enter` starts up. It starts every environment that shutting down stopped, all at once and
+with no choosing among them, and in each starts its sessions again as they were: the same
+tabs, with the same names, each with its conversation where it left off and the model, effort
+and other arguments it was first started with. You don't have to open them: they're started
+in the background, and the list is back once the last one is.
+
+**A session cut short is told so, and carries on.** One that was in the middle of a turn, or
+waiting on you, gets this from oo as its next message, with the two times filled in:
+
+> This session was ended at 2026-12-02 18:04 UTC by a routine end-of-day shut down to save
+> compute, and its environment has been started again at 2026-12-03 08:06 UTC. Nothing went
+> wrong.
+>
+> Your last turn was cut off part-way. Before carrying on:
+> - The last tool call may not have run, or may have half-finished. Check the actual state
+>   (files, git status) instead of assuming either way.
+> - Anything you had running in the background is gone: dev servers, watchers, background
+>   shells, subagents. Start again whatever you still need.
+> - Time has passed. CI runs, pull requests and remote branches may have moved.
+>
+> Then continue what you were doing. If your last turn was instead interrupted by the user
+> before the shut down, don't continue: say where things stand and wait.
+
+A session that was back at its prompt is told nothing, and waits there as it did.
+
+What doesn't come back:
+
+- **Whatever was running in an environment besides the conversation.** Dev servers, watchers
+  and anything a session had going in the background end when the environment stops. A
+  session that's told what happened is told to start them again.
+- **oo's own agents.** One at work in [the background](#the-background) is cut short for
+  good, and shows as cut short in what oo has run. The question says how many there are.
+- **A session with no conversation on record.** oo knows which conversation a session is in
+  from a hook it starts it with. One that an earlier oo started has no such hook, so oo
+  looks its conversation up among the ones Claude Code says are running, and it comes back
+  with the arguments new sessions get now, not its own. One oo can't place either way is
+  named in the question as one that won't come back.
+- **An environment deleted while oo was asleep.** It's skipped, and oo says so.
+
+If Ona can't stop an environment, it stays listed with why, and `s` asks again. If one can't
+be started, or reached once it has, the rest come back and oo stops there:
+
+| Key | |
+| --- | --- |
+| `Enter` | Try again, for the ones that aren't back |
+| `W` | Wake up without them. They're left as they are, and their sessions aren't brought back. |
+| `q` | Quit, still shut down |
+
+Sessions only come back this way. An environment that Ona stops by itself, or that you stop
+with `s`, loses its sessions as before: its conversations are still in the environment, but
+oo doesn't start them again.
 
 ### The library
 
@@ -943,6 +1020,25 @@ with a command that starts or rejoins a tmux session there:
 apart from any tmux you use there, and `-f /dev/null` keeps your tmux settings out of it. `-A`
 joins the session if it exists, which is all that picking one up again takes. oo finds the
 sessions in an environment with `tmux -L oo list-sessions`, and ends one with `kill-session`.
+
+What oo knows of a session, it keeps in the session: tmux options on it, which the listing
+prints. `@oo_label` is its tab's name and `@oo_state` what it's doing, set by the hooks oo
+passes Claude Code with `--settings`. `@oo_args` is the arguments it was started with, and
+`@oo_session` the ID of the conversation in it, which a `SessionStart` hook reads from what
+Claude Code hands it and sets again whenever the conversation changes, as `/clear` and
+`/resume` change it. For a session with no `@oo_session`, the listing looks for
+`~/.claude/sessions/<pid>.json`, where Claude Code notes the conversation of each `claude`
+that's running. Claude Code doesn't document that file, so a new version could move it.
+
+Shutting down makes one `ssh` connection to each running environment, which lists its
+sessions a last time and then runs `tmux -L oo kill-server`, and after it
+`ona environment stop`. What the listing said goes in `asleep.json`. Starting up runs
+`ona environment start` for each environment in it, then one `ssh` connection that starts
+each session again, detached, with `tmux new-session -d -s oo-1 claude --resume <id>`, the
+arguments it had, and oo's message as the prompt if it was cut short. A conversation Claude
+Code can't find ends its session at once, so oo lists the sessions a moment later, and
+what isn't there didn't come back. An environment is taken out of `asleep.json` as it comes
+back, and the file goes when the last one has.
 
 The agents oo runs in the background are Claude Code too, run another way: one `claude -p` per turn over `ssh`,
 through a login `bash` so that `claude` is on the `PATH`, with `--input-format stream-json`

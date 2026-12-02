@@ -59,11 +59,12 @@ from oo.github import BranchStatus, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
 from oo.tui import app as tui
-from oo.tui import asking, clipboard, footer, ops
+from oo.tui import asking, asleep, clipboard, footer, ops
 from oo.tui import details as details_module
 from oo.tui import help as key_help
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
+from oo.tui.asleep import AsleepScreen, ShutDownScreen
 from oo.tui.details import DetailsScreen
 from oo.tui.help import HelpScreen
 from oo.tui.kept import KeptTab
@@ -246,6 +247,13 @@ class World:
         # of them it was asked about.
         self.over: set[str] = set()
         self.swept: list[set[str]] = []
+        self.listed = 0  # how many times Ona has been asked for the list
+        # The environments whose sessions were all ended at once, and what was started
+        # again in each: every session's name, conversation, arguments and what it was told.
+        self.ended_all: list[str] = []
+        self.revived: dict[str, list[tuple[str, str, tuple[str, ...], str]]] = {}
+        self.unreachable: set[str] = set()  # the environments ssh can't get to
+        self.forgotten: set[str] = set()  # the conversations Claude Code can no longer find
 
     def lookup(self, envs, more=False, ignored=None, blocking=(), judged=None):
         """What GitHub says of each branch. What's been judged since is no longer unjudged."""
@@ -292,6 +300,27 @@ class World:
     def end(self, env_id, name, timeout=30):
         self.ended.append((env_id, name))
 
+    def end_all(self, env_id, timeout=60):
+        """Every session there ends, and what each was at the last is what's said of it."""
+        if env_id in self.unreachable:
+            raise ssh.SshError("Couldn't end the sessions in the environment.")
+        self.ended_all.append(env_id)
+        return self.kept.pop(env_id, [])
+
+    def revive(self, env_id, checkout, sessions, timeout=120):
+        """Each session starts again, and gets on with what it's told, if it's told anything.
+        One whose conversation is forgotten doesn't."""
+        if env_id in self.unreachable:
+            raise ssh.SshError("Couldn't start the sessions again in the environment.")
+        asked = [(kept.name, kept.session, kept.args, told) for kept, told in sessions]
+        self.revived.setdefault(env_id, []).extend(asked)
+        self.kept[env_id] = [
+            replace(kept, state="working" if told else "idle")
+            for kept, told in sessions
+            if kept.session not in self.forgotten
+        ]
+        return list(self.kept[env_id])
+
     def fetch(self, env_id, checkout, timeout=60):
         self.asked_git.append(env_id)
         return self.changes
@@ -308,6 +337,7 @@ class World:
         return made
 
     def list_envs(self, timeout=None):
+        self.listed += 1
         if self.ona_down:
             raise OnaError("ona couldn't list your environments.", detail="connection refused")
         return list(self.envs)
@@ -319,6 +349,10 @@ class World:
         if args[:2] == ("environment", "create"):
             self.envs.append(Env.from_json(raw_env("9999-new", "main", "running", active=ago())))
             return 3.0, "9999-new\n"
+        # Waited for, a stop or a start has happened by the time ona comes back.
+        if args[:2] in (("environment", "stop"), ("environment", "start")) and len(args) == 3:
+            phase = "stopped" if args[1] == "stop" else "running"
+            self.envs = [replace(e, phase=phase) if e.id == args[2] else e for e in self.envs]
         return 2.0, ""
 
 
@@ -351,6 +385,12 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(asking, "BEAT", 0)  # nobody here types before they've read
     monkeypatch.setattr(tmux, "Watch", world.watch)
     monkeypatch.setattr(tmux, "end", world.end)
+    monkeypatch.setattr(tmux, "end_all", world.end_all)
+    monkeypatch.setattr(tmux, "revive", world.revive)
+    # Nobody here waits to see oo open its eyes, or for an environment to be reachable.
+    monkeypatch.setattr(asleep, "LINGER", 0.01)
+    monkeypatch.setattr(asleep, "RETRY_IN", 0)
+    monkeypatch.setattr(asleep, "POLL", 0.01)
     # Claude Code itself is a real command on a real pseudo-terminal too.
     monkeypatch.setattr(
         tmux,
@@ -5060,3 +5100,518 @@ def test_the_github_menu_greys_out_what_cant_be_done_and_needs_a_pull_request(wo
         assert world.opened == [PR_URL]
 
     drive(scenario)
+
+
+# Shutting down for the day, and starting up again.
+
+
+def going(name: str, label: str, state: str = "idle", *args: str) -> tmux.Kept:
+    """A session that's running, whose conversation is called after it: `abc-3` for `oo-3`."""
+    return tmux.Kept(name, label, None, state, f"abc-{tmux.number(name)}", args)
+
+
+async def shutting_down(pilot: Pilot) -> ShutDownScreen:
+    """Press S, and wait to be asked whether you meant it."""
+    await pilot.press("S")
+    await until(pilot, lambda: isinstance(pilot.app.screen, ShutDownScreen), "the question")
+    asked = pilot.app.screen
+    assert isinstance(asked, ShutDownScreen)
+    return asked
+
+
+async def shut_down(pilot: Pilot, key: str = "y") -> AsleepScreen:
+    """Shut down, saying yes with `key`, and wait for everything to have stopped."""
+    await shutting_down(pilot)
+    await pilot.press(key)
+    return await slept(pilot)
+
+
+async def slept(pilot: Pilot) -> AsleepScreen:
+    """Wait for oo to be shut down, with nothing left on its way there."""
+    await until(pilot, lambda: isinstance(pilot.app.screen, AsleepScreen), "it to shut down")
+    screen = pilot.app.screen
+    assert isinstance(screen, AsleepScreen)
+    await until(pilot, lambda: screen.phase == asleep.ASLEEP, "everything to stop")
+    await settle(pilot)
+    return screen
+
+
+async def started_up(pilot: Pilot) -> None:
+    """Wait for oo to be back at the list, with everything it set going come back."""
+    await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "it to start up")
+    await settle(pilot)
+
+
+def stake(asked: ShutDownScreen) -> list[str]:
+    """What shutting down would cost, a paragraph each, as the question puts it."""
+    return shown(asked.query_one("#what", Static)).split("\n\n")
+
+
+def night(screen: AsleepScreen, what: str) -> str:
+    """One of the things oo says while it's shut down."""
+    return shown(screen.query_one(f"#{what}", Static))
+
+
+def kept_asleep(tmp_path: Path) -> list[tuple[str, list[tuple[str, str, str]]]]:
+    """What oo has on file to bring back: each environment, and its sessions with which
+    conversation each is and what it was doing."""
+    kept = json.loads((tmp_path / "prompts" / "asleep.json").read_text())
+    return [
+        (env["id"], [(s["name"], s["session"], s["state"]) for s in env["sessions"]])
+        for env in kept["environments"]
+    ]
+
+
+def test_shift_s_shuts_down_for_the_day_and_enter_starts_it_all_up_again(world, tmp_path):
+    world.kept["1111-busy"] = [
+        going("oo-3", "Self-review", "idle", "--model", "opus"),
+        going("oo-5", "Claude 5"),
+    ]
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        assert "S shut down" in keys(fleet(pilot))
+        asked = await shutting_down(pilot)
+        assert shown(asked.query_one("#question", Label)) == "Shut down for the day?"
+        assert stake(asked) == [
+            "It stops 2 environments and ends all 2 Claude Code sessions in them. Starting up "
+            "starts the environments again, and each session where it left off."
+        ]
+        assert shown(asked.query_one("#keys", Static)) == "y shut down  ·  n cancel"
+        await pilot.press("n")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen) and world.calls == []
+
+        screen = await shut_down(pilot)
+        # Every session was ended and every running environment stopped, and waited for.
+        assert sorted(world.ended_all) == ["1111-busy", "2222-idle"]
+        assert sorted(world.calls) == [
+            ("environment", "stop", "1111-busy"),
+            ("environment", "stop", "2222-idle"),
+        ]
+        assert world.kept == {} and [e.phase for e in world.envs] == ["stopped"] * 4
+        assert kept_asleep(tmp_path) == [
+            ("1111-busy", [("oo-3", "abc-3", "idle"), ("oo-5", "abc-5", "idle")]),
+            ("2222-idle", []),
+        ]
+        assert night(screen, "headline") == "oo is asleep  ·  just now"
+        assert night(screen, "summary") == "2 environments stopped  ·  2 sessions to bring back"
+        assert night(screen, "rows").splitlines() == [
+            "sam/busy   2 sessions    ○ stopped",
+            "sam/idle   no sessions   ○ stopped",
+        ]
+        assert keys(screen) == "enter start up  ·  q quit"
+        assert "✓ Shut down for the day 2 environments stopped, 2 sessions ended" in logged(pilot)
+
+        # Shut down, it asks nothing of anyone: no watch is left, and Ona isn't asked again.
+        assert world.watches and all(watch.stopped.is_set() for watch in world.watches)
+        asked_ona = world.listed
+        fleet(pilot).reload()
+        fleet(pilot).action_reload()
+        await settle(pilot)
+        assert world.listed == asked_ona and len(world.calls) == 2
+        # Nor do the list's keys do anything from here.
+        await pilot.press("n", "s", "d", "o", "l", "S")
+        await pilot.pause()
+        assert pilot.app.screen is screen and len(world.calls) == 2
+
+        await pilot.press("enter")
+        await started_up(pilot)
+        assert sorted(world.calls[2:]) == [
+            ("environment", "start", "1111-busy"),
+            ("environment", "start", "2222-idle"),
+        ]
+        # Each session is started again on the conversation it had, as it was first started.
+        assert world.revived == {
+            "1111-busy": [("oo-3", "abc-3", ("--model", "opus"), ""), ("oo-5", "abc-5", (), "")]
+        }
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+        assert "✓ Started sam/busy 2 sessions back" in logged(pilot)
+        assert "✓ Started up 2 environments started, 2 sessions back" in logged(pilot)
+        # The list is kept up to date again, and finds them there.
+        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        assert world.listed > asked_ona
+        screen = await open_details(pilot)
+        await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
+        assert tab_names(screen) == ["Overview", "Self-review", "Claude 5"]
+
+    drive(scenario, size=(200, 40))
+
+
+def test_sessions_mid_turn_can_be_waited_for_before_shutting_down(world, tmp_path):
+    def kept(state: str) -> list[tmux.Kept]:
+        return [going("oo-1", "Fix", state), going("oo-2", "Ask", "waiting"), going("oo-3", "Rest")]
+
+    world.kept["1111-busy"] = kept("working")
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 waiting", "the list to say so")
+        asked = await shutting_down(pilot)
+        assert stake(asked)[1:] == [
+            "1 session is in the middle of a turn: Fix in sam/busy. Cut short, a session is "
+            "told what happened once it's back, and carries on.",
+            "1 session is waiting on you: Ask in sam/busy. Each is told what happened once "
+            "it's back, and asks again.",
+        ]
+        said = "w shut down when they finish  ·  Y cut them short now  ·  n cancel"
+        assert shown(asked.query_one("#keys", Static)) == said
+        # Cutting a turn short takes a capital. A y typed out of habit does nothing.
+        await pilot.press("y")
+        await pilot.pause()
+        assert pilot.app.screen is asked and world.calls == []
+        await pilot.press("w")
+        await pilot.pause()
+        assert shown(asked.query_one("#question", Label)) == (
+            "Shutting down once every turn has finished"
+        )
+        assert stake(asked) == ["1 session is still in the middle of a turn: Fix in sam/busy."]
+        assert shown(asked.query_one("#keys", Static)) == "Y cut them short now  ·  n cancel"
+        await pilot.pause(0.1)
+        assert pilot.app.screen is asked and world.calls == [] and world.ended_all == []
+
+        # Its turn ends, and oo shuts down without being asked again.
+        world.kept["1111-busy"] = kept("idle")
+        screen = await slept(pilot)
+        assert kept_asleep(tmp_path)[0] == (
+            "1111-busy",
+            [("oo-1", "abc-1", "idle"), ("oo-2", "abc-2", "waiting"), ("oo-3", "abc-3", "idle")],
+        )
+        # The one that was waiting on you would never have finished, and was cut short.
+        assert night(screen, "rows").splitlines()[0] == (
+            "sam/busy   3 sessions, 1 cut mid-turn   ○ stopped"
+        )
+        await pilot.press("enter")
+        await started_up(pilot)
+        told = {name: said for name, _, _, said in world.revived["1111-busy"]}
+        assert told["oo-1"] == told["oo-3"] == ""
+        assert told["oo-2"].startswith("This session was ended at ")
+        assert "✓ Started sam/busy 3 sessions back, 1 carrying on from where it was cut" in logged(
+            pilot
+        )
+        assert "3 sessions back, 1 carrying on from where it was cut" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_sessions_cut_short_mid_turn_are_told_what_happened_once_theyre_back(world, tmp_path):
+    world.kept["1111-busy"] = [going("oo-1", "Fix", "working"), going("oo-2", "Rest")]
+    world.kept["2222-idle"] = [going("oo-1", "Port", "working")]
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[1][-2] == "1 working", "the list to say so")
+        asked = await shutting_down(pilot)
+        assert stake(asked)[1].startswith(
+            "2 sessions are in the middle of a turn: Fix in sam/busy, Port in sam/idle."
+        )
+        await pilot.press("Y")
+        screen = await slept(pilot)
+        assert night(screen, "summary") == "2 environments stopped  ·  3 sessions to bring back"
+        await pilot.press("enter")
+        await started_up(pilot)
+        [(_, _, _, fix), (_, _, _, rest)] = world.revived["1111-busy"]
+        [(_, _, _, port)] = world.revived["2222-idle"]
+        assert rest == "" and fix == port
+        # It's told when it was ended, that nothing went wrong, and to carry on.
+        at = datetime.fromisoformat(json.loads(json.dumps(fix.split(" at ")[1][:16])))
+        assert abs((at.replace(tzinfo=UTC) - NOW).total_seconds()) < 300
+        assert "routine end-of-day shut down to save compute" in fix
+        assert "Then continue what you were doing." in fix
+        said = "2 environments started, 3 sessions back, 2 carrying on from where they were cut"
+        assert f"✓ Started up {said}" in logged(pilot)
+        # They're at work again by the time the list is back.
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+
+    drive(scenario)
+
+
+def test_oo_opened_while_shut_down_is_still_asleep_and_asks_nothing(world, tmp_path):
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    # Counted from now, not from when the tests began, which may be a minute ago by here.
+    since = datetime.now(UTC) - timedelta(hours=14, minutes=2, seconds=20)
+    at = since.isoformat(timespec="seconds")
+    session = {"name": "oo-1", "label": "Fix", "state": "working", "session": "abc-1", "args": []}
+    environments = [{"id": "1111-busy", "name": "sam/busy", "sessions": [session]}]
+    (tmp_path / "prompts" / "asleep.json").write_text(
+        json.dumps({"at": at, "environments": environments})
+    )
+    world.envs[0] = replace(world.envs[0], phase="stopped")
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = pilot.app.screen
+        assert isinstance(screen, AsleepScreen) and screen.phase == asleep.ASLEEP
+        await pilot.pause(0.1)
+        assert world.listed == 0 and world.watches == [] and world.signed_in == []
+        assert night(screen, "headline") == "oo is asleep  ·  14h 02m"
+        assert night(screen, "summary") == (
+            "1 environment stopped  ·  1 session to bring back  ·  "
+            "about 14 environment-hours not run"
+        )
+        assert night(screen, "rows") == "sam/busy   1 session, 1 cut mid-turn"
+        # Its eyes are shut, and stay that way.
+        assert "╶───╴ ╶───╴" in night(screen, "sky") and "●" not in night(screen, "sky")
+        await pilot.press("enter")
+        await started_up(pilot)
+        assert world.calls == [("environment", "start", "1111-busy")]
+        [(name, conversation, _, told)] = world.revived["1111-busy"]
+        assert (name, conversation) == ("oo-1", "abc-1")
+        assert told.startswith(f"This session was ended at {at[:16].replace('T', ' ')} UTC")
+
+    drive(scenario)
+
+
+def test_q_quits_and_leaves_oo_shut_down(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        await shut_down(pilot)
+        await pilot.press("q")
+        await pilot.pause()
+        assert oo(pilot).leaving
+
+    drive(scenario)
+    assert [env for env, _ in kept_asleep(tmp_path)] == ["1111-busy", "2222-idle"]
+
+
+def test_an_environment_that_wont_start_is_yours_to_try_again_or_leave_behind(world, tmp_path):
+    world.kept["1111-busy"] = [going("oo-1", "Fix")]
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await shut_down(pilot)
+        world.fail["start 2222-idle"] = "quota exceeded"
+        await pilot.press("enter")
+        await until(pilot, lambda: screen.phase == asleep.STUCK, "it to give up")
+        assert night(screen, "headline") == "oo couldn't bring everything back"
+        assert night(screen, "rows").splitlines() == [
+            "sam/busy   1 session     ✓ started, 1 session back",
+            "sam/idle   no sessions   ✕ Ona couldn't start sam/idle. quota exceeded",
+        ]
+        said = "enter try again  ·  W wake up without them  ·  q quit"
+        assert keys(screen) == said
+        # What's back is no longer something to bring back. The other still is.
+        assert kept_asleep(tmp_path) == [("2222-idle", [])]
+        assert "✗ Couldn't bring sam/idle back." in logged(pilot)
+        # Trying again tries only what's left.
+        world.fail.clear()
+        await pilot.press("enter")
+        await started_up(pilot)
+        starts = [call for call in world.calls if call[1] == "start"]
+        assert sorted(starts) == [
+            ("environment", "start", "1111-busy"),
+            ("environment", "start", "2222-idle"),
+            ("environment", "start", "2222-idle"),
+        ]
+        assert len(world.revived["1111-busy"]) == 1
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+
+    drive(scenario)
+
+
+def test_shift_w_wakes_up_without_what_couldnt_be_brought_back(world, tmp_path):
+    world.kept["2222-idle"] = [going("oo-1", "Fix")]
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await shut_down(pilot)
+        # W is for when something's been left behind, and does nothing before then.
+        await pilot.press("W")
+        await pilot.pause()
+        assert pilot.app.screen is screen
+        # It starts, but can't be reached to start its session again.
+        world.unreachable.add("2222-idle")
+        await pilot.press("enter")
+        await until(pilot, lambda: screen.phase == asleep.STUCK, "it to give up")
+        assert night(screen, "rows").splitlines()[1] == (
+            "sam/idle   1 session     ✕ Couldn't start the sessions again in the environment."
+        )
+        await pilot.press("W")
+        await started_up(pilot)
+        assert "! Started up without sam/idle." in logged(pilot)
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+
+    drive(scenario)
+
+
+def test_what_cant_be_brought_back_is_said_and_holds_nothing_up(world, tmp_path):
+    # One an earlier oo started, whose conversation nothing says, and one whose conversation
+    # Claude Code has lost track of by the morning.
+    world.kept["1111-busy"] = [
+        going("oo-1", "Fix"),
+        tmux.Kept("oo-2", "Old"),
+        going("oo-3", "Gone"),
+    ]
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "3 sessions", "the list to say so")
+        asked = await shutting_down(pilot)
+        assert stake(asked)[1:] == [
+            "1 session has no conversation on record, and won't come back: Old in sam/busy."
+        ]
+        assert shown(asked.query_one("#keys", Static)) == "Y shut down  ·  n cancel"
+        await pilot.press("y")
+        await pilot.pause()
+        assert pilot.app.screen is asked  # losing one takes the capital
+        await pilot.press("Y")
+        screen = await slept(pilot)
+        assert night(screen, "rows").splitlines()[0] == (
+            "sam/busy   3 sessions, 1 can't come back   ○ stopped"
+        )
+        assert night(screen, "summary") == "2 environments stopped  ·  3 sessions to bring back"
+        # One of the two is deleted overnight.
+        world.forgotten.add("abc-3")
+        world.envs = [env for env in world.envs if env.id != "2222-idle"]
+        await pilot.press("enter")
+        await started_up(pilot)
+        assert world.revived == {
+            "1111-busy": [("oo-1", "abc-1", (), ""), ("oo-3", "abc-3", (), "")]
+        }
+        assert "! Started sam/busy, but Gone, Old didn't come back." in logged(pilot)
+        assert "! sam/idle was deleted while oo was asleep." in logged(pilot)
+        assert "✓ Started up 1 environment started, 1 session back" in logged(pilot)
+        assert [call for call in world.calls if call[1] == "start"] == [
+            ("environment", "start", "1111-busy")
+        ]
+
+    drive(scenario)
+
+
+def test_shutting_down_from_an_environments_details_cuts_oos_own_agents_short(world, tmp_path):
+    world.hold = True
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        assert "S shut down" in keys(screen)
+        await screen.add_agent("bugs", "Fix it")
+        await until(pilot, lambda: screen.working == 1, "it to start")
+        ran = fleet(pilot).began("standup", fleet(pilot).envs[0])
+        await open_in(pilot, "t")  # an SSH session too, left open on it
+        await until(pilot, lambda: isinstance(pilot.app.screen, TerminalScreen), "the terminal")
+        await pilot.press("ctrl+backslash")
+        await until(pilot, lambda: pilot.app.screen is screen, "its details")
+        asked = await shutting_down(pilot)
+        assert stake(asked)[1:] == [
+            "1 agent of oo's own is at work, and will be cut short for good."
+        ]
+        await pilot.press("Y")
+        night = await slept(pilot)
+        # Everything that was open on an environment is put away, and what was running is over.
+        assert pilot.app.screen_stack == [fleet(pilot), night]
+        assert oo(pilot).details == {} and oo(pilot).terminals == {}
+        assert world.sessions[0].stopped and screen.over
+        assert ran.state == "cut short"
+        # Its agent finding out it was stopped changes nothing, and tells nobody.
+        fleet(pilot).ended(ran, False, "It stopped before finishing.")
+        await pilot.pause()
+        assert ran.state == "cut short" and not pilot.app._notifications
+        kept = json.loads((tmp_path / "prompts" / "ran.json").read_text())["ran"]
+        assert [each["state"] for each in kept] == ["cut short"]
+
+    drive(scenario, size=(200, 40))
+
+
+def test_an_environment_ona_wont_stop_can_be_asked_about_again(world, tmp_path):
+    world.kept["1111-busy"] = [going("oo-1", "Fix", "working")]
+    world.unreachable.add("1111-busy")
+    world.fail["stop 2222-idle"] = "quota exceeded"
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        screen = await shut_down(pilot, "Y")
+        # One that can't be reached to end its sessions is stopped all the same, which ends
+        # them, and what its watch last heard of them is what's kept.
+        assert world.ended_all == ["2222-idle"]
+        assert kept_asleep(tmp_path)[0] == ("1111-busy", [("oo-1", "abc-1", "working")])
+        assert night(screen, "rows").splitlines() == [
+            "sam/busy   1 session, 1 cut mid-turn   ○ stopped",
+            "sam/idle   no sessions                 ✕ Ona couldn't stop sam/idle. quota exceeded",
+        ]
+        assert keys(screen) == "enter start up  ·  s stop them again  ·  q quit"
+        assert "✗ Ona couldn't stop sam/idle. quota exceeded" in logged(pilot)
+        assert "✓ Shut down for the day 1 environment stopped, 1 session ended" in logged(pilot)
+        world.fail.clear()
+        await pilot.press("s")
+        await until(pilot, lambda: not screen.unstopped, "it to stop")
+        await slept(pilot)
+        assert (
+            night(screen, "rows").splitlines()[1]
+            == "sam/idle   no sessions                 ○ stopped"
+        )
+        assert keys(screen) == "enter start up  ·  q quit"
+        assert world.calls.count(("environment", "stop", "2222-idle")) == 2
+        await pilot.press("s")  # with nothing left to stop, it does nothing
+        await pilot.pause()
+        assert world.calls.count(("environment", "stop", "2222-idle")) == 2
+
+    drive(scenario)
+
+
+def test_with_nothing_running_theres_nothing_to_shut_down(world):
+    world.envs = [replace(env, phase="stopped") for env in world.envs]
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "shut down" not in keys(fleet(pilot))
+        await pilot.press("S")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
+        [told] = pilot.app._notifications
+        assert told.message == "Nothing is running, so there's nothing to shut down."
+
+    drive(scenario)
+
+
+def test_starting_up_waits_for_ona_to_answer(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await shut_down(pilot)
+        world.ona_down = True
+        await pilot.press("enter")
+        await until(pilot, lambda: screen.problem, "it to say so")
+        await settle(pilot)
+        assert screen.phase == asleep.ASLEEP
+        assert night(screen, "problem") == (
+            "ona couldn't list your environments. connection refused"
+        )
+        assert keys(screen) == "enter start up  ·  q quit"
+        assert [env for env, _ in kept_asleep(tmp_path)] == ["1111-busy", "2222-idle"]
+        world.ona_down = False
+        await pilot.press("enter")
+        await started_up(pilot)
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+
+    drive(scenario)
+
+
+def test_an_environment_still_stopping_is_waited_for_before_its_started(world, tmp_path):
+    async def scenario(pilot: Pilot) -> None:
+        await shut_down(pilot)
+        # Ona is still on its way to stopping one when you start up again.
+        world.envs[1] = replace(world.envs[1], phase="stopping")
+        asked = world.listed
+        await pilot.press("enter")
+        await until(pilot, lambda: world.listed > asked + 2, "Ona to be asked how it's going")
+        assert ("environment", "start", "2222-idle") not in world.calls
+        world.envs[1] = replace(world.envs[1], phase="stopped")
+        await started_up(pilot)
+        assert ("environment", "start", "2222-idle") in world.calls
+
+    drive(scenario)
+
+
+def test_oos_eyes_are_shut_while_its_asleep_and_open_when_its_up():
+    shut = [asleep.sky(frame, asleep.SHUT).plain.splitlines() for frame in range(6)]
+    assert all(len(lines) == 5 and "╶───╴ ╶───╴" in lines[2] for lines in shut)
+    # Z's drift up from them, and then there are none for a moment.
+    assert ["".join(lines[1:4]).count("z") + "".join(lines[1:4]).count("Z") for lines in shut] == [
+        1, 2, 3, 2, 1, 0,
+    ]  # fmt: skip
+    opened = asleep.sky(0, asleep.OPEN).plain.splitlines()
+    assert opened[1:4] == [
+        "    ╭───╮ ╭───╮    ",
+        "    │●  │ │●  │    ",
+        "    ╰───╯ ╰───╯    ",
+    ]
+    assert "│ ● │ │ ● │" in asleep.sky(3, asleep.OPEN).plain  # and they look about
+    drowsy = asleep.sky(0, asleep.DROWSY).plain.splitlines()
+    assert [line.strip() for line in drowsy[1:4]] == ["", "╭───╮ ╭───╮", "╰───╯ ╰───╯"]
+    # The stars around them come and go.
+    assert shut[0][0] != shut[2][0] and len(shut[0][0]) == asleep.WIDE
+
+
+def test_how_long_oo_has_been_asleep_is_said_as_youd_say_it_of_a_night():
+    said = [asleep.lasted(seconds) for seconds in (0, 59, 60, 3599, 3600, 50_520, 172_800 + 7200)]
+    assert said == ["just now", "just now", "1m", "59m", "1h 00m", "14h 02m", "2d 2h"]

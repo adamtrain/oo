@@ -32,6 +32,7 @@ from ..github import BranchStatus, GitHubError, NoGh, PullRequest
 from ..ona import OnaError
 from ..store import Groups, Ran, Settings
 from . import clipboard, footer, help, links, ops, pr
+from .asleep import AsleepScreen, ShutDownScreen, Stake
 from .details import DetailsScreen
 from .help import HelpScreen
 from .library import BACKGROUND, COPY, DESKTOP, RUN, Chosen, LibraryScreen
@@ -148,6 +149,7 @@ class FleetScreen(Screen[None]):
         Binding("question_mark", "help", show=False),
         Binding("L", "log", show=False),
         Binding("r", "reload", show=False),
+        Binding("S", "shut_down", show=False),
         Binding("q", "leave", show=False),
     ]
 
@@ -204,7 +206,10 @@ class FleetScreen(Screen[None]):
         self._swept: float | None = None  # when oo last forgot what nothing wants, if it has
         # The watch kept on the Claude Code sessions of each running environment, by its ID.
         self._watches: dict[str, tmux.Watch] = {}
-        self._ssh_setup = threading.Lock()
+        self.ssh_setup = threading.Lock()
+        # What was stopped when you shut down for the day, while oo is shut down. Until
+        # you start up again it asks nothing of Ona, GitHub or any environment.
+        self.asleep: store.Asleep | None = store.load_asleep()
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -222,6 +227,9 @@ class FleetScreen(Screen[None]):
         self.set_interval(REFRESH, self.reload)
         self.keeping = threading.Thread(target=self._keep, daemon=True)
         self.keeping.start()
+        if self.asleep is not None:
+            # It was shut down when it was last closed, and still is.
+            self.app.push_screen(AsleepScreen(self, self.asleep))
 
     def on_unmount(self) -> None:
         self._leaving.set()
@@ -273,7 +281,7 @@ class FleetScreen(Screen[None]):
     # Keeping the list up to date.
 
     def reload(self) -> None:
-        if not self._loading:
+        if not self._loading and self.asleep is None:
             self._loading = True
             self.spawn(self._load)
 
@@ -311,7 +319,7 @@ class FleetScreen(Screen[None]):
     def _watch(self, env: Env, watch: tmux.Watch) -> None:
         """Pass on what a watch says for as long as it lasts. Runs off to one side."""
         try:
-            with self._ssh_setup:
+            with self.ssh_setup:
                 ops.ensure_ssh(env.id)
             for found in watch.listings():
                 self.on_ui(self.sessions_heard, env, found)
@@ -326,6 +334,8 @@ class FleetScreen(Screen[None]):
 
     def sessions_heard(self, env: Env, found: list[tmux.Kept]) -> None:
         """Take in what `env` has just said of its sessions, and say so if one newly wants you."""
+        if self.asleep is not None:
+            return  # the last a watch says as it's hung up, when there's nothing left to tell
         was = self.oo.found.get(env.id, [])
         before = {kept.name: kept.state for kept in was}
         self.oo.found[env.id] = found
@@ -419,6 +429,8 @@ class FleetScreen(Screen[None]):
         self.on_ui(self._github_answered, found, sent)
 
     def _loaded(self, envs: list[Env]) -> None:
+        if self.asleep is not None:
+            return  # asked before it shut down, and answered after
         self.envs = envs
         self._unlisted -= {env.id for env in envs}
         self._expect()
@@ -458,6 +470,8 @@ class FleetScreen(Screen[None]):
         self._title()
 
     def _github_answered(self, found: dict[str, BranchStatus], sent: float = 0.0) -> None:
+        if self.asleep is not None:
+            return  # asked before it shut down, and answered after
         found = self._with_ours(found, sent or time.monotonic())
         before, self.github, self._github_problem = self.github, found, ""
         if before is not None:
@@ -944,8 +958,8 @@ class FleetScreen(Screen[None]):
             self._nudge.clear()
             if self._leaving.is_set():
                 return
-            if self.keeper.off:
-                continue  # until it's turned on in the settings
+            if self.keeper.off or self.asleep is not None:
+                continue  # until it's turned on in the settings, or oo has started up again
             try:
                 running = self._running_ids()
                 kept = self.keeper.tend(running, prepare=ops.ensure_ssh) if running else None
@@ -1277,7 +1291,9 @@ class FleetScreen(Screen[None]):
         """Name, along the bottom, the keys that do something where the cursor is."""
         env = self.selected
         results = ("b", "background") if self.ran else None
-        rest = [("n", "new"), ("r", "refresh"), ("L", "log"), (",", "settings"), ("?", "keys")]
+        down = ("S", "shut down") if any(e.phase in ACTIVE for e in self.envs) else None
+        rest = [("n", "new"), ("r", "refresh"), down, ("L", "log"), (",", "settings")]
+        rest.append(("?", "keys"))
         if self.selected_group:
             shown = [
                 ("G", "rename group"),
@@ -1722,6 +1738,8 @@ class FleetScreen(Screen[None]):
 
     def ended(self, ran: Ran, ok: bool, result: str) -> None:
         """Keep what something in the background came to, and show it if that's on screen."""
+        if ran.state != store.WORKING:
+            return  # it was cut short when oo shut down, and this is it finding out
         ran.end(ok, result)
         store.save_ran(self.ran)
         if isinstance(self.app.screen, ResultsScreen):
@@ -1741,6 +1759,91 @@ class FleetScreen(Screen[None]):
             details.call_after_refresh(details.show_tab, ran.tab)
 
         self.app.push_screen(ResultsScreen(self.ran, self._reachable), go)
+
+    # Shutting down for the day, and starting up again.
+
+    def at_stake(self) -> Stake:
+        """What shutting down now would stop and end, as far as oo knows."""
+        going = [env for env in self.envs if env.phase in ACTIVE]
+        sessions = [
+            (f"{kept.label} in {render.names([env])}", kept)
+            for env in going
+            if env.running
+            for kept in self.oo.found.get(env.id, [])
+        ]
+        return Stake(
+            envs=len(going),
+            sessions=len(sessions),
+            working=tuple(said for said, kept in sessions if kept.state == tmux.WORKING),
+            waiting=tuple(said for said, kept in sessions if kept.state == tmux.WAITING),
+            lost=tuple(said for said, kept in sessions if not kept.session),
+            agents=sum(details.working for details in self.oo.details.values()),
+        )
+
+    def action_shut_down(self) -> None:
+        """Shut down for the day, once you've said to: end every session, and stop every
+        environment that's running, to start them all again when you start up."""
+        if not self.at_stake().envs:
+            self.toast("Nothing is running, so there's nothing to shut down.", "warning")
+            return
+        self.app.push_screen(ShutDownScreen(self.at_stake), self._shut_down)
+
+    def _shut_down(self, yes: bool | None) -> None:
+        """Stop looking at everything, and hand over to the screen that shuts it all down."""
+        going = [env for env in self.envs if env.phase in ACTIVE]
+        if not yes or not going:
+            return
+        # What each environment's watch last heard of its sessions, in case one can't be
+        # reached to be asked as its sessions are ended.
+        record = store.asleep(
+            [
+                store.Slept(
+                    env.id,
+                    render.names([env]),
+                    list(self.oo.found.get(env.id, [])) if env.running else [],
+                )
+                for env in going
+            ]
+        )
+        self.asleep = record
+        store.save_asleep(record)
+        cut = [ran for ran in self.ran if ran.state == store.WORKING]
+        for ran in cut:
+            ran.state = store.CUT
+            ran.ended = datetime.now(UTC).isoformat(timespec="seconds")
+        if cut:
+            store.save_ran(self.ran)
+        for watch in self._watches.values():
+            watch.stop()
+        self._watches.clear()
+        self.oo.found.clear()
+        self.run_worker(self._to_sleep(record, going))
+
+    async def _to_sleep(self, record: store.Asleep, going: list[Env]) -> None:
+        """Put away everything that's open on an environment, which cuts short oo's own
+        agents, and show nothing but that oo is shutting down."""
+        while self.app.screen is not self:
+            await self.app.pop_screen()
+        for details in self.oo.details.values():
+            details.stop()
+            self.app.uninstall_screen(details)
+        self.oo.details.clear()
+        for screen in self.oo.terminals.values():
+            screen.terminal.stop()
+            self.app.uninstall_screen(screen)
+        self.oo.terminals.clear()
+        await self.app.push_screen(AsleepScreen(self, record, going))
+
+    def wake(self, said: str) -> None:
+        """oo has started up again: back to the list, kept up to date as it was before."""
+        self.asleep = None
+        store.save_asleep(None)
+        if isinstance(self.app.screen, AsleepScreen):
+            self.app.pop_screen()
+        self.log_line(render.success_line("Started up", said))
+        self.toast(f"Started up: {said}.")
+        self._github_asked = 0.0
+        self.reload()
 
     def action_leave(self) -> None:
         """Quit, once you've agreed to cut short any of oo's agents that are still working.

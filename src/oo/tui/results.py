@@ -34,7 +34,11 @@ def standing(ran: Ran) -> str:
     agents = "" if ran.agents == 1 else f"{ran.agents} agents · "
     if ran.state == WORKING:
         return f"{agents}still working, since {render.ago(ran.when)}"
-    how = {DONE: "finished", FAILED: "couldn't finish", CUT: "cut short when oo closed"}
+    how = {
+        DONE: "finished",
+        FAILED: "couldn't finish",
+        CUT: "cut short when oo closed or shut down",
+    }
     return f"{agents}{how.get(ran.state, ran.state)} {render.ago(ran.when)}"
 
 

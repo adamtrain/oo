@@ -29,14 +29,20 @@ def test_attach_starts_claude_in_the_repo_on_ours_own_tmux_server(monkeypatch):
     start = script[script.index("exec tmux") :]
     assert start.startswith("exec tmux -L oo -f /dev/null start-server \\; set -g status off \\; ")
     # -A shows one that's already running rather than starting another.
-    assert "new-session -A -s oo-2 -c '/workspaces/my repo' 'claude --settings " in start
+    words = shlex.split(start)
+    at = words.index("new-session")
+    assert words[at : at + 6] == ["new-session", "-A", "-s", "oo-2", "-c", "/workspaces/my repo"]
+    # A new one has tmux note what its Claude Code was started with, and then becomes it.
+    noted = "tmux -L oo -f /dev/null set -t '=oo-2:' @oo_args '[]' >/dev/null 2>&1"
+    assert words[at + 6].startswith(f"{noted}; exec claude --settings ")
     assert start.endswith("set -t oo-2 @oo_label 'Self review'")
 
 
 def claude_in(script: str) -> list[str]:
     """What a new session runs, with the hooks oo gives it taken out, once they've been seen."""
     session = shlex.split(script[script.index("new-session") :])
-    claude = shlex.split(next(word for word in session if word.startswith("claude ")))
+    runs = next(word for word in session if "; exec claude " in word)
+    claude = shlex.split(runs.partition("; exec ")[2])
     assert claude[:2] == ["claude", "--settings"] and json.loads(claude[2])["hooks"]
     return [claude[0], *claude[3:]]
 
@@ -49,7 +55,13 @@ def test_a_sessions_hooks_tell_tmux_what_its_doing():
         for group in groups
         for hook in group["hooks"]
     }
-    told = "tmux -L oo -f /dev/null set -t =oo-2: @oo_state {} >/dev/null 2>&1"
+    told = "tmux -L oo -f /dev/null set -t '=oo-2:' @oo_state {} >/dev/null 2>&1"
+    # Whenever a conversation starts in it, whatever started it, tmux hears which it is.
+    which = said.pop(("SessionStart", ""))
+    assert which.startswith('id=$(sed -n \'s/.*"session_id"') and which.endswith(
+        '[ -n "$id" ] && tmux -L oo -f /dev/null set -t \'=oo-2:\' @oo_session "$id" '
+        ">/dev/null 2>&1"
+    )
     assert said == {
         ("SessionStart", "startup|resume|clear"): told.format("idle"),
         ("UserPromptSubmit", ""): told.format("working"),
@@ -106,15 +118,38 @@ def test_labels_are_kept_to_what_a_listing_can_carry():
 
 def test_parse_lists_oos_sessions_in_the_order_they_started():
     found = tmux.parse(
-        "oo-10|1796073900|waiting|Self-review\noo-2|1796073807||\nscratch|1|working|not ours\n\n"
+        'oo-10|1796073900|waiting|c0ffee-12|["--model","opus"]|Self-review\n'
+        "oo-2|1796073807||||\nscratch|1|working|||not ours\n\n"
     )
     assert found == [
         Kept("oo-2", "oo-2", datetime.fromtimestamp(1796073807, UTC)),
-        Kept("oo-10", "Self-review", datetime.fromtimestamp(1796073900, UTC), "waiting"),
+        Kept(
+            "oo-10",
+            "Self-review",
+            datetime.fromtimestamp(1796073900, UTC),
+            "waiting",
+            "c0ffee-12",
+            ("--model", "opus"),
+        ),
     ]
     assert tmux.parse("") == []
     # A state oo doesn't know is no state: it only goes by what its own hooks say.
-    assert [kept.state for kept in tmux.parse("oo-1|1|busy|x\noo-2|1|idle|y\n")] == ["", "idle"]
+    assert [k.state for k in tmux.parse("oo-1|1|busy|||x\noo-2|1|idle|||y\n")] == ["", "idle"]
+    # Ending one that's at work or waiting on you would cut a turn short. Not one at its prompt.
+    states = ("working", "waiting", "idle", "")
+    assert [Kept("oo-1", "x", state=state).cut for state in states] == [True, True, False, False]
+
+
+def test_arguments_are_kept_as_a_listing_can_carry_them():
+    args = ("--model", "a|b c", "--append-system-prompt", "one\ntwo 'three' \"four\"")
+    kept = tmux.pack(args)
+    assert "|" not in kept and "\n" not in kept
+    assert tmux.unpack(kept) == args
+    assert tmux.unpack(tmux.pack([])) == ()
+    # What isn't a list of them is none: an earlier oo's sessions kept nothing.
+    assert tmux.unpack("") == tmux.unpack("{}") == tmux.unpack('["a", 1]') == ()
+    [found] = tmux.parse(f"oo-1|1|idle|abc|{kept}|Fix\n")
+    assert (found.args, found.label, found.session) == (args, "Fix", "abc")
 
 
 def test_next_name_is_one_past_the_highest():
@@ -131,8 +166,97 @@ def test_ending_a_session_asks_over_ssh(monkeypatch):
     assert asked == [("env-1", "tmux -L oo -f /dev/null kill-session -t =oo-1 2>/dev/null; true")]
 
 
+def listing() -> str:
+    """The shell that lists oo's sessions, a line each, as the last thing a script does."""
+    fields = "#{session_name}|#{session_created}|#{@oo_state}|#{@oo_session}|#{@oo_args}"
+    return f"tmux -L oo -f /dev/null list-sessions -F '{fields}|#{{@oo_label}}' 2>/dev/null"
+
+
+def test_ending_every_session_asks_once_and_says_what_each_was(monkeypatch):
+    asked = []
+
+    def capture(env_id, command, **_):
+        asked.append((env_id, script_of(command)))
+        return 'oo-1|1|working|abc-1|["--model","opus"]|Fix\noo-2|1|idle|||Old\n'
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    found = tmux.end_all("env-1")
+    assert [(k.name, k.state, k.session, k.args, k.cut) for k in found] == [
+        ("oo-1", "working", "abc-1", ("--model", "opus"), True),
+        ("oo-2", "idle", "", (), False),
+    ]
+    [(env_id, script)] = asked
+    assert env_id == "env-1" and script.startswith("command -v tmux >/dev/null || exit 0; ")
+    # They're listed as they are just before, and then it's the whole server that goes.
+    assert script.endswith(f"{listing()}; tmux -L oo -f /dev/null kill-server 2>/dev/null; true")
+
+
+def test_a_session_cut_mid_turn_is_told_what_happened_and_when():
+    told = tmux.restarted(
+        datetime(2026, 12, 2, 23, 10, tzinfo=UTC), datetime(2026, 12, 3, 15, 4, 59, tzinfo=UTC)
+    )
+    assert told.startswith(
+        "This session was ended at 2026-12-02 23:10 UTC by a routine end-of-day shut down to "
+        "save compute, and its environment has been started again at 2026-12-03 15:04 UTC. "
+        "Nothing went wrong.\n\nYour last turn was cut off part-way."
+    )
+    assert "Check the actual state" in told and "in the background is gone" in told
+    assert told.endswith("don't continue: say where things stand and wait.")
+    assert "{" not in told
+
+
+def started(script: str, name: str) -> list[str]:
+    """What a script that starts sessions again has tmux do for the one called `name`."""
+    after = script.split(f"has-session -t ={name} 2>/dev/null || ", 1)[1]
+    after = after.split("; tmux -L oo -f /dev/null has-session", 1)[0].split("; sleep ", 1)[0]
+    words = shlex.split(after)
+    return words[words.index("new-session") :]
+
+
+def test_reviving_starts_each_session_where_it_left_off_unseen(monkeypatch):
+    monkeypatch.setenv("OO_CLAUDE_ARGS", "--verbose")
+    again = [
+        (Kept("oo-2", "Self | review", session="abc-2", args=("--model", "opus")), "Carry on."),
+        (Kept("oo-5", "Claude 5", session="abc-5"), ""),
+    ]
+    asked = []
+
+    def capture(env_id, command, **_):
+        asked.append((env_id, script_of(command)))
+        return "oo-2|1||abc-2|[]|Self / review\n"
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    back = tmux.revive("env-1", "/workspaces/my repo", again)
+    assert [kept.name for kept in back] == ["oo-2"]  # the other didn't come back
+    [(env_id, script)] = asked
+    assert env_id == "env-1" and script.startswith("cd '/workspaces/my repo' 2>/dev/null; ")
+    assert "command -v claude" in script and "command -v tmux" in script
+    # What's running is listed once they've had a moment to show they couldn't start.
+    assert script.endswith(f"sleep 3; {listing()}; true")
+    # One that's already running is left alone, so it can all be asked for twice.
+    assert script.count("tmux -L oo -f /dev/null has-session -t =oo-2 2>/dev/null || ") == 1
+    words = started(script, "oo-2")
+    assert words[:10] == [
+        "new-session", "-d", "-s", "oo-2", "-x", "200", "-y", "50", "-c", "/workspaces/my repo",
+    ]  # fmt: skip
+    assert words[10].startswith("tmux -L oo -f /dev/null set -t '=oo-2:' @oo_args ")
+    claude = shlex.split(words[10].partition("; exec ")[2])
+    assert claude[:2] == ["claude", "--settings"] and json.loads(claude[2])["hooks"]
+    # It resumes its conversation, started as it was the first time, and is told what you say.
+    assert claude[3:] == ["--resume", "abc-2", "--verbose", "--model", "opus", "Carry on."]
+    assert words[11:] == [
+        ";", "set", "-t", "oo-2", "@oo_label", "Self / review",
+        ";", "set", "-t", "oo-2", "@oo_session", "abc-2",
+    ]  # fmt: skip
+    # One with nothing to be told is just resumed.
+    runs = started(script, "oo-5")[10]
+    assert shlex.split(runs.partition("; exec ")[2])[3:] == ["--resume", "abc-5", "--verbose"]
+
+
 def test_a_watchs_listings_arrive_whole_and_its_beats_say_nothing():
-    sent = ["oo-1|1|working|Fix\n", ".\n", ":\n", "\n", ".\n", "oo-1|1|idle|Fix\n", "oo-2|1"]
+    sent = [
+        "oo-1|1|working|||Fix\n", ".\n", ":\n", "\n", ".\n", "oo-1|1|idle|||Fix\n", "oo-2|1",
+    ]  # fmt: skip
     heard = [[(kept.name, kept.state) for kept in found] for found in tmux.frames(sent)]
     # The last hasn't all arrived, so it isn't a listing yet.
     assert heard == [[("oo-1", "working")], []]
@@ -142,7 +266,7 @@ def test_a_watch_is_one_ssh_connection_that_hears_when_its_gone_quiet(monkeypatc
     started = []
 
     class Process:
-        stdout = iter(["oo-1|1|waiting|Fix\n", ".\n"])
+        stdout = iter(["oo-1|1|waiting|||Fix\n", ".\n"])
         ended = False
 
         def __init__(self, command, **kwargs):
@@ -224,3 +348,82 @@ def test_the_real_tmux_keeps_lists_and_ends_sessions(monkeypatch, tmp_path):
         assert watching.wait(timeout=20) is not None
     finally:
         run(f"tmux -L {server} kill-server", timeout=20)
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_the_real_tmux_ends_sessions_and_starts_them_again_where_they_left_off(
+    monkeypatch, tmp_path
+):
+    """Shutting down and starting up, as far as tmux goes, with a stand-in claude that can't
+    find the conversation called `gone`."""
+    server = f"oo-test-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(tmux, "SERVER", server)
+    monkeypatch.setattr(tmux, "SETTLE", 1)
+    monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text(
+        '#!/bin/sh\ncase "$*" in *"--resume gone"*) exit 1;; esac\n'
+        'echo "claude got: $*"\nsleep 60\n'
+    )
+    (bin_dir / "claude").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+
+    def run(command: str, **kwargs) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, shell=True, capture_output=True, text=True, env=env, timeout=30, **kwargs
+        )
+
+    def screen(name: str) -> str:
+        shown = ""
+        for _ in range(50):  # the stand-in takes a moment to say its piece
+            shown = run(f"tmux -L {server} capture-pane -p -J -t {name}").stdout
+            if "claude got" in shown:
+                break
+            time.sleep(0.1)
+        return shown
+
+    try:
+        args = ("--model", "a|b c")
+        for name, label, given in (("oo-1", "Fix", args), ("oo-2", "An earlier oo's", ())):
+            started = tmux.attach(str(tmp_path), name, label, args=given)
+            run(started.replace("new-session -A", "new-session -d"))
+        # The first says which conversation it is as Claude Code would have it say: through
+        # its hook, handed what Claude Code hands one. Then that it's in the middle of a turn.
+        hooks = json.loads(tmux.hooks("oo-1"))["hooks"]
+        handed = json.dumps({"session_id": "abc-1", "transcript_path": "/x/abc-1.jsonl"})
+        assert run(hooks["SessionStart"][1]["hooks"][0]["command"], input=handed).returncode == 0
+        assert run(hooks["UserPromptSubmit"][0]["hooks"][0]["command"]).returncode == 0
+        assert "claude got" in screen("oo-2")
+        # The second has no such hook, as one an earlier oo started hasn't. Claude Code keeps
+        # a file on each process of its own, which says.
+        panes = run(f"tmux -L {server} list-sessions -F '#{{session_name}} #{{pane_pid}}'")
+        pid = dict(line.split() for line in panes.stdout.splitlines())["oo-2"]
+        (tmp_path / ".claude" / "sessions").mkdir(parents=True)
+        told = {"pid": int(pid), "sessionId": "abc-2", "cwd": str(tmp_path)}
+        (tmp_path / ".claude" / "sessions" / f"{pid}.json").write_text(json.dumps(told))
+
+        # Ending them all says what each was at the last, and leaves none.
+        was = tmux.parse(run(tmux.ending_script()).stdout)
+        assert [(k.name, k.label, k.state, k.session, k.args) for k in was] == [
+            ("oo-1", "Fix", "working", "abc-1", args),
+            ("oo-2", "An earlier oo's", "", "abc-2", ()),
+        ]
+        assert tmux.parse(run(tmux.listing_script()).stdout) == []
+
+        # Starting them again: each resumes its conversation, started as it first was. One
+        # whose conversation can't be found doesn't come back, and isn't listed.
+        again = [(was[0], "Carry on."), (was[1], ""), (Kept("oo-3", "Lost", session="gone"), "")]
+        back = tmux.parse(run(tmux.reviving_script(str(tmp_path), again)).stdout)
+        assert [(k.name, k.label, k.session, k.args) for k in back] == [
+            ("oo-1", "Fix", "abc-1", args),
+            ("oo-2", "An earlier oo's", "abc-2", ()),
+        ]
+        first, second = screen("oo-1"), screen("oo-2")
+        assert "--resume abc-1 --model a|b c Carry on." in " ".join(first.split())
+        assert " ".join(second.split()).endswith("--resume abc-2")
+        # Asked again, it starts nothing twice.
+        once_more = tmux.parse(run(tmux.reviving_script(str(tmp_path), again)).stdout)
+        assert [k.name for k in once_more] == ["oo-1", "oo-2"]
+    finally:
+        run(f"tmux -L {server} kill-server")

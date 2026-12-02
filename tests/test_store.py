@@ -7,7 +7,7 @@ import time
 import pytest
 from conftest import raw_env
 
-from oo import store
+from oo import store, tmux
 from oo.envs import Env
 from oo.store import Groups, Settings
 
@@ -249,3 +249,59 @@ def test_pull_requests_left_out_of_updates_are_kept_by_address(folder):
         "https://github.com/acme/api/pull/2",
         "https://github.com/acme/widgets/pull/7",
     }
+
+
+def test_what_shutting_down_stopped_is_kept_until_oo_starts_up_again(folder):
+    assert store.load_asleep() is None
+    cut = tmux.Kept("oo-2", "Self-review", None, "working", "abc-2", ("--model", "opus"))
+    record = store.asleep(
+        [
+            store.Slept("e-1", "sam/busy", [cut, tmux.Kept("oo-5", "Claude 5", session="abc-5")]),
+            store.Slept("e-2", "sam/idle"),
+        ]
+    )
+    assert record.sessions == 2 and record.when.tzinfo is not None
+    store.save_asleep(record)
+    kept = json.loads((folder / "asleep.json").read_text())
+    assert kept["environments"][0] == {
+        "id": "e-1",
+        "name": "sam/busy",
+        "sessions": [
+            {
+                "name": "oo-2",
+                "label": "Self-review",
+                "state": "working",
+                "session": "abc-2",
+                "args": ["--model", "opus"],
+            },
+            {"name": "oo-5", "label": "Claude 5", "state": "", "session": "abc-5", "args": []},
+        ],
+    }
+    found = store.load_asleep()
+    assert found == record and found.envs[0].sessions[0].cut
+    # Started up again, there's nothing to keep.
+    store.save_asleep(None)
+    assert store.load_asleep() is None and not (folder / "asleep.json").exists()
+    store.save_asleep(None)  # and nothing to remove twice
+
+
+def test_a_mangled_record_of_shutting_down_keeps_what_can_be_made_of_it(folder):
+    folder.mkdir()
+    (folder / "asleep.json").write_text(
+        json.dumps(
+            {
+                "at": "2026-12-02T23:10:00+00:00",
+                "environments": [
+                    {"id": "e-1", "sessions": [{"name": "oo-1", "state": "napping", "args": [1]}]},
+                    {"name": "no id"},
+                    "nonsense",
+                ],
+            }
+        )
+    )
+    found = store.load_asleep()
+    assert found is not None and found.when.hour == 23
+    assert found.envs == [store.Slept("e-1", "e-1", [tmux.Kept("oo-1", "oo-1")])]
+    # Without when it shut down, it didn't.
+    (folder / "asleep.json").write_text(json.dumps({"environments": []}))
+    assert store.load_asleep() is None

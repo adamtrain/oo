@@ -1,5 +1,5 @@
-"""What oo keeps on this machine between runs: your settings for `oo ui`, your groups, and
-what it has run in the background for you.
+"""What oo keeps on this machine between runs: your settings for `oo ui`, your groups, what
+it has run in the background for you, and what it stopped when you shut down for the day.
 
 They live as JSON files in the same folder as your library, which reads only .md and .txt
 files, so they stay out of its way.
@@ -7,6 +7,7 @@ files, so they stay out of its way.
 
 from __future__ import annotations
 
+import contextlib
 import json
 import re
 import tempfile
@@ -15,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
-from . import attention, prompts
+from . import attention, prompts, tmux
 from .envs import Env, by_branch
 from .github import MERGE, REBASE
 
@@ -25,6 +26,7 @@ IGNORED = "ignored.json"
 JUDGED = "judged.json"
 MANUAL = "manual.json"
 RAN = "ran.json"
+ASLEEP = "asleep.json"
 
 
 def _read(name: str) -> dict[str, Any]:
@@ -50,6 +52,13 @@ def _write(name: str, data: dict[str, Any]) -> None:
             temp.unlink(missing_ok=True)
             raise
     temp.replace(folder / name)
+
+
+def _remove(name: str) -> None:
+    """Take a file out of oo's folder. One that isn't there is none the worse."""
+    # One that can't be removed is rewritten or removed the next time there's cause to.
+    with contextlib.suppress(OSError):
+        (prompts.folder() / name).unlink(missing_ok=True)
 
 
 # The checks counted as holding a merge up, besides the ones GitHub says are required.
@@ -364,3 +373,97 @@ class Groups:
         ]
         rest = by_branch([e for e in envs if self.of.get(e.id) not in self.names])
         return [*found, (None, rest)] if rest else found
+
+
+@dataclass(slots=True)
+class Slept:
+    """An environment that shutting down stopped, and the Claude Code sessions it ended there.
+
+    Each session is as it was at the last: what it's called, which conversation was in it,
+    what its Claude Code was started with, and what it was doing.
+    """
+
+    id: str
+    name: str  # what the environment was called then
+    sessions: list[tmux.Kept] = field(default_factory=list)
+
+
+@dataclass(slots=True)
+class Asleep:
+    """oo shut down for the day: when, and what there is to bring back when it starts up."""
+
+    at: str  # when, as ISO 8601
+    envs: list[Slept] = field(default_factory=list)
+
+    @property
+    def when(self) -> datetime:
+        """When it shut down. One whose time can't be read shut down just now."""
+        try:
+            return datetime.fromisoformat(self.at)
+        except ValueError:
+            return datetime.now(UTC)
+
+    @property
+    def sessions(self) -> int:
+        """How many sessions there are to bring back, over all of them."""
+        return sum(len(env.sessions) for env in self.envs)
+
+
+def asleep(envs: list[Slept]) -> Asleep:
+    """A record of shutting down now, with `envs` to bring back."""
+    return Asleep(at=datetime.now(UTC).isoformat(timespec="seconds"), envs=envs)
+
+
+def load_asleep() -> Asleep | None:
+    """What oo stopped when it shut down, if it's shut down now. None if it isn't."""
+    kept = _read(ASLEEP)
+    at = kept.get("at")
+    if not isinstance(at, str) or not at:
+        return None
+    found = []
+    for env in kept.get("environments") or []:
+        if not isinstance(env, dict) or not isinstance(env.get("id"), str) or not env["id"]:
+            continue
+        sessions = []
+        for said in env.get("sessions") or []:
+            name = said.get("name") if isinstance(said, dict) else None
+            if not isinstance(name, str) or not name:
+                continue
+            text = {key: said.get(key) for key in ("label", "state", "session")}
+            label, state, session = (v if isinstance(v, str) else "" for v in text.values())
+            args = said.get("args")
+            good = isinstance(args, list) and all(isinstance(arg, str) for arg in args)
+            state = state if state in tmux.STATES else ""
+            sessions.append(
+                tmux.Kept(name, label or name, None, state, session, tuple(args) if good else ())
+            )
+        name = env.get("name")
+        found.append(
+            Slept(env["id"], name if isinstance(name, str) and name else env["id"], sessions)
+        )
+    return Asleep(at=at, envs=found)
+
+
+def save_asleep(asleep: Asleep | None) -> None:
+    """Keep what shutting down stopped, or with None, forget it: oo has started up again."""
+    if asleep is None:
+        _remove(ASLEEP)
+        return
+    listed = [
+        {
+            "id": env.id,
+            "name": env.name,
+            "sessions": [
+                {
+                    "name": kept.name,
+                    "label": kept.label,
+                    "state": kept.state,
+                    "session": kept.session,
+                    "args": list(kept.args),
+                }
+                for kept in env.sessions
+            ],
+        }
+        for env in asleep.envs
+    ]
+    _write(ASLEEP, {"at": asleep.at, "environments": listed})

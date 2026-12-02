@@ -100,6 +100,7 @@ class DetailsScreen(Screen[None]):
         Binding("b", "results", show=False),
         Binding("L", "log", show=False),
         Binding("comma", "settings", show=False),
+        Binding("S", "shut_down", show=False),
         Binding("q", "leave", show=False),
         # Inside a session every key is Claude Code's, bar this one, which is the way out.
         Binding("ctrl+backslash", "tabs", show=False, priority=True),
@@ -132,6 +133,7 @@ class DetailsScreen(Screen[None]):
         self._asking_github = False
         self._looked = 0.0  # when it all was last looked at, on the monotonic clock
         self._library: list[Prompt] = []  # your library, as it was when that was
+        self.over = False  # set once it's been put away for good, with all that was in it
 
     def compose(self) -> ComposeResult:
         # The page takes no cursor of its own: the arrows are for the threads on it.
@@ -253,6 +255,7 @@ class DetailsScreen(Screen[None]):
                 ("d", "delete"),
                 ("G", "group"),
                 ("b", "background") if self.fleet.ran else None,
+                ("S", "shut down"),
                 ("L", "log"),
                 ("?", "keys"),
             ]
@@ -754,7 +757,7 @@ class DetailsScreen(Screen[None]):
     @on(ClaudePane.Changed)
     def _relabel(self, event: ClaudePane.Changed) -> None:
         """Show on the agent's tab whether it's working or wants you, and tell the list."""
-        if getattr(self.app, "leaving", False):
+        if self.over or getattr(self.app, "leaving", False):
             return
         pane = event.pane
         mark = WANTS_YOU if pane.waiting else WORKING if pane.busy else FAILED * pane.failed
@@ -776,6 +779,8 @@ class DetailsScreen(Screen[None]):
     @on(ClaudePane.Asked)
     def _asked(self, event: ClaudePane.Asked) -> None:
         """An agent wants an answer: put the cursor there, or say so if you're elsewhere."""
+        if self.over:
+            return
         pane = event.pane
         if self._watching(pane):
             pane.attend()
@@ -803,6 +808,8 @@ class DetailsScreen(Screen[None]):
 
     @on(ClaudePane.Turned)
     async def _turned(self, event: ClaudePane.Turned) -> None:
+        if self.over:
+            return  # it was cut short as this was put away, and there's nobody to tell
         pane = event.pane
         group = next((g for g in self._groups if pane in g.panes and not g.finished), None)
         if group:
@@ -1114,11 +1121,15 @@ class DetailsScreen(Screen[None]):
     def action_settings(self) -> None:
         self.fleet.action_settings()
 
+    def action_shut_down(self) -> None:
+        self.fleet.action_shut_down()
+
     def action_leave(self) -> None:
         self.fleet.action_leave()
 
     def stop(self) -> None:
-        """Cut short every agent here, and stop looking at the sessions."""
+        """Cut short every agent here, and stop looking at the sessions. It's done with."""
+        self.over = True
         for pane in self.panes:
             pane.stop()
         for tab in self.kept:
