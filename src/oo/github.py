@@ -737,6 +737,14 @@ class Detail:
             if not (thread.resolved or thread.ignored or thread.aside or thread.pending)
         )
 
+    @property
+    def failed(self) -> tuple[Check, ...]:
+        """Its checks that have failed, unless it's in the merge queue, where they aren't
+        yours to fix."""
+        if self.queued is not None:
+            return ()
+        return tuple(check for check in self.checks if check.state == "failed")
+
 
 DETAIL = """
 query($owner: String!, $name: String!, $number: Int!) {

@@ -40,7 +40,16 @@ from . import footer
 from .modals import ConfirmScreen
 from .writing import PromptScreen, SwarmScreen, described, tilde
 
-__all__ = ["BACKGROUND", "COPY", "DESKTOP", "RUN", "Chosen", "FillScreen", "LibraryScreen"]
+__all__ = [
+    "BACKGROUND",
+    "COPY",
+    "DESKTOP",
+    "RUN",
+    "Chosen",
+    "FillScreen",
+    "LibraryScreen",
+    "PickScreen",
+]
 
 
 @dataclass(frozen=True, slots=True)
@@ -57,6 +66,43 @@ def marked(body: str) -> Text:
     for match in BLANK.finditer(body):
         text.stylize(f"bold {render.ACCENT}", match.start(), match.end())
     return text
+
+
+def entry(prompt: Prompt) -> Text:
+    """A prompt or swarm on a line of a list: its title, how many agents, and what it's about."""
+    label = Text(prompt.title, no_wrap=True, overflow="ellipsis")
+    if prompt.agents:
+        label.append(f"  {prompt.count} agents", style=render.ACCENT)
+    if prompt.description:
+        label.append(f"  {prompt.description}", style=render.FAINT)
+    return label
+
+
+class PickScreen(ModalScreen[Prompt | None]):
+    """Which of several prompts and swarms to use, when more than one would do."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape,q", "cancel", show=False)]
+
+    def __init__(self, heading: str, found: list[Prompt]):
+        super().__init__()
+        self.heading = heading
+        self.found = found
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box fit"):
+            yield Label(self.heading, classes="title", markup=False)
+            yield OptionList(*(Option(entry(prompt)) for prompt in self.found), id="picks")
+            yield Static(footer.line([("enter", "use it"), ("esc", "cancel")]), classes="keys")
+
+    def on_mount(self) -> None:
+        self.query_one(OptionList).highlighted = 0
+
+    @on(OptionList.OptionSelected)
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.found[event.option_index])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
 
 
 class LibraryScreen(ModalScreen[Chosen | None]):
@@ -161,11 +207,7 @@ class LibraryScreen(ModalScreen[Chosen | None]):
                 continue
             names.add_option(Option(Text(heading, style=f"bold {render.ACCENT}"), disabled=True))
             for prompt in group:
-                label = Text(f"  {prompt.title}", no_wrap=True, overflow="ellipsis")
-                if prompt.agents:
-                    label.append(f"  {prompt.count} agents", style=render.ACCENT)
-                if prompt.description:
-                    label.append(f"  {prompt.description}", style=render.FAINT)
+                label = Text("  ", no_wrap=True, overflow="ellipsis").append_text(entry(prompt))
                 names.add_option(Option(label, id=prompt.name))
         if matching:
             # The headings can't be chosen, so the cursor goes to the nearest thing that can.
@@ -308,7 +350,8 @@ class FillScreen(ModalScreen[Chosen | None]):
     """One prompt or swarm: its blanks to fill in, how it reads, and where to send it.
 
     Where it's usually sent comes first, and the model that usually runs it and the effort
-    it usually puts in are there to change for this once.
+    it usually puts in are there to change for this once. A blank for a pull request's
+    threads or its checks has no field: it's many lines, which oo fills in or nobody does.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Back")]
@@ -321,11 +364,15 @@ class FillScreen(ModalScreen[Chosen | None]):
         self.prompt = prompt
         self.about = about
         self.where = where
+        # The blanks that are yours to fill in, and the ones that are only ever oo's to.
+        blanks = prompt.blanks
+        self.given = [b for b in blanks if b.name in prompts.KEYS and not b.default]
+        self.blanks = [b for b in blanks if b not in self.given]
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box wide"):
             yield Label(self.prompt.title, classes="title", markup=False)
-            for i, blank in enumerate(self.prompt.blanks):
+            for i, blank in enumerate(self.blanks):
                 with Horizontal(classes="row"):
                     yield Label(blank.name, classes="name", markup=False)
                     yield Input(
@@ -336,6 +383,8 @@ class FillScreen(ModalScreen[Chosen | None]):
                     )
             with VerticalScroll(id="preview"):
                 yield Static("", id="body")
+            if empty := self._empty():
+                yield Static(Text(empty), classes="note", id="empty")
             if self.where:
                 with Vertical(id="given"):
                     with Horizontal(classes="row"):
@@ -384,6 +433,18 @@ class FillScreen(ModalScreen[Chosen | None]):
         said = ", ".join(f"{name} runs {its}" for name, its in own if its)
         return f"Whatever these say, {said}." if said else ""
 
+    def _empty(self) -> str:
+        """Which of the blanks that are oo's to fill in it has nothing for here, in words."""
+        nothing = {
+            prompts.THREADS: "unresolved review threads",
+            prompts.CHECKS: "failed checks",
+        }
+        return " ".join(
+            f"{{{{{blank.name}}}}} is left empty: oo knows of no {nothing[blank.name]} here."
+            for blank in self.given
+            if not self.about.get(blank.name)
+        )
+
     def _offered(self) -> list[tuple[str, str]]:
         """Where it can be sent, and what the button for each says."""
         if not self.where:
@@ -405,7 +466,7 @@ class FillScreen(ModalScreen[Chosen | None]):
     def on_mount(self) -> None:
         self._names()
         self._show()
-        if not self.prompt.blanks:
+        if not self.blanks:
             self.query(Button).first().focus()
 
     def on_resize(self) -> None:
@@ -428,9 +489,9 @@ class FillScreen(ModalScreen[Chosen | None]):
     ) -> Run:
         """It with its blanks filled in, for `model` to run at that much `effort` with
         `args`, or with its own."""
-        blanks = self.prompt.blanks
         fields = self.query(".blank").results(Input)
-        values = {b.name: f.value for b, f in zip(blanks, fields, strict=True)}
+        values = {b.name: f.value for b, f in zip(self.blanks, fields, strict=True)}
+        values |= {blank.name: self.about.get(blank.name, "") for blank in self.given}
         return self.prompt.run(values, args, model, effort)
 
     @on(Input.Changed)

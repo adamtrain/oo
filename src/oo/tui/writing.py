@@ -25,6 +25,7 @@ from textual.widgets.text_area import Selection
 from .. import prompts, render
 from ..prompts import (
     BACKGROUND,
+    CHECKS,
     COPY,
     DESKTOP,
     EFFORT,
@@ -34,6 +35,7 @@ from ..prompts import (
     MODEL,
     MODELS,
     RUN,
+    THREADS,
     Agent,
     Draft,
     Prompt,
@@ -64,6 +66,20 @@ SENT = {
     RUN: "a Claude Code session",
     DESKTOP: "the Claude app",
     COPY: "your clipboard",
+}
+# The keys in an environment's overview that something can be on: the key itself, and what
+# of its pull request's that's for, which oo fills the blank of that name in with.
+KEYED = {
+    THREADS: ("a", "unresolved review threads"),
+    CHECKS: ("f", "failed checks"),
+}
+# The choice of them, as it reads, by what a file's `keys:` line would say. None is a choice.
+NO_KEY = "none"
+ON_KEYS = {
+    NO_KEY: "None",
+    THREADS: "a in an environment's overview, for its pull request's unresolved threads",
+    CHECKS: "f in an environment's overview, for its pull request's failed checks",
+    f"{THREADS}, {CHECKS}": "Both a and f in an environment's overview",
 }
 # What a new blank is called until you type over it.
 NAME = "name"
@@ -118,6 +134,26 @@ def described(prompt: Prompt, settings: bool = True) -> Text:
         said.append(f" Sent to {SENT[prompt.goes()]}, on {model} at {level} effort.")
     if settings and prompt.args:
         said.append(f" Claude Code is also given {prompt.args}.")
+    if settings:
+        said.append_text(keyed(prompt))
+    return said
+
+
+def keyed(prompt: Prompt) -> Text:
+    """What being on a key in an environment's overview means for a prompt or swarm.
+
+    One with no blank for what the key is about is told nothing of it, which is said.
+    """
+    said = Text()
+    blanks = {blank.name for blank in prompt.blanks}
+    for name in prompt.keys:
+        key, about = KEYED[name]
+        said.append(" On ").append(key, style="bold").append(" in an environment's overview, ")
+        told = "with" if name in blanks else "but not told"
+        said.append(f"{told} its pull request's {about}")
+        said.append(" in " if name in blanks else " until it has a ")
+        said.append(f"{{{{{name}}}}}", style=render.ACCENT)
+        said.append("." if name in blanks else " blank.")
     return said
 
 
@@ -125,7 +161,8 @@ class _Write(ModalScreen[Prompt | None]):
     """What writing a prompt and writing a swarm have in common.
 
     Where it's kept, what it says of itself, where it's sent, what runs it and at what
-    effort, over whatever it asks. Gives back what was saved, or None if you left without saving.
+    effort, and which key it's on, over whatever it asks. Gives back what was saved, or None
+    if you left without saving.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -203,6 +240,15 @@ class _Write(ModalScreen[Prompt | None]):
                     id="effort",
                     compact=True,
                 )
+            with Horizontal(classes="row"):
+                yield Label("Hotkey", classes="name")
+                yield Select[str](
+                    [(said, keys) for keys, said in ON_KEYS.items()],
+                    value=", ".join(key for key in prompts.KEYS if key in first.keys) or NO_KEY,
+                    allow_blank=False,
+                    id="keys",
+                    compact=True,
+                )
             with Horizontal(classes="row", id="more"):
                 yield Label("Arguments", classes="name")
                 yield Input(
@@ -259,11 +305,14 @@ class _Write(ModalScreen[Prompt | None]):
             "model": str(self.query_one("#model", Select).value),
             "effort": str(self.query_one("#effort", Select).value),
             "args": self.query_one("#args", Input).value.strip(),
+            "keys": ", ".join(prompts.keys(str(self.query_one("#keys", Select).value))),
         }
 
     def draft(self) -> Draft:
         """It as it stands on the screen. Raises Unusable if what it asks can't be said."""
-        return Draft(**self.settings(), body=self.text(), other=self.first.other)
+        settings = self.settings()
+        keys = prompts.keys(settings.pop("keys"))
+        return Draft(**settings, keys=keys, body=self.text(), other=self.first.other)
 
     @on(Input.Changed)
     @on(TextArea.Changed)
@@ -290,7 +339,12 @@ class _Write(ModalScreen[Prompt | None]):
             return Text()
         if not asked.strip():
             return Text()
-        return described(prompts.parse(asked, name, path), settings=False)
+        return self.reads(prompts.parse(asked, name, path))
+
+    def reads(self, made: Prompt) -> Text:
+        """What oo makes of it, and of the key that's chosen for it."""
+        keys = prompts.keys(self.settings()["keys"])
+        return described(made, settings=False).append_text(keyed(replace(made, keys=keys)))
 
     @on(Input.Submitted)
     def _next(self) -> None:
@@ -573,8 +627,7 @@ class SwarmScreen(_Write):
             )
         except Unusable:
             return Text()
-        made = replace(prompts.parse(asked, name, path), model=model, effort=effort)
-        return described(made, settings=False)
+        return self.reads(replace(prompts.parse(asked, name, path), model=model, effort=effort))
 
     def stands(self) -> Any:
         texts = [self.query_one(f"#{each}", TextArea).text for each in ("job", "then")]

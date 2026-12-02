@@ -7,7 +7,7 @@ from conftest import raw_env
 
 from oo import prompts
 from oo.envs import Env
-from oo.github import BranchStatus, PullRequest
+from oo.github import BranchStatus, Check, Detail, PullRequest, Remark
 
 
 def parse(text: str, name: str = "review", suffix: str = ".md") -> prompts.Prompt:
@@ -100,8 +100,53 @@ def test_about_fills_in_what_oo_knows():
         "env": "feat",
         "pr": "#12",
         "pr_url": "https://github.com/acme/widgets/pull/12",
+        "threads": "",
+        "checks": "",
     }
     assert prompts.about(env, None)["pr"] == ""
+
+
+def test_about_fills_in_a_pull_requests_threads_and_checks_once_its_details_have_them():
+    env = Env.from_json(raw_env("1", "sam/feat", name="feat"))
+    url = "https://github.com/acme/widgets/pull/12"
+    detail = Detail(
+        12,
+        url,
+        "open",
+        checks=(Check("bk/web", "failed", "https://bk.example/1"), Check("lint", "failed")),
+        threads=(
+            Remark("thread", "alex", "Why not reuse?\nSee b.py.", where="src/a.py:12"),
+            Remark("thread", "kim", "Done.", where="b.py:2", resolved=True),
+            Remark("thread", "lee", "Overall, fine."),
+        ),
+    )
+    known = prompts.about(env, None, detail)
+    assert known["threads"] == (
+        "- src/a.py:12 (alex):\n  Why not reuse?\n  See b.py.\n\n- general (lee):\n  Overall, fine."
+    )
+    assert known["checks"] == "- bk/web: https://bk.example/1\n- lint"
+    # The pull request is the one its details read, where the list hasn't one to go by.
+    assert (known["pr"], known["pr_url"]) == ("#12", url)
+    # One that's merged or closed has nothing left to do about either.
+    merged = prompts.about(env, None, Detail(12, url, "merged", checks=detail.checks))
+    assert (merged["checks"], merged["threads"], merged["pr"]) == ("", "", "")
+    assert set(prompts.KEYS) < set(prompts.KNOWN)
+
+
+def test_a_file_can_say_which_keys_its_on():
+    assert parse("Go.").keys == ()
+    assert parse("---\nkeys: threads\n---\nGo.").keys == ("threads",)
+    # In their own order, whatever order and case they're written in, and nothing else.
+    assert parse("---\nkeys: Checks, threads, merge\n---\nGo.").keys == ("threads", "checks")
+    found = [parse(f"---\nkeys: {keys}\n---\nGo.", name) for name, keys in
+             (("a", "threads"), ("b", "checks"), ("c", "checks threads"), ("d", ""))]  # fmt: skip
+    assert [p.name for p in prompts.on_key(prompts.THREADS, found)] == ["a", "c"]
+    assert [p.name for p in prompts.on_key(prompts.CHECKS, found)] == ["b", "c"]
+    # It's kept in the file, after the rest of what oo reads.
+    draft = prompts.Draft(name="fix", send="run", keys=("checks", "threads"), body="Go.")
+    assert draft.text == "---\nsend: run\nkeys: threads, checks\n---\nGo.\n"
+    assert parse(draft.text).keys == ("threads", "checks")
+    assert "keys" not in prompts.Draft(name="fix", body="Go.").text
 
 
 TASK = """\
@@ -294,14 +339,20 @@ def test_an_agent_can_say_what_runs_it_and_keeps_that_whatever_runs_the_swarm():
     assert "brackets" not in parse(TASK).run({"branch": "b"}).orchestration
 
 
-def test_the_starters_are_two_prompts_and_a_swarm_that_say_where_theyre_sent(tmp_path):
+def test_the_starters_are_prompts_and_a_swarm_that_say_where_theyre_sent(tmp_path):
     for draft in prompts.starters():
         prompts.save(draft, tmp_path)
     found = prompts.library(tmp_path)
     assert [(p.name, p.count) for p in found] == [
-        ("review-pr", 1), ("self-review", 3), ("whats-changed", 1),
+        ("address-threads", 1), ("fix-checks", 1), ("review-pr", 1), ("self-review", 3),
+        ("whats-changed", 1),
     ]  # fmt: skip
     assert all(p.send and p.model and p.effort for p in found)
+    # Two of them are on the keys in an environment's overview, each with the blank for it.
+    assert [(p.name, p.keys) for p in found if p.keys] == [
+        ("address-threads", ("threads",)), ("fix-checks", ("checks",)),
+    ]  # fmt: skip
+    assert all(key in [blank.name for blank in p.blanks] for p in found for key in p.keys)
 
 
 def written(root: Path, name: str) -> str:

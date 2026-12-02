@@ -493,12 +493,15 @@ something of you, and is its overview:
 While you're looking at an environment's details, oo asks again about all of it every
 minute, and every 30 seconds while its pull request is in the merge queue.
 
-Three more keys in the overview deal with its pull request's loose ends:
+Three more keys in the overview deal with its pull request's loose ends. The first two use
+prompts from [your library](#the-library), and do nothing until you've put one on them: until
+then they aren't named along the bottom or listed by `?`. With one prompt on a key, the key
+uses it. With several, it asks which. See [on a key](#on-a-key).
 
 | Key | |
 | --- | --- |
-| `a` | Have Claude Code address the unresolved review threads, in a new session in the environment: each one's file, line and what was said go in the prompt |
-| `f` | Have Claude Code fix the failed checks, starting from their names and links |
+| `a` | Have Claude Code address the unresolved review threads, with a prompt you've put on `a` |
+| `f` | Have Claude Code fix the failed checks, with a prompt you've put on `f` |
 | `i` | Choose review threads to ignore. An ignored thread isn't counted, listed as unresolved or handed to Claude, here or in the list, until someone says more in it. It's for the ones that want no answer and shouldn't be resolved either. A bot's thread that oo set aside itself is there too, marked `set aside`: stop ignoring it to bring it back. |
 
 `a` and `f` tell Claude not to push, and to say what it did. oo itself only reads pull
@@ -615,6 +618,11 @@ environment:
 | `{{repo}}` | Its repository's name |
 | `{{env}}` | Its Ona name, or else its branch |
 | `{{pr}}`, `{{pr_url}}` | Its pull request, like `#1234`, and the link to it |
+| `{{threads}}` | Its pull request's unresolved review threads: where each is, who started it and what they said |
+| `{{checks}}` | Its pull request's failed checks: each one's name and its link |
+
+The last two run to many lines, so they aren't fields to type in: oo fills them in from what
+an environment's details have read of its pull request, and says so when it knows of none.
 
 #### Swarms
 
@@ -659,6 +667,21 @@ something of its agents' answers, and for every agent that hasn't its own. You c
 both for the once when you use it, which leaves an agent with its own as it is. Sent to one
 Claude Code session, a swarm asks that session to start each such agent as a subagent on its
 model and at its effort.
+
+#### On a key
+
+A prompt or a swarm can also be on a key in an environment's overview. **Hotkey**, when you
+write it, is none, `a`, `f` or both:
+
+- **`a`** is for its pull request's unresolved review threads. Put `{{threads}}` where the
+  prompt should say what they are.
+- **`f`** is for its pull request's failed checks. Put `{{checks}}` where it should list them.
+
+Pressing the key uses the prompt as it would be used from the library, with its blanks
+filled in from the environment, and sends it where it says it's sent. You're only asked
+anything if it has a blank oo can't fill in. With several on one key, you choose between
+them first. A key with nothing on it does nothing, and oo has no prompt of its own for
+either: the few to start from include one for each.
 
 Arguments for Claude Code are out of the way until you want them: `ctrl+o` brings them out
 when you're writing, for anything else you'd add to `claude`, like `--permission-mode plan`.
@@ -710,7 +733,8 @@ them. Without a `title`, a file is called by its first `# heading`, or else by i
 `send` is `background`, `run`, `desktop` or `copy`: without it a swarm goes to the background
 and a prompt to a Claude Code session. `model` is `fable`, `opus`, `sonnet` or `haiku`,
 `effort` is `low`, `medium`, `high`, `xhigh` or `max`, and `args` is anything more for Claude
-Code.
+Code. `keys` puts it [on a key](#on-a-key) in an environment's overview: `threads` for `a`,
+`checks` for `f`, or `threads, checks` for both.
 
 A file with `## agent:` headings is a swarm:
 

@@ -4,7 +4,7 @@ from datetime import UTC, datetime, timedelta
 
 from rich.console import Console
 
-from oo import render
+from oo import prompts, render
 from oo.github import Check, Checks, Detail, PullRequest, Remark, Reviews
 from oo.tui import pr
 
@@ -141,14 +141,15 @@ def test_an_ignored_thread_is_neither_unresolved_nor_handed_to_claude():
         )
     )
     assert [thread.id for thread in found.unresolved] == ["T1"]
-    assert "FYI" not in pr.address(found) and "1 unresolved review thread" in pr.address(found)
+    assert prompts.threads(found) == "- a.py:1 (alex):\n  Why not reuse?"
 
 
 def test_checks_in_the_merge_queue_arent_yours_to_fix():
-    failed = (Check("bk", "failed", "https://buildkite.com/b/1"),)
-    assert "- bk: https://buildkite.com/b/1" in pr.fix(detail(checks=failed))
-    assert pr.fix(detail(queued=2, queue=9, checks=failed)) == ""
-    assert pr.fix(detail(checks=(Check("unit", "passed"),))) == ""
+    failed = (Check("bk", "failed", "https://buildkite.com/b/1"), Check("unit", "passed"))
+    assert prompts.checks(detail(checks=failed)) == "- bk: https://buildkite.com/b/1"
+    assert detail(queued=2, queue=9, checks=failed).failed == ()
+    assert prompts.checks(detail(queued=2, queue=9, checks=failed)) == ""
+    assert prompts.checks(detail(checks=(Check("unit", "passed"),))) == ""
 
 
 def test_the_number_is_blue_while_github_is_to_merge_it_itself():

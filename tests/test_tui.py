@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from types import SimpleNamespace
 from urllib.parse import parse_qs, urlsplit
 
@@ -66,7 +67,7 @@ from oo.tui.asking import describe
 from oo.tui.details import DetailsScreen
 from oo.tui.help import HelpScreen
 from oo.tui.kept import KeptTab
-from oo.tui.library import FillScreen, LibraryScreen
+from oo.tui.library import FillScreen, LibraryScreen, PickScreen
 from oo.tui.modals import (
     ConfirmScreen,
     GitHubScreen,
@@ -808,7 +809,7 @@ def test_an_environments_overview_lists_its_pull_requests_unresolved_threads(wor
         ]
         said = " ".join(thread_rows(screen))
         assert "Done." not in said and "see b.py" not in said
-        assert "↑↓ threads  ·  enter expand  ·  a have Claude address threads" in keys(screen)
+        assert "↑↓ threads  ·  enter expand  ·  " in keys(screen)
         # Enter opens the one the cursor is on, to all that was said in it, and closes it again.
         listed = screen.query_one(Threads)
         await pilot.press("enter")
@@ -1121,16 +1122,52 @@ def test_an_environments_details_keep_themselves_up_to_date(world, monkeypatch):
     drive(scenario)
 
 
-def test_a_pull_requests_loose_ends_can_be_handed_to_claude(world):
-    world.pull = github.Detail(
-        7,
-        PR_URL,
-        "open",
-        checks=(github.Check("buildkite/web", "failed", "https://buildkite.com/b/1"),),
-        threads=(
-            github.Remark("thread", "alex", "Why not reuse?\nSee b.py.", where="src/a.py:12"),
-            github.Remark("thread", "kim", "Done.", where="b.py:2", resolved=True),
-        ),
+# A pull request with something to do about it: a failed check, and a thread left open.
+LOOSE_ENDS = github.Detail(
+    7,
+    PR_URL,
+    "open",
+    checks=(github.Check("buildkite/web", "failed", "https://buildkite.com/b/1"),),
+    threads=(
+        github.Remark("thread", "alex", "Why not reuse?\nSee b.py.", where="src/a.py:12"),
+        github.Remark("thread", "kim", "Done.", where="b.py:2", resolved=True),
+    ),
+)
+THREADS_AS_ASKED = "- src/a.py:12 (alex):\n  Why not reuse?\n  See b.py."
+CHECKS_AS_ASKED = "- buildkite/web: https://buildkite.com/b/1"
+
+
+def kept_in_library(tmp_path: Path, **files: str) -> None:
+    """Put prompts in your library: each one's file by its name, and what the file says."""
+    folder = tmp_path / "prompts"
+    folder.mkdir(exist_ok=True)
+    for name, text in files.items():
+        (folder / f"{name}.md").write_text(text)
+
+
+def on_key(key: str, title: str, asks: str, send: str = "run") -> str:
+    """A prompt's file that's on a key in an environment's overview."""
+    return f"---\ntitle: {title}\nsend: {send}\nkeys: {key}\n---\n{asks}"
+
+
+async def key_help_for(pilot: Pilot) -> set[str]:
+    """Every key that ? lists where you are."""
+    await pilot.press("question_mark")
+    await pilot.pause()
+    listing = pilot.app.screen
+    assert isinstance(listing, HelpScreen)
+    listed = {key for _, keys in listing.sections for key, _ in keys}
+    await pilot.press("escape")
+    await pilot.pause()
+    return listed
+
+
+def test_a_pull_requests_loose_ends_can_be_handed_to_the_prompts_on_their_keys(world, tmp_path):
+    world.pull = LOOSE_ENDS
+    kept_in_library(
+        tmp_path,
+        address=on_key("threads", "Address threads", "See to these on {{pr}}:\n\n{{threads}}"),
+        fix=on_key("checks", "Fix checks", "These failed on {{branch}}:\n\n{{checks}}"),
     )
 
     async def scenario(pilot: Pilot) -> None:
@@ -1140,29 +1177,196 @@ def test_a_pull_requests_loose_ends_can_be_handed_to_claude(world):
         # The keys for it are along the bottom, and nowhere in the page itself.
         assert "a have Claude address threads  ·  f have Claude fix checks" in keys(screen)
         assert "Claude" not in " ".join(thread_rows(screen))
+        assert {"a", "f"} <= await key_help_for(pilot)
+        # With one prompt on a key, the key uses it: filled in, and sent where it says.
         await pilot.press("a")
         threads = await kept_tab(pilot, screen, "oo-1")
-        assert threads.heading == "Threads on #7"
-        assert threads.prompt.startswith(
-            "Pull request #7 (" + PR_URL + ") has 1 unresolved review thread."
-        )
-        assert "- src/a.py:12 (alex):\n  Why not reuse?\n  See b.py." in threads.prompt
-        assert "Done." not in threads.prompt and "Don't push" in threads.prompt
+        assert threads.heading == "Address threads"
+        assert threads.prompt == f"See to these on #7:\n\n{THREADS_AS_ASKED}"
+        assert "Done." not in threads.prompt
         await pilot.press("ctrl+backslash", "left_square_bracket", "f")
         checks = await kept_tab(pilot, screen, "oo-2")
-        assert checks.heading == "Checks on #7"
-        assert "- buildkite/web: https://buildkite.com/b/1" in checks.prompt
+        assert checks.heading == "Fix checks"
+        assert checks.prompt == f"These failed on sam/busy:\n\n{CHECKS_AS_ASKED}"
 
     drive(scenario)
 
 
-def test_theres_nothing_to_hand_on_from_a_tidy_pull_request(world):
+def test_the_keys_for_loose_ends_are_nothing_until_a_prompt_is_on_them(world, tmp_path):
+    world.pull = LOOSE_ENDS
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.pause()
+        # Nothing in your library is on either key, so neither is named, listed or of any use.
+        assert "have Claude" not in keys(screen)
+        assert not {"a", "f"} & await key_help_for(pilot)
+        await pilot.press("a", "f")
+        await pilot.pause()
+        assert not screen.kept and pilot.app.screen is screen
+        # Writing a prompt, you say whether it's on one, and what that means is spelled out.
+        library = await open_library(pilot)
+        write = await writing(pilot, "ctrl+n")
+        await pilot.press(*"address")
+        area(write, "text").text = "See to these."
+        write.query_one("#send", Select).value = "run"
+        hotkey = write.query_one("#keys", Select)
+        assert hotkey.value == "none"
+        await pilot.pause()
+        assert "overview" not in shown(write.query_one("#reads", Static))
+        hotkey.value = "threads"
+        await pilot.pause()
+        reads = shown(write.query_one("#reads", Static))
+        assert "On a in an environment's overview, but not told its pull request's" in reads
+        assert "unresolved review threads until it has a {{threads}} blank." in reads
+        area(write, "text").text = "See to these:\n\n{{threads}}"
+        await pilot.pause()
+        reads = shown(write.query_one("#reads", Static))
+        assert "oo fills in threads from the environment." in reads
+        assert "with its pull request's unresolved review threads in {{threads}}." in reads
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert pilot.app.screen is library
+        assert (tmp_path / "prompts" / "address.md").read_text() == (
+            "---\nsend: run\nmodel: opus\neffort: high\nkeys: threads\n---\n"
+            "See to these:\n\n{{threads}}\n"
+        )
+        assert "On a in an environment's overview" in shown(library.query_one("#facts", Static))
+        # Changing it shows the key it's on, which is there to take it off again.
+        write = await writing(pilot, "ctrl+e")
+        assert write.query_one("#keys", Select).value == "threads"
+        await pilot.press("escape", "escape")
+        await until(pilot, lambda: pilot.app.screen is screen, "its details")
+        await pilot.pause()
+        # Now that key is there, and the other still isn't.
+        assert "a have Claude address threads" in keys(screen) and "fix checks" not in keys(screen)
+        listed = await key_help_for(pilot)
+        assert "a" in listed and "f" not in listed
+        await pilot.press("f")
+        await pilot.pause()
+        assert not screen.kept
+        await pilot.press("a")
+        threads = await kept_tab(pilot, screen, "oo-1")
+        assert threads.prompt == f"See to these:\n\n{THREADS_AS_ASKED}"
+
+    drive(scenario)
+
+
+def test_several_prompts_on_one_key_are_yours_to_choose_between(world, tmp_path, monkeypatch):
+    world.pull = LOOSE_ENDS
+    kept_in_library(
+        tmp_path,
+        address=on_key("threads", "Address threads", "See to:\n\n{{threads}}"),
+        both=on_key("checks, threads", "Get it merged", "Sort out {{pr}}:\n\n{{threads}}"),
+        explain=on_key("threads", "Explain threads", "Explain:\n\n{{threads}}", send="copy"),
+        fix=on_key("checks", "Fix checks", "Fix:\n\n{{checks}}"),
+    )
+
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.pause()
+        assert "a have Claude address threads  ·  f have Claude fix checks" in keys(screen)
+        await pilot.press("a")
+        await pilot.pause()
+        pick = pilot.app.screen
+        assert isinstance(pick, PickScreen)
+        assert shown(pick.query_one(".title", Label)) == "Address the threads on #7 with"
+        offered = pick.query_one(OptionList)
+        said = [str(offered.get_option_at_index(i).prompt) for i in range(offered.option_count)]
+        assert said == ["Address threads", "Get it merged", "Explain threads"]
+        # Escape uses none of them.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert pilot.app.screen is screen and not screen.kept and not copied
+        # The one you choose is sent where it says it goes, as it would be from the library.
+        await pilot.press("a", "down", "down", "enter")
+        await settle(pilot)
+        assert copied == [f"Explain:\n\n{THREADS_AS_ASKED}"] and not screen.kept
+        await pilot.press("f")
+        await pilot.pause()
+        pick = pilot.app.screen
+        assert isinstance(pick, PickScreen)
+        assert shown(pick.query_one(".title", Label)) == "Fix the checks on #7 with"
+        await pilot.press("down", "enter")
+        fixing = await kept_tab(pilot, screen, "oo-1")
+        assert (fixing.heading, fixing.prompt) == ("Fix checks", f"Fix:\n\n{CHECKS_AS_ASKED}")
+
+    drive(scenario)
+
+
+def test_a_prompt_on_a_key_with_a_blank_oo_cant_fill_in_asks_you_for_it(world, tmp_path):
+    world.pull = LOOSE_ENDS
+    kept_in_library(
+        tmp_path,
+        fix=on_key("checks", "Fix checks", "Fix these, minding {{what}}:\n\n{{checks}}"),
+        look=on_key("threads", "Look", "Read {{threads}} and {{checks}} for {{who=me}}."),
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
+        await pilot.press("f")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        # Its checks are filled in for you, and aren't a field: only what's yours to say is.
+        names = [shown(name) for name in fill.query(".row .name").results(Label)]
+        assert names[0] == "what" and "checks" not in names
+        assert CHECKS_AS_ASKED in shown(fill.query_one("#body", Static))
+        assert not fill.query("#empty")
+        await pilot.press(*"speed")
+        fill.query_one("#run", Button).press()
+        fixing = await kept_tab(pilot, screen, "oo-1")
+        assert fixing.prompt == f"Fix these, minding speed:\n\n{CHECKS_AS_ASKED}"
+        # One whose blanks all start as something is used as it stands.
+        await pilot.press("ctrl+backslash", "left_square_bracket", "a")
+        looking = await kept_tab(pilot, screen, "oo-2")
+        assert looking.prompt == f"Read {THREADS_AS_ASKED} and {CHECKS_AS_ASKED} for me."
+
+    drive(scenario)
+
+
+def test_threads_and_checks_are_left_empty_where_oo_knows_of_none(library, tmp_path):
+    kept_in_library(tmp_path, address="See to {{threads}} on {{branch}}, and {{checks}}.")
+
+    async def scenario(pilot: Pilot) -> None:
+        # From the list, nobody has read the pull request's threads or its checks.
+        await open_library(pilot)
+        await pilot.press(*"address", "enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        assert [f.value for f in fill.query(".blank").results(Input)] == ["sam/busy"]
+        assert shown(fill.query_one("#empty", Static)) == (
+            "{{threads}} is left empty: oo knows of no unresolved review threads here. "
+            "{{checks}} is left empty: oo knows of no failed checks here."
+        )
+        fill.query_one("#copy", Button).press()
+        await settle(pilot)
+        assert library == ["See to  on sam/busy, and ."]
+
+    drive(scenario)
+
+
+def test_theres_nothing_to_hand_on_from_a_tidy_pull_request(world, tmp_path):
+    kept_in_library(
+        tmp_path,
+        address=on_key("threads", "Address threads", "See to {{threads}}"),
+        fix=on_key("checks", "Fix checks", "Fix {{checks}}"),
+    )
+
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
         await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
         await pilot.press("a", "f", "enter", "down")
         await pilot.pause()
         assert not screen.kept and thread_rows(screen) == []
+        assert pilot.app.screen is screen
         assert not screen.query_one("#threads-title").display
         assert "have Claude" not in keys(screen) and "threads" not in keys(screen)
 
@@ -1644,6 +1848,12 @@ def test_the_keys_say_what_each_does_and_not_whether_it_asks_first():
     assert dict(group[1][1])["n"] == "Create an environment, with this group chosen"
     asking = key_help.details(key_help.PERMISSION)
     assert [key for key, _ in asking[0][1]] == ["y", "a", "n"]
+    # The overview's keys for a pull request's loose ends are only there with something on them.
+    overview = key_help.details(key_help.OVERVIEW)
+    assert [key for key, _ in overview[0][1]] == ["↑ ↓", "Enter", "i", "r", "u"]
+    both = key_help.details(key_help.OVERVIEW, keys=("checks", "threads"))
+    assert [key for key, _ in both[0][1]] == ["↑ ↓", "Enter", "a", "f", "i", "r", "u"]
+    assert [key for key, _ in key_help.details(key_help.OVERVIEW, keys=["checks"])[0][1]][2] == "f"
 
 
 async def asked(pilot: Pilot, key: str) -> ConfirmScreen:
@@ -2574,9 +2784,11 @@ def test_an_empty_library_offers_to_start_one(world, tmp_path):
         await pilot.pause()
         assert not screen.query_one("#none").display
         assert headings(screen) == ["Prompts", "Swarms"]
-        assert titles(screen) == ["review-pr", "whats-changed", "self-review"]
+        assert titles(screen) == [
+            "address-threads", "fix-checks", "review-pr", "whats-changed", "self-review",
+        ]  # fmt: skip
         assert screen.focused is screen.query_one("#filter")
-        assert len(list((tmp_path / "prompts").glob("*.md"))) == 3
+        assert len(list((tmp_path / "prompts").glob("*.md"))) == 5
         await pilot.press("escape")
 
     drive(scenario)

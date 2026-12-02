@@ -10,7 +10,7 @@ from rich.padding import Padding
 from rich.text import Text
 
 from .. import render
-from ..github import STALE, Detail, PullRequest, Remark
+from ..github import STALE, PullRequest, Remark
 from . import links
 
 # How many lines of what started a thread to show before it's opened, and how long each can be.
@@ -163,44 +163,3 @@ def thread(remark: Remark, now: datetime, full: bool = False) -> RenderableType:
         more = f"and {unread} more repl{'y' if unread == 1 else 'ies'}, on GitHub"
         parts += [Text(""), Padding(Text(more, style=render.FAINT), REPLY)]
     return Group(*parts)
-
-
-def address(detail: Detail) -> str:
-    """A prompt asking Claude to deal with the unresolved review threads, if there are any.
-
-    The ones you've ignored are left out of it.
-    """
-    threads = detail.unresolved
-    if not threads:
-        return ""
-    listed = "\n\n".join(
-        f"- {thread.where or 'general'} ({thread.author}):\n  "
-        + thread.body.strip().replace("\n", "\n  ")
-        for thread in threads
-    )
-    return (
-        f"Pull request #{detail.number} ({detail.url}) has {len(threads)} unresolved review "
-        f"thread{'' if len(threads) == 1 else 's'}. For each one, make the change it asks "
-        "for, or tell me why you wouldn't. Read the code around each before changing it. "
-        "Don't push, and don't reply on GitHub: tell me what you did for each, so that I "
-        f"can.\n\n{listed}"
-    )
-
-
-def fix(detail: Detail) -> str:
-    """A prompt asking Claude to get the failing checks passing.
-
-    Nothing if none have failed, or if it's in the merge queue, where they aren't yours to fix.
-    """
-    failed = [check for check in detail.checks if check.state == "failed"]
-    if not failed or detail.queued is not None:
-        return ""
-    listed = "\n".join(
-        f"- {check.name}" + (f": {check.url}" if check.url else "") for check in failed
-    )
-    return (
-        f"These checks failed on pull request #{detail.number} ({detail.url}):\n\n{listed}\n\n"
-        "Find out why each failed, from its logs, with gh or bk as it calls for. Fix what's "
-        "wrong in the code, and run what you can here to check. Don't push: tell me what you "
-        "found and what you changed."
-    )

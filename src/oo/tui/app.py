@@ -1660,14 +1660,17 @@ class FleetScreen(Screen[None]):
 
     def open_library(self, env: Env | None) -> None:
         """Pick something from the library, to use on `env` if there is one."""
-        about = prompts.about(env, self._status(env)) if env else {}
+        # Its details know its pull request's threads and checks, once they've been open.
+        details = self.oo.details.get(env.id) if env else None
+        pull = details.pull if details else None
+        about = prompts.about(env, self._status(env), pull) if env else {}
         where = render.names([env]) if env else ""
         self.app.push_screen(
             LibraryScreen(prompts.library(), prompts.folder(), about, where),
-            partial(self._use, env),
+            partial(self.use, env),
         )
 
-    def _use(self, env: Env | None, chosen: Chosen | None) -> None:
+    def use(self, env: Env | None, chosen: Chosen | None) -> None:
         """Send a filled-in prompt or swarm where the library said to."""
         if chosen is None:
             return
@@ -1840,7 +1843,7 @@ class OoApp(App[None]):
     .write #agent { width: 1fr; height: 100%; padding-left: 1; border-left: solid $panel; }
     .write #agent TextArea { margin-top: 0; border-top: none; }
     .write #then { height: 4; }
-    .write #reads { height: auto; max-height: 4; margin-top: 1; }
+    .write #reads { height: auto; max-height: 5; margin-top: 1; }
     FillScreen #model, FillScreen #effort { width: 16; }
     /* What's typed for a blank is in a well, so it can't be taken for more of its name. */
     FillScreen .row Input, FillScreen Select > SelectCurrent { background: $panel; padding: 0 1; }

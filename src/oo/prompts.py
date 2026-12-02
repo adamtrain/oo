@@ -16,7 +16,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .envs import Env
-from .github import BranchStatus
+from .github import BranchStatus, Detail
 
 PROMPTS_VAR = "OO_PROMPTS"
 SUFFIXES = (".md", ".txt")
@@ -50,10 +50,15 @@ MODEL = "opus"
 # unless a file says otherwise. Every model takes every one of them.
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 EFFORT = "high"
+# The keys in an environment's overview that something in your library can be on: `a`, for
+# its pull request's unresolved review threads, and `f`, for its failed checks. A key does
+# nothing until something is on it. Each is also a blank, which oo fills in with them.
+THREADS, CHECKS = "threads", "checks"
+KEYS = (THREADS, CHECKS)
 # The blanks oo can fill in by itself, from the environment something is used on.
-KNOWN = ("branch", "repo", "env", "pr", "pr_url")
+KNOWN = ("branch", "repo", "env", "pr", "pr_url", *KEYS)
 # What oo reads from the lines a file can open with. Any others are kept as they're written.
-SETTINGS = ("title", "description", "send", "model", "effort", "args")
+SETTINGS = ("title", "description", "send", "model", "effort", "args", "keys")
 
 
 class Unusable(ValueError):
@@ -69,6 +74,12 @@ def on(model: str, level: str) -> str:
     """What something runs on, in words, like `on Sonnet at low effort`. Either can be left out."""
     said = [f"on {model.title()}"] if model else []
     return " ".join([*said, *([f"at {effort(level)} effort"] if level else [])])
+
+
+def keys(text: str) -> tuple[str, ...]:
+    """Which of KEYS a file's `keys:` line names, like `threads, checks`, in their order."""
+    named = set(re.split(r"[\s,]+", text.lower()))
+    return tuple(key for key in KEYS if key in named)
 
 
 def arguments(text: str) -> tuple[str, ...]:
@@ -201,6 +212,7 @@ class Prompt:
     model: str = ""
     effort: str = ""
     args: str = ""
+    keys: tuple[str, ...] = ()  # which of KEYS it's on, in an environment's overview
 
     @property
     def count(self) -> int:
@@ -315,6 +327,7 @@ def parse(text: str, name: str, path: Path) -> Prompt:
         model=model if (model := settings.get("model", "").lower()) in MODELS else "",
         effort=level if (level := settings.get("effort", "").lower()) in EFFORTS else "",
         args=settings.get("args", ""),
+        keys=keys(settings.get("keys", "")),
     )
 
 
@@ -372,6 +385,11 @@ def library(root: Path | None = None) -> list[Prompt]:
     return sorted(found, key=lambda p: p.name.lower())
 
 
+def on_key(key: str, found: Iterable[Prompt]) -> list[Prompt]:
+    """The prompts and swarms among `found` that are on `key`, one of KEYS."""
+    return [prompt for prompt in found if key in prompt.keys]
+
+
 @dataclass(frozen=True, slots=True)
 class Draft:
     """A prompt or swarm as it's written: where it's kept, what it says of itself, and its text.
@@ -387,6 +405,7 @@ class Draft:
     model: str = ""
     effort: str = ""
     args: str = ""
+    keys: tuple[str, ...] = ()
     body: str = ""
     other: tuple[str, ...] = ()  # the opening lines oo doesn't read, kept as they were written
 
@@ -407,6 +426,7 @@ class Draft:
             model=prompt.model,
             effort=prompt.effort,
             args=prompt.args,
+            keys=prompt.keys,
             body=prompt.body,
             other=tuple(line for line in lines if _setting(line)[0] not in SETTINGS),
         )
@@ -418,6 +438,7 @@ class Draft:
         said |= {"send": self.send if self.send in SENDS else ""}
         said |= {"model": self.model if self.model in MODELS else ""}
         said |= {"effort": self.effort if self.effort in EFFORTS else "", "args": self.args}
+        said |= {"keys": ", ".join(key for key in KEYS if key in self.keys)}
         lines = [f"{key}: {' '.join(said[key].split())}" for key in said if said[key].strip()]
         lines += self.other
         body = self.body.strip()
@@ -456,7 +477,10 @@ def swarm(task: str, agents: Iterable[Agent], then: str = "") -> str:
 
 
 def starters() -> list[Draft]:
-    """A few prompts and a swarm to start a library from, and to see how they're made."""
+    """A few prompts and a swarm to start a library from, and to see how they're made.
+
+    The last two are on the keys in an environment's overview, which do nothing without.
+    """
     review = swarm(
         "You're reviewing the changes on {{branch}} against main. Don't change anything.",
         [
@@ -494,6 +518,32 @@ def starters() -> list[Draft]:
             model=MODEL,
             effort=EFFORT,
             body=review,
+        ),
+        Draft(
+            name="address-threads",
+            title="Address review threads",
+            description="on a, in an environment's overview",
+            send=RUN,
+            model=MODEL,
+            effort=EFFORT,
+            keys=(THREADS,),
+            body="Pull request {{pr}} ({{pr_url}}) has these unresolved review threads. For "
+            "each one, make the change it asks for, or tell me why you wouldn't. Read the "
+            "code around each before changing it. Don't push, and don't reply on GitHub: "
+            "tell me what you did for each, so that I can.\n\n{{threads}}",
+        ),
+        Draft(
+            name="fix-checks",
+            title="Fix failed checks",
+            description="on f, in an environment's overview",
+            send=RUN,
+            model=MODEL,
+            effort=EFFORT,
+            keys=(CHECKS,),
+            body="These checks failed on pull request {{pr}} ({{pr_url}}):\n\n{{checks}}\n\n"
+            "Find out why each failed, from its logs, with gh or bk as it calls for. Fix "
+            "what's wrong in the code, and run what you can here to check. Don't push: tell "
+            "me what you found and what you changed.",
         ),
     ]
 
@@ -585,13 +635,37 @@ def spare(name: str, taken: set[str]) -> str:
     return next(each for each in tried if each.lower() not in have) + suffix
 
 
-def about(env: Env, status: BranchStatus | None) -> dict[str, str]:
-    """What oo can fill in by itself for an environment, by the blank's name."""
-    pr = status.pr if status else None
+def about(env: Env, status: BranchStatus | None, detail: Detail | None = None) -> dict[str, str]:
+    """What oo can fill in by itself for an environment, by the blank's name.
+
+    `detail` is what GitHub said of its pull request, if its details have asked. While
+    that's open, its unresolved review threads and its failed checks are filled in from it.
+    """
+    detail = detail if detail and detail.state == "open" else None
+    pr = (status.pr if status else None) or detail
     return {
         "branch": env.branch,
         "repo": env.repo,
         "env": env.name or env.branch or env.id,
         "pr": f"#{pr.number}" if pr else "",
         "pr_url": pr.url if pr else "",
+        THREADS: threads(detail) if detail else "",
+        CHECKS: checks(detail) if detail else "",
     }
+
+
+def threads(detail: Detail) -> str:
+    """A pull request's unresolved review threads, to ask something about: where each is,
+    who started it, and what they said. The ones you've ignored are left out."""
+    return "\n\n".join(
+        f"- {thread.where or 'general'} ({thread.author}):\n  "
+        + thread.body.strip().replace("\n", "\n  ")
+        for thread in detail.unresolved
+    )
+
+
+def checks(detail: Detail) -> str:
+    """A pull request's failed checks, to ask something about: each one's name, and its link."""
+    return "\n".join(
+        f"- {check.name}" + (f": {check.url}" if check.url else "") for check in detail.failed
+    )

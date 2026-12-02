@@ -27,15 +27,16 @@ from textual.css.query import NoMatches
 from textual.screen import Screen
 from textual.widgets import Input, Static, TabbedContent, TabPane, Tabs
 
-from .. import attention, changes, github, judge, render, ssh, store, summary, tmux
+from .. import attention, changes, github, judge, prompts, render, ssh, store, summary, tmux
 from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
-from ..prompts import Run
+from ..prompts import CHECKS, THREADS, Prompt, Run, Unusable
 from . import clipboard, footer, help, links, ops, pr
 from .asking import Permission, Question
 from .help import HelpScreen
 from .kept import KeptTab
+from .library import Chosen, FillScreen, PickScreen
 from .modals import ConfirmScreen, ThreadsScreen
 from .session import ClaudePane
 from .terminal import Terminal
@@ -93,8 +94,9 @@ class DetailsScreen(Screen[None]):
         Binding("d", "delete", show=False),
         Binding("g", "github", show=False),
         Binding("G", "group", show=False),
-        Binding("a", "hand_on('address')", show=False),
-        Binding("f", "hand_on('fix')", show=False),
+        # These two do nothing until something in your library is on them.
+        Binding("a", f"hand_on('{THREADS}')", show=False),
+        Binding("f", f"hand_on('{CHECKS}')", show=False),
         Binding("b", "results", show=False),
         Binding("L", "log", show=False),
         Binding("comma", "settings", show=False),
@@ -125,6 +127,7 @@ class DetailsScreen(Screen[None]):
         self.pull: github.Detail | None = None  # its checks and threads, once GitHub has said
         self._asking_github = False
         self._looked = 0.0  # when it all was last looked at, on the monotonic clock
+        self._library: list[Prompt] = []  # your library, as it was when that was
 
     def compose(self) -> ComposeResult:
         # The page takes no cursor of its own: the arrows are for the threads on it.
@@ -165,8 +168,10 @@ class DetailsScreen(Screen[None]):
         self._keys()
 
     def _look_at_it_all(self, again: bool = False) -> None:
-        """Ask again about its changes and its pull request."""
+        """Ask again about its changes and its pull request, and read your library again."""
         self._looked = time.monotonic()
+        self._library = prompts.library()
+        self._keys()
         self.look(again)
         self.look_at_pull()
 
@@ -228,12 +233,12 @@ class DetailsScreen(Screen[None]):
             shown = [("u", "copy report"), ("x", "close"), *around, ("?", "keys")]
         else:
             found, threads = self._open_pull, self.query_one(Threads)
-            listed = bool(threads.threads)
+            listed, failed = bool(threads.threads), bool(found and found.failed)
             shown = [
                 ("↑↓", "threads") if listed else None,
                 ("enter", "collapse" if threads.opened else "expand") if listed else None,
-                ("a", "have Claude address threads") if listed else None,
-                ("f", "have Claude fix checks") if found and pr.fix(found) else None,
+                ("a", "have Claude address threads") if listed and self._on(THREADS) else None,
+                ("f", "have Claude fix checks") if failed and self._on(CHECKS) else None,
                 self.fleet.github_key(env),
                 ("i", "ignore threads") if found and self._ignorable(found) else None,
                 *around,
@@ -829,7 +834,8 @@ class DetailsScreen(Screen[None]):
         else:
             tab = help.OVERVIEW
         stopped = self.env.phase == "stopped"
-        self.app.push_screen(HelpScreen(help.details(tab, stopped)))
+        keys = [key for key in prompts.KEYS if self._on(key)]
+        self.app.push_screen(HelpScreen(help.details(tab, stopped, keys)))
 
     async def action_close_tab(self) -> None:
         tabs = self.query_one(TabbedContent)
@@ -968,19 +974,47 @@ class DetailsScreen(Screen[None]):
     def action_group(self) -> None:
         self.fleet.group(self.env)
 
-    def action_hand_on(self, what: str) -> None:
-        """Start Claude Code on the pull request's unresolved threads, or its failed checks."""
-        found = self._open_pull
-        if self.query_one(TabbedContent).active != OVERVIEW or found is None:
+    def _on(self, key: str) -> list[Prompt]:
+        """What in your library is on `key`, one of the two that are nothing without."""
+        return prompts.on_key(key, self._library)
+
+    def action_hand_on(self, key: str) -> None:
+        """Use what's on `key` on the pull request's unresolved threads, or its failed checks.
+
+        The key does nothing until something in your library is on it. With several on it,
+        you choose which.
+        """
+        found, theirs = self._open_pull, self._on(key)
+        if self.query_one(TabbedContent).active != OVERVIEW or found is None or not theirs:
             self.app.bell()
             return
-        asked = pr.address(found) if what == "address" else pr.fix(found)
-        if not asked:
-            nothing = "no unresolved threads" if what == "address" else "no failed checks"
+        if not (found.unresolved if key == THREADS else found.failed):
+            nothing = "no unresolved threads" if key == THREADS else "no failed checks"
             self.app.notify(f"#{found.number} has {nothing}.", severity="warning")
             return
-        title = f"{'Threads' if what == 'address' else 'Checks'} on #{found.number}"
-        self.start(Run(title, ((title, asked),)))
+        if len(theirs) == 1:
+            self._hand_on(theirs[0])
+            return
+        what = "Address the threads" if key == THREADS else "Fix the checks"
+        self.app.push_screen(PickScreen(f"{what} on #{found.number} with", theirs), self._hand_on)
+
+    def _hand_on(self, prompt: Prompt | None) -> None:
+        """Send a prompt or swarm where it says it goes, filled in from this environment.
+
+        One with a blank that oo has nothing for is yours to fill in first.
+        """
+        if prompt is None:
+            return
+        about = prompts.about(self.env, self.status, self.pull)
+        use = partial(self.fleet.use, self.env)
+        values = {blank.name: blank.default or about.get(blank.name, "") for blank in prompt.blanks}
+        if not all(values.values()):
+            self.app.push_screen(FillScreen(prompt, about, render.names([self.env])), use)
+            return
+        try:
+            use(Chosen(prompt.run(values), prompt.goes()))
+        except Unusable as e:
+            self.app.notify(f"{prompt.title}: {e}", severity="error", markup=False)
 
     def action_ignore(self) -> None:
         """Choose which of the pull request's unresolved threads to ignore."""

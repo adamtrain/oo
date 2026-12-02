@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from typing import ClassVar
 
 from rich.text import Text
@@ -14,6 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Label, Static
 
 from .. import render
+from ..prompts import CHECKS, KEYS, THREADS
 from . import footer
 
 # A heading, and under it each key with what it does.
@@ -42,22 +43,33 @@ AGENTS = (
     ("x", "Stop it, or close its tab when it's done"),
     ("u", "Copy its answer"),
 )
-# What's in each kind of tab, and the keys for it.
-TABS: dict[str, tuple[Section, ...]] = {
-    OVERVIEW: (
+# The keys in the overview that do nothing until something in your library is on them.
+ON_KEYS = {
+    THREADS: ("a", "Have Claude Code address the unresolved review threads"),
+    CHECKS: ("f", "Have Claude Code fix the failed checks"),
+}
+
+
+def overview(keys: Collection[str] = ()) -> tuple[Section, ...]:
+    """The keys for an environment's overview. `keys` are the ones something is on."""
+    return (
         (
             "The overview",
             (
                 ("↑ ↓", "Move over its pull request's unresolved review threads"),
                 ("Enter", "Expand the thread the cursor is on, or collapse it"),
-                ("a", "Have Claude Code address the unresolved review threads"),
-                ("f", "Have Claude Code fix the failed checks"),
+                *(ON_KEYS[key] for key in KEYS if key in keys),
                 ("i", "Ignore a review thread until more is said in it"),
                 ("r", "Check the changes again, and rewrite the summary"),
                 ("u", "Copy the summary"),
             ),
         ),
-    ),
+    )
+
+
+# What's in each kind of tab, and the keys for it.
+TABS: dict[str, tuple[Section, ...]] = {
+    OVERVIEW: overview(),
     SESSION: (
         (
             "This session",
@@ -120,8 +132,11 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
     return (*under, ("The list", tuple(key for key in rest if key)))
 
 
-def details(tab: str, stopped: bool = False) -> tuple[Section, ...]:
-    """The keys that work in an environment's details, with a `tab` of some kind showing."""
+def details(tab: str, stopped: bool = False, keys: Collection[str] = ()) -> tuple[Section, ...]:
+    """The keys that work in an environment's details, with a `tab` of some kind showing.
+
+    `keys` are the ones in its overview that something in your library is on.
+    """
     around = (
         ("[ ]", "Previous and next tab. So are Shift+Tab and Tab."),
         ("Esc", "Back to the list"),
@@ -129,7 +144,7 @@ def details(tab: str, stopped: bool = False) -> tuple[Section, ...]:
     if tab == QUESTION:
         around = around[:1]  # Esc is the question's own there
     return (
-        *TABS[tab],
+        *(overview(keys) if tab == OVERVIEW else TABS[tab]),
         ("Tabs", around),
         ("This environment", environment(stopped)),
         ("Everything else", ALWAYS),
