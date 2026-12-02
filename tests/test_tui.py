@@ -2603,6 +2603,29 @@ def test_blanks_start_with_what_oo_knows_and_what_you_fill_in_is_copied(library)
     drive(scenario)
 
 
+def test_a_blanks_name_is_on_one_line_however_long_and_apart_from_its_field(library, tmp_path):
+    (tmp_path / "prompts" / "ticket.md").write_text("Implement {{ticket_number}} on {{branch}}.")
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"ticket", "enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        names = list(fill.query(".row .name").results(Label))
+        fields = list(fill.query(".row Input, .row Select").results())
+        assert [shown(name) for name in names] == ["ticket_number", "branch", "Model"]
+        # One column for the names, as wide as the longest and the room after it.
+        assert {name.region.height for name in names} == {1}
+        assert {name.region.width for name in names} == {len("ticket_number") + FillScreen.GAP}
+        assert {name.content_region.width for name in names} == {len("ticket_number")}
+        assert {field.region.x for field in fields} == {names[0].region.right}
+        # And what's typed is in a well, a different shade from the box it's in.
+        assert fields[0].styles.background != fill.query_one(".box").styles.background
+
+    drive(scenario)
+
+
 def test_a_prompt_can_be_typed_into_a_new_session_in_the_claude_app(library, world):
     async def scenario(pilot: Pilot) -> None:
         await open_library(pilot)

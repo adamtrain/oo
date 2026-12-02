@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import ClassVar
 
+from rich.cells import cell_len
 from rich.text import Text
 from textual import on
 from textual.app import ComposeResult
@@ -310,6 +311,8 @@ class FillScreen(ModalScreen[Chosen | None]):
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Back")]
     AUTO_FOCUS = ".blank"
+    # The room between a field's name and the field: the padding after a name, in the CSS.
+    GAP = 2
 
     def __init__(self, prompt: Prompt, about: dict[str, str], where: str = ""):
         super().__init__()
@@ -376,9 +379,25 @@ class FillScreen(ModalScreen[Chosen | None]):
         ]
 
     def on_mount(self) -> None:
+        self._names()
         self._show()
         if not self.prompt.blanks:
             self.query(Button).first().focus()
+
+    def on_resize(self) -> None:
+        self._names()
+
+    def _names(self) -> None:
+        """Give the fields' names one column, wide enough for the longest of them.
+
+        A blank's name is whatever the prompt calls it, so it can be any length. Only one
+        that would take over half the box is left to wrap.
+        """
+        names = list(self.query(".row .name").results(Label))
+        inside = min(self.app.size.width * 95 // 100, 110) - 6
+        longest = max(cell_len(str(name.render())) for name in names) if names else 0
+        for name in names:
+            name.styles.width = max(min(longest + self.GAP, inside // 2), 10)
 
     def filled(self, args: str | None = None, model: str | None = None) -> Run:
         """It with its blanks filled in, for `model` to run with `args`, or with its own."""

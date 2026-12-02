@@ -1840,6 +1840,9 @@ class OoApp(App[None]):
     .write #then { height: 4; }
     .write #reads { height: auto; max-height: 4; margin-top: 1; }
     FillScreen #model { width: 16; }
+    /* What's typed for a blank is in a well, so it can't be taken for more of its name. */
+    FillScreen .row Input, FillScreen Select > SelectCurrent { background: $panel; padding: 0 1; }
+    FillScreen .row .name { padding-right: 2; }
 
     DetailsScreen KeptTab Terminal { height: 1fr; }
     DetailsScreen TabbedContent, DetailsScreen ContentSwitcher { height: 1fr; }
