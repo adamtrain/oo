@@ -80,7 +80,7 @@ from oo.tui.modals import (
 from oo.tui.new import NewScreen
 from oo.tui.results import ResultsScreen
 from oo.tui.session import ClaudePane
-from oo.tui.terminal import Terminal, TerminalScreen, typed
+from oo.tui.terminal import Terminal, TerminalScreen, moused, typed
 from oo.tui.threads import ThreadRow, Threads
 from oo.tui.writing import PromptScreen, SwarmScreen
 
@@ -3807,6 +3807,70 @@ def test_the_wheel_is_passed_to_a_full_screen_program_that_asks_for_the_mouse(wo
         assert "^[[<64;5;3M^[[<65;5;3M" in terminal.text
 
     drive(scenario)
+
+
+def test_clicks_and_drags_are_passed_to_a_program_that_asks_for_the_mouse(world, monkeypatch):
+    on = f"{ESCAPE}[?1000h{ESCAPE}[?1002h{ESCAPE}[?1006h"
+    script = f"printf '{on}'; stty -echo; cat -v"
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        terminal = (await open_ssh(pilot)).terminal
+        await until(pilot, lambda: terminal._vt.mouse and terminal._vt.sgr, "it to ask")
+        await pilot.click(Terminal, offset=(4, 2))
+        await pilot.mouse_down(Terminal, offset=(1, 1))
+        await pilot.hover(Terminal, offset=(6, 3))
+        await pilot.hover(Terminal, offset=(6, 3))  # still in the same place: nothing to say
+        await pilot.mouse_up(Terminal, offset=(6, 3))
+        await pilot.hover(Terminal, offset=(8, 3))  # nothing held, and it didn't ask for that
+        await pilot.click(Terminal, offset=(0, 0), button=3, control=True)
+        terminal.send(chr(10))  # cat reads a line at a time
+        await until(pilot, lambda: "^[[<18;1;1m" in terminal.text, "the program to hear")
+        heard = terminal.text.replace(chr(10), "")
+        click = "^[[<0;5;3M^[[<0;5;3m"
+        drag = "^[[<0;2;2M^[[<32;7;4M^[[<0;7;4m"
+        assert click + drag + "^[[<18;1;1M^[[<18;1;1m" in heard
+
+    drive(scenario)
+
+
+def test_a_program_that_asks_is_told_wherever_the_mouse_moves(world, monkeypatch):
+    on = f"{ESCAPE}[?1003h{ESCAPE}[?1006h"
+    script = f"printf '{on}'; stty -echo; cat -v"
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
+
+    async def scenario(pilot: Pilot) -> None:
+        terminal = (await open_ssh(pilot)).terminal
+        await until(pilot, lambda: terminal._vt.mouse and terminal._vt.sgr, "it to ask")
+        await pilot.hover(Terminal, offset=(8, 3))
+        terminal.send(chr(10))
+        await until(pilot, lambda: "^[[<35;9;4M" in terminal.text, "the program to hear")
+
+    drive(scenario)
+
+
+def test_a_program_that_hasnt_asked_for_the_mouse_isnt_told_of_clicks(world, monkeypatch):
+    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", "stty -echo; cat -v"])
+
+    async def scenario(pilot: Pilot) -> None:
+        terminal = (await open_ssh(pilot)).terminal
+        await until(pilot, lambda: terminal._master is not None, "it to start")
+        await pilot.click(Terminal, offset=(4, 2))
+        terminal.send("x" + chr(10))
+        await until(pilot, lambda: "x" in terminal.text, "the program to hear")
+        assert terminal.text == "x"
+        assert pilot.app.mouse_captured is None
+
+    drive(scenario)
+
+
+def test_what_a_terminal_sends_for_the_mouse():
+    assert moused(0, 5, 3, True) == f"{chr(27)}[<0;5;3M"
+    assert moused(2, 5, 3, True, True) == f"{chr(27)}[<2;5;3m"
+    # The older form, which can't say which button was let go, or reach far across.
+    assert moused(0, 5, 3, False) == f"{chr(27)}[M %#"
+    assert moused(0, 5, 3, False, True) == f"{chr(27)}[M#%#"
+    assert moused(0, 224, 3, False) == ""
 
 
 def test_agents_carry_on_while_youre_elsewhere_and_the_list_says_so(world):

@@ -52,9 +52,15 @@ QUICK = 3
 
 # The modes that switch to the page full-screen programs draw on, and back.
 ALTERNATE = (47, 1047, 1049)
-# The modes by which a program asks to be told about the mouse, and the one that says how.
-MOUSE = (1000, 1002, 1003)
+# The modes by which a program asks to be told about the mouse: of buttons pressed and let go,
+# of where it's dragged to as well, or of wherever it moves. And the one that says how.
+CLICKS, DRAGS, MOVES = 1000, 1002, 1003
+MOUSE = (CLICKS, DRAGS, MOVES)
 SGR_MOUSE = 1006
+# What's added to a button's number for the keys held with it, and for the mouse moving.
+SHIFT, ALT, CTRL, MOVING = 4, 8, 16, 32
+# The number for no button, which is a movement with none held, or the older form's release.
+NO_BUTTON = 3
 # A program putting something on your clipboard, as OSC 52: the text is in base64.
 CLIPBOARD = re.compile(rb"\x1b\]52;[^;\x07\x1b]*;([A-Za-z0-9+/=]*)(?:\x07|\x1b\\)")
 CLIPBOARD_START = b"\x1b]52;"
@@ -174,6 +180,21 @@ def typed(key: str, character: str | None) -> str:
     return alt + letter
 
 
+def moused(code: int, x: int, y: int, sgr: bool, released: bool = False) -> str:
+    """What a terminal sends for the mouse at column `x` of row `y`, both counted from 1.
+
+    `code` is the button, with whatever is added for keys held and for moving. The older form
+    can't say which button was let go, or reach past column 223.
+    """
+    if sgr:
+        return f"\x1b[<{code};{x};{y}{'m' if released else 'M'}"
+    if x > 223 or y > 223:
+        return ""
+    if released:
+        code |= NO_BUTTON
+    return "\x1b[M" + chr(32 + code) + chr(32 + x) + chr(32 + y)
+
+
 def _color(name: str) -> str | None:
     """A pyte colour as Rich takes it: one of the 16 by name, any other as hex, or the default."""
     if name == "default":
@@ -192,8 +213,8 @@ class _Screen(pyte.HistoryScreen):
     def __init__(self, columns: int, lines: int, answer):
         super().__init__(columns, lines, history=HISTORY, ratio=0.5)
         self._answer = answer
-        self.mouse = False  # whether the program wants to hear about the mouse
-        self.sgr = False  # and whether it wants it in the newer, roomier form
+        self.tracking: set[int] = set()  # which of MOUSE the program has asked for
+        self.sgr = False  # and whether it wants to be told in the newer, roomier form
         # What was on the main page, and where the cursor was, while the other one is up.
         self._main: tuple[Any, int, int] | None = None
 
@@ -201,10 +222,15 @@ class _Screen(pyte.HistoryScreen):
         self._answer(data)
 
     def _mouse(self, modes: tuple[int, ...], on: bool) -> None:
-        if any(mode in MOUSE for mode in modes):
-            self.mouse = on
+        asked = {mode for mode in modes if mode in MOUSE}
+        self.tracking = self.tracking | asked if on else self.tracking - asked
         if SGR_MOUSE in modes:
             self.sgr = on
+
+    @property
+    def mouse(self) -> bool:
+        """Whether the program wants to hear about the mouse."""
+        return bool(self.tracking)
 
     @property
     def alternate(self) -> bool:
@@ -267,10 +293,12 @@ class Terminal(Widget, can_focus=True):
     """Runs `command` on a pseudo-terminal, shows its screen, and types what you type into it.
 
     The mouse wheel scrolls back, or is passed to a full-screen program that asks for it, which
-    is how scrolling works inside tmux. Programs aren't told about clicks.
+    is how scrolling works inside tmux. A program that asks is told about clicks and drags too.
     """
 
     DEFAULT_CSS = "Terminal { height: 1fr; width: 1fr; }"
+    # Dragging here is the program's to make something of, not Textual's to select with.
+    ALLOW_SELECT = False
 
     class Finished(Message):
         """The command has ended."""
@@ -304,6 +332,8 @@ class Terminal(Widget, can_focus=True):
         self._child: subprocess.Popen[bytes] | None = None
         self._master: int | None = None
         self._stale = False
+        self._held = 0  # the mouse button the command has been told is down, from 1, if any
+        self._mouse_at = (0, 0)  # where the command was last told the mouse is
 
     def on_mount(self) -> None:
         self.set_interval(1 / 30, self._redraw)
@@ -450,11 +480,7 @@ class Terminal(Widget, can_focus=True):
             if not told:
                 self._vt.prev_page() if up else self._vt.next_page()
         if told:
-            button, x, y = (64 if up else 65), event.x + 1, event.y + 1
-            if sgr:
-                self.send(f"\x1b[<{button};{x};{y}M")
-            elif x < 224 and y < 224:
-                self.send("\x1b[M" + chr(32 + button) + chr(32 + x) + chr(32 + y))
+            self.send(moused(64 if up else 65, event.x + 1, event.y + 1, sgr))
         self.refresh()
 
     def on_mouse_scroll_up(self, event: events.MouseScrollUp) -> None:
@@ -462,6 +488,51 @@ class Terminal(Widget, can_focus=True):
 
     def on_mouse_scroll_down(self, event: events.MouseScrollDown) -> None:
         self._wheel(event, False)
+
+    def _tell(
+        self, event: events.MouseEvent, button: int, *, moving: bool = False, up: bool = False
+    ) -> bool:
+        """Tell the command what the mouse did, if it asked to hear. Returns whether it was told.
+
+        `button` is the one pressed, let go or held, counted from 1, or 0 for none.
+        """
+        with self._vt_lock:
+            tracking, sgr = set(self._vt.tracking), self._vt.sgr
+            # Scrolled back, what's under the mouse isn't what the command has there.
+            scrolled = bool(self._vt.history.bottom) and not self._vt.alternate
+        if self.code is not None or scrolled or not tracking:
+            return False
+        if moving and not tracking & ({DRAGS, MOVES} if button else {MOVES}):
+            return False
+        # A drag can carry on past the edges. The command hears of it as at the edge.
+        x = min(max(int(event.x), 0), max(self.size.width - 1, 0)) + 1
+        y = min(max(int(event.y), 0), max(self.size.height - 1, 0)) + 1
+        if moving and (x, y) == self._mouse_at:
+            return False
+        self._mouse_at = (x, y)
+        code = (button - 1 if button else NO_BUTTON) + (MOVING if moving else 0)
+        code += SHIFT * event.shift + ALT * event.meta + CTRL * event.ctrl
+        self.send(moused(code, x, y, sgr, up))
+        return True
+
+    def on_mouse_down(self, event: events.MouseDown) -> None:
+        if 1 <= event.button <= 3 and self._tell(event, event.button):
+            event.stop()
+            self._held = event.button
+            # So that it hears of the button let go, wherever that happens.
+            self.capture_mouse()
+
+    def on_mouse_move(self, event: events.MouseMove) -> None:
+        # One with a button down that the command wasn't told of isn't a drag to it.
+        if self._held or not event.button:
+            self._tell(event, self._held, moving=True)
+
+    def on_mouse_up(self, event: events.MouseUp) -> None:
+        if self._held:
+            event.stop()
+            self._tell(event, self._held, up=True)
+            self._held = 0
+            self.release_mouse()
 
     def on_unmount(self) -> None:
         self.stop()

@@ -73,11 +73,14 @@ WATCH_EVERY, BEAT_AFTER = 1, 15
 ALIVE = ("-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=3")
 
 # Said once to the server, before any session starts, so that they apply to every one of them.
-# No status line, since oo has its own. The mouse, so that the wheel scrolls back. Copying
-# reaches your clipboard. And no pause after Escape, which Claude Code uses a lot.
+# No status line, since oo has its own. The mouse, so that the wheel scrolls back and what you
+# drag over is copied. A right click is only ever Claude Code's: tmux's own menu for one splits
+# and kills panes, which a session has no use for. Copying reaches your clipboard. And no pause
+# after Escape, which Claude Code uses a lot.
 SETTINGS = (
     "set -g status off",
     "set -g mouse on",
+    "bind -n MouseDown3Pane send -M",
     "set -g set-clipboard on",
     "set -sg escape-time 10",
     "set -g history-limit 50000",

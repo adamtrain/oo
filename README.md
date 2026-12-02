@@ -375,7 +375,8 @@ afterwards, so pull there before pushing more.
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
 and `o` then `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.
 It's `xterm-256color` to what runs in it, and full-screen programs like `vim` get a page of
-their own, so leaving one puts back what was there. Programs can't use the mouse in it.
+their own, so leaving one puts back what was there. A program that asks for the mouse gets
+your clicks and drags.
 
 #### Groups
 
@@ -548,7 +549,8 @@ tool down or interrupt a turn with `Esc`, so a session you leave that way goes o
 it said before, until you next send it something.
 
 What a session copies to the clipboard reaches yours, and the mouse wheel scrolls back
-through it.
+through it. Clicks and drags go to Claude Code when it's using the mouse, as it does full
+screen. When it isn't, dragging over text copies it.
 
 Claude Code has to be installed in the environment and logged in there. The first time, run
 `/login` in a session; `u` copies the link it shows. `OO_CLAUDE_ARGS` adds arguments to every
