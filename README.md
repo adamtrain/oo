@@ -175,8 +175,7 @@ were when it stopped.
 ### The full-screen list
 
 `oo ui` shows the same list, full screen, and keeps it up to date: it asks Ona again every 10
-seconds and GitHub every 60. Once it has put a new environment on the branch you asked for, it
-asks Ona every 2 seconds until Ona lists it on that branch, for up to a minute. Here the environments are in order of branch, A to Z, so each
+seconds and GitHub every 60. Here the environments are in order of branch, A to Z, so each
 stays where it is when it starts or stops. Nothing in it takes the screen away: SSH, the
 library and each environment's details all open over the list, which carries on underneath.
 

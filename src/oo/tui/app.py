@@ -53,10 +53,6 @@ REFRESH = 10.0
 GITHUB_EVERY = 60.0
 # And how often it's asked while a pull request is in the merge queue, where things move.
 QUEUED_EVERY = 30.0
-# How often Ona is asked while an environment oo has just put on a branch is still listed on
-# another, and how long that's kept up before it's back to asking as often as it usually does.
-SETTLE_EVERY = 2.0
-SETTLE_FOR = 60.0
 # How often oo forgets what it keeps that nothing wants any more, and how many lines of what
 # it's done it goes on holding.
 SWEEP_EVERY = 15 * 60.0
@@ -162,10 +158,6 @@ class FleetScreen(Screen[None]):
         self._arriving: list[Arriving] = []
         # The ones Ona has said it made, and put in a group, that it has yet to list.
         self._unlisted: set[str] = set()
-        # The new ones oo has put on a branch that Ona has yet to list on it: the branch
-        # each is on, and when oo stops asking Ona so often on its account.
-        self._settling: dict[str, tuple[str, float]] = {}
-        self._hurry: Timer | None = None
         self.keeper = Keeper()
         self.keeper.off = not self.settings.keep_bk
         self.threads: list[threading.Thread] = []
@@ -225,7 +217,6 @@ class FleetScreen(Screen[None]):
         self._spinner = self.set_interval(SPIN_EVERY, self._spin, pause=True)
         self.reload()
         self.set_interval(REFRESH, self.reload)
-        self._hurry = self.set_interval(SETTLE_EVERY, self._chase, pause=True)
         self.keeping = threading.Thread(target=self._keep, daemon=True)
         self.keeping.start()
 
@@ -428,7 +419,6 @@ class FleetScreen(Screen[None]):
         self.envs = envs
         self._unlisted -= {env.id for env in envs}
         self._expect()
-        self._settled()
         self._answered = True
         if self._problem:
             self._problem = ""
@@ -1604,49 +1594,19 @@ class FleetScreen(Screen[None]):
         if request.env_class:
             line.append(f" · {request.env_class}", style=render.FAINT)
         self.log_line(line)
-        switched = partial(self.on_ui, self._switched)
         if not group:
-            self.job(partial(ops.create, request, self.say, switched=switched))
+            self.job(partial(ops.create, request, self.say))
             return
         due = Arriving(group, frozenset(env.id for env in self.envs))
         self._arriving.append(due)
 
         def work() -> Env:
             try:
-                joined = partial(self.on_ui, self._joined, due)
-                return ops.create(request, self.say, joined, switched)
+                return ops.create(request, self.say, partial(self.on_ui, self._joined, due))
             finally:
                 self.on_ui(self._arrived, due)  # whether or not Ona made it
 
         self.job(work)
-
-    def _switched(self, env: Env, branch: str) -> None:
-        """A new environment is on the branch asked for, and Ona's list will be a while saying so.
-
-        Until it does, Ona is asked every couple of seconds, so the list here has the branch
-        as soon as Ona's does. That's given up after a minute, and what's left is the usual wait.
-        """
-        self._settling[env.id] = (branch, time.monotonic() + SETTLE_FOR)
-        if self._hurry:
-            self._hurry.resume()
-
-    def _chase(self) -> None:
-        """Ask Ona again now, if a new environment's branch is still to show in its list."""
-        now = time.monotonic()
-        self._settling = {k: due for k, due in self._settling.items() if due[1] > now}
-        if self._settling:
-            self.reload()
-        elif self._hurry:
-            self._hurry.pause()
-
-    def _settled(self) -> None:
-        """Stop waiting on the ones Ona now lists on their branch, and the ones on their way out."""
-        staying = {e.id: e.branch for e in self.envs if e.phase != "deleting"}
-        self._settling = {
-            env_id: (branch, until)
-            for env_id, (branch, until) in self._settling.items()
-            if env_id not in self._deleting and staying.get(env_id, branch) != branch
-        }
 
     def _expect(self) -> None:
         """Take a newcomer to the list for the one Ona is making for a group.
