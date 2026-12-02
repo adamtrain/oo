@@ -19,12 +19,13 @@ from typing import TYPE_CHECKING, ClassVar
 from rich.markdown import Markdown
 from rich.text import Text
 from textual import on
+from textual.actions import SkipAction
 from textual.app import ComposeResult
 from textual.binding import Binding, BindingType
 from textual.containers import VerticalScroll
 from textual.css.query import NoMatches
 from textual.screen import Screen
-from textual.widgets import Static, TabbedContent, TabPane, Tabs
+from textual.widgets import Input, Static, TabbedContent, TabPane, Tabs
 
 from .. import attention, changes, github, judge, render, ssh, store, summary, tmux
 from ..changes import Changes
@@ -81,6 +82,9 @@ class DetailsScreen(Screen[None]):
         Binding("x", "close_tab", show=False),
         Binding("right_square_bracket", "step(1)", show=False),
         Binding("left_square_bracket", "step(-1)", show=False),
+        # Tab is ] too, and Shift+Tab is [. In a session they're Claude Code's, like the rest.
+        Binding("tab", "tab(1)", show=False),
+        Binding("shift+tab", "tab(-1)", show=False),
         Binding("r", "refresh", show=False),
         Binding("u", "copy", show=False),
         Binding("o", "open", show=False),
@@ -884,6 +888,12 @@ class DetailsScreen(Screen[None]):
         tabs = self.query_one(Tabs)
         self.set_focus(tabs)  # or the cursor, left behind, would bring its tab straight back
         tabs.action_next_tab() if by > 0 else tabs.action_previous_tab()
+
+    def action_tab(self, by: int) -> None:
+        """Step to the next tab or the last one, as ] and [ do, unless you're typing an answer."""
+        if isinstance(self.focused, Input):
+            raise SkipAction()
+        self.action_step(by)
 
     def action_into(self) -> None:
         """Put the cursor in the tab: in Claude Code, or on what an agent has put to you.

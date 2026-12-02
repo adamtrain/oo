@@ -515,7 +515,7 @@ its own prompts, slash commands and `/login`.
 | `o` `o` | Open Claude Code in a new session |
 | `Enter` | Go into the tab. In a session, every key is then Claude Code's, and oo says so. |
 | `ctrl+\` | Come back out of a session, to oo's keys |
-| `[` `]` | Go to the previous or next tab |
+| `[` `]` | Go to the previous or next tab. `Shift+Tab` and `Tab` do the same. |
 | `x` | End the session or agent in the tab |
 | `u` | Copy what the tab is for: the summary, the last link on a session's screen (such as the one `/login` gives you), or what an agent said |
 | `r` | Check the changes again and rewrite the summary |

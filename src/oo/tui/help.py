@@ -122,7 +122,10 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
 
 def details(tab: str, stopped: bool = False) -> tuple[Section, ...]:
     """The keys that work in an environment's details, with a `tab` of some kind showing."""
-    around = (("[ ]", "Previous and next tab"), ("Esc", "Back to the list"))
+    around = (
+        ("[ ]", "Previous and next tab. So are Shift+Tab and Tab."),
+        ("Esc", "Back to the list"),
+    )
     if tab == QUESTION:
         around = around[:1]  # Esc is the question's own there
     return (

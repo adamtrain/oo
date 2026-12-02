@@ -3478,6 +3478,29 @@ def test_o_twice_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(wo
     drive(scenario)
 
 
+def test_tab_steps_through_the_tabs_as_the_brackets_do_but_is_claude_codes_in_a_session(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        tabs = screen.query_one(TabbedContent)
+        await open_in(pilot, "o")
+        tab = await kept_tab(pilot, screen, "oo-1")
+        await pilot.press("tab", "shift+tab")
+        await pilot.pause()
+        assert tabs.active == "kept-oo-1" and pilot.app.focused is tab.terminal
+        await pilot.press("ctrl+backslash")
+        await open_in(pilot, "o")
+        await kept_tab(pilot, screen, "oo-2")
+        await pilot.press("ctrl+backslash")
+        # Out of the session, Tab goes on a tab and round to the first, and Shift+Tab back.
+        for key, now in (("tab", "overview"), ("tab", "kept-oo-1"), ("shift+tab", "overview")):
+            await pilot.press(key)
+            await pilot.pause()
+            assert tabs.active == now
+        assert pilot.app.focused is screen.query_one(Tabs)  # arriving doesn't put you in it
+
+    drive(scenario)
+
+
 def test_x_ends_a_session_for_good_once_youve_said_so(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
@@ -4138,7 +4161,10 @@ def test_a_question_is_only_left_unanswered_by_saying_so(world):
         # Escape backs out of typing an answer, and no more than that.
         await pilot.press("down", "down", "enter")  # Something else…
         await pilot.pause()
-        await pilot.press(*"hm", "escape")
+        await pilot.press(*"hm", "tab")
+        await pilot.pause()
+        assert pilot.app.focused is pane.query_one(Input)  # Tab changes no tabs while you type
+        await pilot.press("escape")
         await pilot.pause()
         assert pane.waiting and world.sessions[0].answered == []
         assert pilot.app.focused is pane.query_one(".choices", OptionList)
