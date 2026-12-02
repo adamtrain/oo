@@ -1819,7 +1819,8 @@ class OoApp(App[None]):
     #names { width: 2fr; height: 100%; }
     #preview { width: 3fr; height: 1fr; padding: 0 1; border-left: solid $panel; }
     FillScreen #preview { border-left: none; border-top: solid $panel; margin-top: 1; }
-    FillScreen #given { margin: 1 0 0 0; }
+    FillScreen #given { height: auto; margin-top: 1; }
+    FillScreen #given .row { margin-bottom: 0; }
     #none { height: 1fr; align: center middle; }
     #none Static { width: 72; max-width: 100%; text-align: center; }
     #none .headline { text-style: bold; margin-bottom: 1; }
@@ -1827,7 +1828,7 @@ class OoApp(App[None]):
     LibraryScreen #facts, ResultsScreen #facts { height: auto; margin-bottom: 1; }
     .write .row { margin-bottom: 0; }
     .write .also { width: 11; padding-left: 2; }
-    .write #model { width: 16; }
+    .write #model, .write #effort { width: 16; }
     .write #agent-copies { width: 6; }
     .write TextArea, .write #crew {
         height: 1fr; min-height: 3; margin-top: 1; padding: 0; background: transparent;
@@ -1839,7 +1840,7 @@ class OoApp(App[None]):
     .write #agent TextArea { margin-top: 0; border-top: none; }
     .write #then { height: 4; }
     .write #reads { height: auto; max-height: 4; margin-top: 1; }
-    FillScreen #model { width: 16; }
+    FillScreen #model, FillScreen #effort { width: 16; }
     /* What's typed for a blank is in a well, so it can't be taken for more of its name. */
     FillScreen .row Input, FillScreen Select > SelectCurrent { background: $panel; padding: 0 1; }
     FillScreen .row .name { padding-right: 2; }

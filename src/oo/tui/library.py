@@ -26,6 +26,8 @@ from ..prompts import (
     BLANK,
     COPY,
     DESKTOP,
+    EFFORT,
+    EFFORTS,
     MODEL,
     MODELS,
     RUN,
@@ -305,8 +307,8 @@ class LibraryScreen(ModalScreen[Chosen | None]):
 class FillScreen(ModalScreen[Chosen | None]):
     """One prompt or swarm: its blanks to fill in, how it reads, and where to send it.
 
-    Where it's usually sent comes first, and the model that usually runs it is there to
-    change for this once.
+    Where it's usually sent comes first, and the model that usually runs it and the effort
+    it usually puts in are there to change for this once.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "cancel", "Back")]
@@ -335,20 +337,30 @@ class FillScreen(ModalScreen[Chosen | None]):
             with VerticalScroll(id="preview"):
                 yield Static("", id="body")
             if self.where:
-                with Horizontal(classes="row", id="given"):
-                    yield Label("Model", classes="name")
-                    yield Select[str](
-                        [(model.title(), model) for model in MODELS],
-                        value=self.prompt.model or MODEL,
-                        allow_blank=False,
-                        id="model",
-                        compact=True,
-                    )
-            if self.where and self.prompt.args:
-                # Only something that has more arguments for Claude Code shows them.
-                with Horizontal(classes="row"):
-                    yield Label("Arguments", classes="name")
-                    yield Input(value=self.prompt.args, id="args", compact=True)
+                with Vertical(id="given"):
+                    with Horizontal(classes="row"):
+                        yield Label("Model", classes="name")
+                        yield Select[str](
+                            [(model.title(), model) for model in MODELS],
+                            value=self.prompt.model or MODEL,
+                            allow_blank=False,
+                            id="model",
+                            compact=True,
+                        )
+                    with Horizontal(classes="row"):
+                        yield Label("Effort", classes="name")
+                        yield Select[str](
+                            [(prompts.effort(level).capitalize(), level) for level in EFFORTS],
+                            value=self.prompt.effort or EFFORT,
+                            allow_blank=False,
+                            id="effort",
+                            compact=True,
+                        )
+                    if self.prompt.args:
+                        # Only something that has more arguments for Claude Code shows them.
+                        with Horizontal(classes="row"):
+                            yield Label("Arguments", classes="name")
+                            yield Input(value=self.prompt.args, id="args", compact=True)
             yield Static("", id="problem")
             with Horizontal(classes="buttons"):
                 usual = self.prompt.goes(bool(self.where))
@@ -399,12 +411,15 @@ class FillScreen(ModalScreen[Chosen | None]):
         for name in names:
             name.styles.width = max(min(longest + self.GAP, inside // 2), 10)
 
-    def filled(self, args: str | None = None, model: str | None = None) -> Run:
-        """It with its blanks filled in, for `model` to run with `args`, or with its own."""
+    def filled(
+        self, args: str | None = None, model: str | None = None, effort: str | None = None
+    ) -> Run:
+        """It with its blanks filled in, for `model` to run at that much `effort` with
+        `args`, or with its own."""
         blanks = self.prompt.blanks
         fields = self.query(".blank").results(Input)
         values = {b.name: f.value for b, f in zip(blanks, fields, strict=True)}
-        return self.prompt.run(values, args, model)
+        return self.prompt.run(values, args, model, effort)
 
     @on(Input.Changed)
     def _show(self) -> None:
@@ -419,8 +434,9 @@ class FillScreen(ModalScreen[Chosen | None]):
     def _send(self, event: Button.Pressed) -> None:
         given = next((field.value for field in self.query("#args").results(Input)), None)
         model = next((str(select.value) for select in self.query("#model").results(Select)), None)
+        level = next((str(select.value) for select in self.query("#effort").results(Select)), None)
         try:
-            run = self.filled(given, model)
+            run = self.filled(given, model, level)
         except Unusable as e:
             self.query_one("#problem", Static).update(str(e))
             return

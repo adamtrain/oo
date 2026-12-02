@@ -179,22 +179,32 @@ def test_a_task_as_one_prompt_asks_for_its_agents_as_subagents():
 
 
 def test_a_file_can_say_where_its_sent_and_what_runs_it():
-    prompt = parse("---\nsend: Desktop\nmodel: Sonnet\nargs: --permission-mode plan\n---\nGo.")
-    assert (prompt.send, prompt.model, prompt.args) == (
-        "desktop",
-        "sonnet",
-        "--permission-mode plan",
+    prompt = parse(
+        "---\nsend: Desktop\nmodel: Sonnet\neffort: XHigh\nargs: --permission-mode plan\n---\nGo."
     )
-    assert prompt.run({}).args == ("--model", "sonnet", "--permission-mode", "plan")
-    # Yours for the once win, and no more arguments at all is a choice too.
-    assert prompt.run({}, "--effort 'very high'", "fable").args == (
-        "--model", "fable", "--effort", "very high",
+    assert (prompt.send, prompt.model, prompt.effort, prompt.args) == (
+        "desktop", "sonnet", "xhigh", "--permission-mode plan",
     )  # fmt: skip
-    assert prompt.run({}, "").args == ("--model", "sonnet")
-    # It's Opus unless a file says another of the four.
-    assert parse("Go.").run({}).args == ("--model", "opus")
-    assert parse("---\nmodel: gpt\n---\nGo.").model == ""
-    assert parse(TASK + "\n").run({"branch": "b"}, model="haiku").args == ("--model", "haiku")
+    assert prompt.run({}).args == (
+        "--model", "sonnet", "--effort", "xhigh", "--permission-mode", "plan",
+    )  # fmt: skip
+    # Yours for the once win, and no more arguments at all is a choice too.
+    assert prompt.run({}, "--name 'my review'", "fable", "low").args == (
+        "--model", "fable", "--effort", "low", "--name", "my review",
+    )  # fmt: skip
+    assert prompt.run({}, "").args == ("--model", "sonnet", "--effort", "xhigh")
+    # It's Opus at high effort unless a file says another of the four, and of the five.
+    assert parse("Go.").run({}).args == ("--model", "opus", "--effort", "high")
+    unknown = parse("---\nmodel: gpt\neffort: huge\n---\nGo.")
+    assert (unknown.model, unknown.effort) == ("", "")
+    assert unknown.run({}, effort="huge").args == ("--model", "opus", "--effort", "high")
+    assert parse(TASK + "\n").run({"branch": "b"}, model="haiku", effort="max").args == (
+        "--model", "haiku", "--effort", "max",
+    )  # fmt: skip
+    # Each is said in words, least first.
+    assert [prompts.effort(level) for level in prompts.EFFORTS] == [
+        "low", "medium", "high", "extra high", "max",
+    ]  # fmt: skip
     # Somewhere oo doesn't know is nowhere in particular, and the old name for one still works.
     assert parse("---\nsend: the moon\n---\nGo.").send == ""
     assert parse("---\nsend: agents\n---\nGo.").send == "background"
@@ -246,7 +256,7 @@ def test_the_starters_are_two_prompts_and_a_swarm_that_say_where_theyre_sent(tmp
     assert [(p.name, p.count) for p in found] == [
         ("review-pr", 1), ("self-review", 3), ("whats-changed", 1),
     ]  # fmt: skip
-    assert all(p.send and p.model for p in found)
+    assert all(p.send and p.model and p.effort for p in found)
 
 
 def written(root: Path, name: str) -> str:
@@ -256,7 +266,8 @@ def written(root: Path, name: str) -> str:
 def test_a_draft_is_what_a_file_says_and_makes_the_same_file_again(tmp_path):
     text = (
         "---\ntitle: Review a PR\nowner: sam\ndescription: read the diff\nsend: copy\n"
-        "model: haiku\nargs: --verbose\nnot a setting\n---\n# A heading\n\nReview {{pr}}.\n"
+        "model: haiku\neffort: low\nargs: --verbose\nnot a setting\n---\n# A heading\n\n"
+        "Review {{pr}}.\n"
     )
     (tmp_path / "review").mkdir()
     (tmp_path / "review" / "pr.md").write_text(text)
@@ -269,6 +280,7 @@ def test_a_draft_is_what_a_file_says_and_makes_the_same_file_again(tmp_path):
         description="read the diff",
         send="copy",
         model="haiku",
+        effort="low",
         args="--verbose",
         body="# A heading\n\nReview {{pr}}.",
         other=("owner: sam", "not a setting"),
@@ -276,7 +288,8 @@ def test_a_draft_is_what_a_file_says_and_makes_the_same_file_again(tmp_path):
     # What oo reads comes first, and what it doesn't is kept as it was written.
     assert draft.text == (
         "---\ntitle: Review a PR\ndescription: read the diff\nsend: copy\nmodel: haiku\n"
-        "args: --verbose\nowner: sam\nnot a setting\n---\n# A heading\n\nReview {{pr}}.\n"
+        "effort: low\nargs: --verbose\nowner: sam\nnot a setting\n---\n# A heading\n\n"
+        "Review {{pr}}.\n"
     )
     # A title that's only a heading, or the file's name, isn't one the file says.
     plain = prompts.Draft.of(notes)

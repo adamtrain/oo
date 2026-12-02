@@ -27,6 +27,8 @@ from ..prompts import (
     BACKGROUND,
     COPY,
     DESKTOP,
+    EFFORT,
+    EFFORTS,
     KNOWN,
     MAX_COPIES,
     MODEL,
@@ -77,7 +79,7 @@ def tilde(path: Path) -> str:
 def described(prompt: Prompt, settings: bool = True) -> Text:
     """What oo makes of a prompt or swarm: its agents, and its blanks.
 
-    With `settings`, where it's sent and what runs it are said too.
+    With `settings`, where it's sent, what runs it and at what effort are said too.
     """
     said = Text()
     if prompt.agents:
@@ -102,7 +104,9 @@ def described(prompt: Prompt, settings: bool = True) -> Text:
         if known := [b.name for b in blanks if b.name in KNOWN and not b.default]:
             said.append(f" oo fills in {' and '.join(known)} from the environment.")
     if settings:
-        said.append(f" Sent to {SENT[prompt.goes()]}, on {(prompt.model or MODEL).title()}.")
+        level = prompts.effort(prompt.effort or EFFORT)
+        model = (prompt.model or MODEL).title()
+        said.append(f" Sent to {SENT[prompt.goes()]}, on {model} at {level} effort.")
     if settings and prompt.args:
         said.append(f" Claude Code is also given {prompt.args}.")
     return said
@@ -111,8 +115,8 @@ def described(prompt: Prompt, settings: bool = True) -> Text:
 class _Write(ModalScreen[Prompt | None]):
     """What writing a prompt and writing a swarm have in common.
 
-    Where it's kept, what it says of itself, where it's sent and what runs it, over
-    whatever it asks. Gives back what was saved, or None if you left without saving.
+    Where it's kept, what it says of itself, where it's sent, what runs it and at what
+    effort, over whatever it asks. Gives back what was saved, or None if you left without saving.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -180,6 +184,14 @@ class _Write(ModalScreen[Prompt | None]):
                     id="model",
                     compact=True,
                 )
+                yield Label("Effort", classes="name also")
+                yield Select[str](
+                    [(prompts.effort(level).capitalize(), level) for level in EFFORTS],
+                    value=first.effort or EFFORT,
+                    allow_blank=False,
+                    id="effort",
+                    compact=True,
+                )
             with Horizontal(classes="row", id="more"):
                 yield Label("Arguments", classes="name")
                 yield Input(
@@ -234,6 +246,7 @@ class _Write(ModalScreen[Prompt | None]):
             "description": self.query_one("#description", Input).value.strip(),
             "send": "" if sends.is_blank() else str(sends.value),
             "model": str(self.query_one("#model", Select).value),
+            "effort": str(self.query_one("#effort", Select).value),
             "args": self.query_one("#args", Input).value.strip(),
         }
 

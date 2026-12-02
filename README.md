@@ -593,14 +593,14 @@ from. Typing is for narrowing down, so what's done to them is on keys with ctrl 
 | `ctrl+y` | Start a new one from a copy of it |
 | `ctrl+d` | Delete it. Its file goes for good. |
 
-Beside each one is what oo makes of it: its file, its agents, its blanks, where it's sent
-and the model that runs it.
+Beside each one is what oo makes of it: its file, its agents, its blanks, where it's sent,
+the model that runs it and the effort that model puts in.
 
 #### Prompts
 
 Writing a prompt, you give it a name, which is its file: `review/pr` is `pr.md` in a folder
-called `review`. A title and a few words about it are optional. Then where it's sent and the
-model that runs it, and under those, what it asks.
+called `review`. A title and a few words about it are optional. Then where it's sent, the
+model that runs it and how much effort that model puts in, and under those, what it asks.
 
 Write `{{name}}` wherever you'd fill something in each time, or `{{name=usual value}}` to start
 it off. `ctrl+f` puts a blank in where the cursor is. When you use a prompt, oo asks for each
@@ -649,7 +649,10 @@ comes first when you use it, with the cursor on it, and the others are beside it
 - **Your clipboard.**
 
 Each also says which model runs it: Fable, Opus, Sonnet or Haiku. It's Opus unless you choose
-another, and you can change it for the once when you use it.
+another. And how much effort that model puts in: low, medium, high, extra high or max. It's
+high unless you choose another. A swarm's model and effort are for every one of its agents,
+and for the session that makes something of their answers. You can change both for the once
+when you use it.
 
 Arguments for Claude Code are out of the way until you want them: `ctrl+o` brings them out
 when you're writing, for anything else you'd add to `claude`, like `--permission-mode plan`.
@@ -689,6 +692,7 @@ title: Review a pull request
 description: read the diff, then the tests
 send: run
 model: opus
+effort: high
 ---
 Review pull request {{pr}} on {{branch}}.
 
@@ -698,8 +702,9 @@ Focus on {{focus=correctness and missing tests}}.
 The lines between the dashes are optional, and any that oo doesn't read are left as you wrote
 them. Without a `title`, a file is called by its first `# heading`, or else by its name.
 `send` is `background`, `run`, `desktop` or `copy`: without it a swarm goes to the background
-and a prompt to a Claude Code session. `model` is `fable`, `opus`, `sonnet` or `haiku`, and
-`args` is anything more for Claude Code.
+and a prompt to a Claude Code session. `model` is `fable`, `opus`, `sonnet` or `haiku`,
+`effort` is `low`, `medium`, `high`, `xhigh` or `max`, and `args` is anything more for Claude
+Code.
 
 A file with `## agent:` headings is a swarm:
 

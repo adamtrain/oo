@@ -1,7 +1,7 @@
 """Your library: a folder of .md and .txt files, each a prompt, or a swarm of several agents.
 
-Either can have blanks to fill in each time it's used, and says where it's sent and which
-model runs it. They're yours to write in `oo ui`, or by hand.
+Either can have blanks to fill in each time it's used, and says where it's sent, which model
+runs it and how much effort that model puts in. They're yours to write in `oo ui`, or by hand.
 """
 
 from __future__ import annotations
@@ -44,14 +44,23 @@ ONCE = {"agents": BACKGROUND}
 # file says another.
 MODELS = ("fable", "opus", "sonnet", "haiku")
 MODEL = "opus"
+# How much effort Claude Code can be asked to put in, least first, and how much it's asked for
+# unless a file says otherwise. Every model takes every one of them.
+EFFORTS = ("low", "medium", "high", "xhigh", "max")
+EFFORT = "high"
 # The blanks oo can fill in by itself, from the environment something is used on.
 KNOWN = ("branch", "repo", "env", "pr", "pr_url")
 # What oo reads from the lines a file can open with. Any others are kept as they're written.
-SETTINGS = ("title", "description", "send", "model", "args")
+SETTINGS = ("title", "description", "send", "model", "effort", "args")
 
 
 class Unusable(ValueError):
     """Why something can't be kept in the library as it stands, in words for whoever wrote it."""
+
+
+def effort(level: str) -> str:
+    """One of EFFORTS in words, as it's said: `xhigh` is extra high."""
+    return {"xhigh": "extra high"}.get(level, level)
 
 
 def arguments(text: str) -> tuple[str, ...]:
@@ -139,11 +148,12 @@ class Prompt:
     agents: tuple[Agent, ...] = ()
     preamble: str = ""
     then: str = ""
-    # Where it's sent, one of SENDS, the model that runs it, one of MODELS, and any more
-    # arguments for Claude Code. Each is only what the file says, and yours to change when
-    # you use it.
+    # Where it's sent, one of SENDS, the model that runs it, one of MODELS, how much effort
+    # that puts in, one of EFFORTS, and any more arguments for Claude Code. Each is only
+    # what the file says, and yours to change when you use it.
     send: str = ""
     model: str = ""
+    effort: str = ""
     args: str = ""
 
     @property
@@ -183,14 +193,23 @@ class Prompt:
         asked = self.body if text is None else text
         return BLANK.sub(lambda m: values.get(m[1]) or defaults[m[1]], asked)
 
-    def run(self, values: dict[str, str], args: str | None = None, model: str | None = None) -> Run:
+    def run(
+        self,
+        values: dict[str, str],
+        args: str | None = None,
+        model: str | None = None,
+        effort: str | None = None,
+    ) -> Run:
         """What to start, with the blanks filled in: one agent for a prompt, or a swarm's lot.
 
-        Claude Code is asked for `model`, or else the file's, and given `args`, or else the
-        file's, after that. Raises Unusable if they can't be made sense of.
+        Claude Code is asked for `model` and for that much `effort`, or else the file's, and
+        given `args`, or else the file's, after those. Raises Unusable if they can't be made
+        sense of.
         """
         asked = model if model in MODELS else self.model or MODEL
-        given = ("--model", asked, *arguments(self.args if args is None else args))
+        level = effort if effort in EFFORTS else self.effort or EFFORT
+        more = arguments(self.args if args is None else args)
+        given = ("--model", asked, "--effort", level, *more)
         if not self.agents:
             return Run(self.title, ((self.title, self.fill(values)),), args=given)
         agents = []
@@ -235,6 +254,7 @@ def parse(text: str, name: str, path: Path) -> Prompt:
         then=then,
         send=send if (send := ONCE.get(sent, sent)) in SENDS else "",
         model=model if (model := settings.get("model", "").lower()) in MODELS else "",
+        effort=level if (level := settings.get("effort", "").lower()) in EFFORTS else "",
         args=settings.get("args", ""),
     )
 
@@ -293,6 +313,7 @@ class Draft:
     description: str = ""
     send: str = ""
     model: str = ""
+    effort: str = ""
     args: str = ""
     body: str = ""
     other: tuple[str, ...] = ()  # the opening lines oo doesn't read, kept as they were written
@@ -312,6 +333,7 @@ class Draft:
             description=prompt.description,
             send=prompt.send,
             model=prompt.model,
+            effort=prompt.effort,
             args=prompt.args,
             body=prompt.body,
             other=tuple(line for line in lines if _setting(line)[0] not in SETTINGS),
@@ -322,7 +344,8 @@ class Draft:
         """The file it makes."""
         said = {"title": self.title, "description": self.description}
         said |= {"send": self.send if self.send in SENDS else ""}
-        said |= {"model": self.model if self.model in MODELS else "", "args": self.args}
+        said |= {"model": self.model if self.model in MODELS else ""}
+        said |= {"effort": self.effort if self.effort in EFFORTS else "", "args": self.args}
         lines = [f"{key}: {' '.join(said[key].split())}" for key in said if said[key].strip()]
         lines += self.other
         body = self.body.strip()
@@ -371,6 +394,7 @@ def starters() -> list[Draft]:
             description="read the diff, then the tests",
             send=RUN,
             model=MODEL,
+            effort=EFFORT,
             body="Review pull request {{pr}} on {{branch}}.\n\n"
             "Focus on {{focus=correctness and missing tests}}.",
         ),
@@ -380,6 +404,7 @@ def starters() -> list[Draft]:
             description="a summary to read later",
             send=BACKGROUND,
             model="sonnet",
+            effort="medium",
             body="Summarize what {{branch}} changes against main, and what's left to do. "
             "Don't change anything.",
         ),
@@ -389,6 +414,7 @@ def starters() -> list[Draft]:
             description="three reviewers, then one verdict",
             send=BACKGROUND,
             model=MODEL,
+            effort=EFFORT,
             body=review,
         ),
     ]

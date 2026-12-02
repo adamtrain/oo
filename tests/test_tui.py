@@ -2537,7 +2537,7 @@ def test_the_library_lists_your_prompts_and_narrows_as_you_type(library):
         assert titles(screen) == ["fix-ci", "review/pr", "standup"]
         assert headings(screen) == ["Prompts"]  # there's no swarm to have a list of
         assert "Fix the build for {{branch}}." in shown(screen.query_one("#body", Static))
-        assert "Sent to a Claude Code session, on Opus." in shown(
+        assert "Sent to a Claude Code session, on Opus at high effort." in shown(
             screen.query_one("#facts", Static)
         )
         await pilot.press("down")
@@ -2614,7 +2614,7 @@ def test_a_blanks_name_is_on_one_line_however_long_and_apart_from_its_field(libr
         assert isinstance(fill, FillScreen)
         names = list(fill.query(".row .name").results(Label))
         fields = list(fill.query(".row Input, .row Select").results())
-        assert [shown(name) for name in names] == ["ticket_number", "branch", "Model"]
+        assert [shown(name) for name in names] == ["ticket_number", "branch", "Model", "Effort"]
         # One column for the names, as wide as the longest and the room after it.
         assert {name.region.height for name in names} == {1}
         assert {name.region.width for name in names} == {len("ticket_number") + FillScreen.GAP}
@@ -2705,9 +2705,11 @@ def test_a_prompt_can_be_written_where_there_were_none(world, tmp_path):
         assert "review/pr.md. A prompt. Blanks: pr, branch, focus=tests." in reads
         assert "oo fills in pr and branch from the environment." in reads
         # Where it's sent is yours to say, and it isn't saved until you have. Opus runs it
-        # unless you say another, and more arguments are out of the way until wanted.
+        # at high effort unless you say otherwise, and more arguments are out of the way
+        # until wanted.
         sends = write.query_one("#send", Select)
         assert sends.is_blank() and write.query_one("#model", Select).value == "opus"
+        assert write.query_one("#effort", Select).value == "high"
         assert not write.query_one("#more").display
         await pilot.press("ctrl+s")
         await pilot.pause()
@@ -2724,7 +2726,8 @@ def test_a_prompt_can_be_written_where_there_were_none(world, tmp_path):
         assert "review/pr.md" in shown(library.query_one("#facts", Static))
         assert "ctrl+e change it" in shown(library.query_one(".keys", Static))
         assert (tmp_path / "prompts" / "review" / "pr.md").read_text() == (
-            "---\ntitle: Review\ndescription: diff\nsend: background\nmodel: opus\n---\n"
+            "---\ntitle: Review\ndescription: diff\nsend: background\nmodel: opus\n"
+            "effort: high\n---\n"
             "Review {{pr}} on {{branch}}.\nFocus on {{focus=tests}}.\n"
         )
         await pilot.press("enter")
@@ -2751,7 +2754,7 @@ def test_a_blank_goes_in_where_the_cursor_is_and_arguments_come_out_when_wanted(
 
 
 SWARM = (
-    "---\nsend: background\nmodel: sonnet\n---\nReview {{branch}}.\n\n"
+    "---\nsend: background\nmodel: sonnet\neffort: low\n---\nReview {{branch}}.\n\n"
     "## agent: bugs\nLook for bugs.\n\n## agent: tests x2\nLook for missing tests.\n\n"
     "## then\nMerge them.\n"
 )
@@ -2771,6 +2774,7 @@ def test_a_swarm_is_put_together_from_its_job_its_agents_and_whats_then(world, t
         field(swarm, "name").value = "self-review"
         swarm.query_one("#send", Select).value = "background"
         swarm.query_one("#model", Select).value = "sonnet"
+        swarm.query_one("#effort", Select).value = "low"
         area(swarm, "job").text = "Review {{branch}}."
         field(swarm, "agent-name").value = "bugs"
         area(swarm, "agent-body").text = "Look for bugs."
@@ -2828,6 +2832,7 @@ def test_changing_a_swarm_shows_each_agent_to_change_or_take_out(world, tmp_path
         )  # fmt: skip
         assert swarm.query_one("#send", Select).value == "background"
         assert swarm.query_one("#model", Select).value == "sonnet"
+        assert swarm.query_one("#effort", Select).value == "low"
         assert agents_listed(swarm) == [
             "bugs  Look for bugs.",
             "tests  x2  Look for missing tests.",
@@ -2856,7 +2861,7 @@ def test_changing_a_swarm_shows_each_agent_to_change_or_take_out(world, tmp_path
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert (tmp_path / "prompts" / "self-review.md").read_text() == (
-            "---\nsend: background\nmodel: sonnet\n---\nReview {{branch}}.\n\n"
+            "---\nsend: background\nmodel: sonnet\neffort: low\n---\nReview {{branch}}.\n\n"
             "## agent: tests\nLook for missing tests.\n\n## then\nMerge them.\n"
         )
 
@@ -2886,6 +2891,7 @@ def test_changing_a_prompt_can_move_it_and_say_how_its_run(library, tmp_path):
         field(write, "description").value = "the whole diff"
         write.query_one("#send", Select).value = "desktop"
         write.query_one("#model", Select).value = "haiku"
+        write.query_one("#effort", Select).value = "xhigh"
         area(write, "text").text = "Review {{pr}} closely."
         await pilot.pause()
         assert "reviews/pull.txt. A prompt." in shown(write.query_one("#reads", Static))
@@ -2897,11 +2903,12 @@ def test_changing_a_prompt_can_move_it_and_say_how_its_run(library, tmp_path):
         assert field(screen, "filter").value == ""
         assert screen.query_one("#names", OptionList).highlighted_option.id == "reviews/pull"
         facts = shown(screen.query_one("#facts", Static))
-        assert "Sent to the Claude app, on Haiku." in facts
+        assert "Sent to the Claude app, on Haiku at extra high effort." in facts
         assert "Claude Code is also given --verbose." in facts
         assert (folder / "reviews" / "pull.txt").read_text() == (
             "---\ntitle: Review a pull request\ndescription: the whole diff\nsend: desktop\n"
-            "model: haiku\nargs: --verbose\nowner: sam\n---\nReview {{pr}} closely.\n"
+            "model: haiku\neffort: xhigh\nargs: --verbose\nowner: sam\n---\n"
+            "Review {{pr}} closely.\n"
         )
         assert not (folder / "review").exists()
 
@@ -2977,7 +2984,7 @@ def test_a_copy_starts_from_the_prompt_under_a_name_thats_free(library, tmp_path
         assert screen.query_one("#names", OptionList).highlighted_option.id == "standup-copy"
         folder = tmp_path / "prompts"
         assert (folder / "standup-copy.txt").read_text() == (
-            "---\nsend: copy\nmodel: opus\n---\nWhat changed since yesterday?\n"
+            "---\nsend: copy\nmodel: opus\neffort: high\n---\nWhat changed since yesterday?\n"
         )
         assert (folder / "standup.txt").read_text() == "What changed since yesterday?"
 
@@ -3019,12 +3026,13 @@ def test_deleting_a_prompt_takes_a_capital_y_and_its_file(library, tmp_path):
     drive(scenario)
 
 
-def test_where_a_prompt_is_sent_comes_first_and_its_model_and_arguments_reach_claude_code(
+def test_where_a_prompt_is_sent_comes_first_and_its_model_effort_and_arguments_reach_claude(
     library, world, tmp_path
 ):
     (tmp_path / "prompts" / "settings.json").write_text('{"claude_args": "--verbose"}')
     (tmp_path / "prompts" / "standup.txt").write_text(
-        "---\nsend: desktop\nmodel: haiku\nargs: --effort low\n---\nWhat changed since yesterday?"
+        "---\nsend: desktop\nmodel: haiku\neffort: low\nargs: --permission-mode plan\n---\n"
+        "What changed since yesterday?"
     )
 
     async def scenario(pilot: Pilot) -> None:
@@ -3037,16 +3045,20 @@ def test_where_a_prompt_is_sent_comes_first_and_its_model_and_arguments_reach_cl
         assert [b.id for b in buttons] == ["desktop", "background", "run", "copy"]
         assert [b.variant for b in buttons] == ["primary", "default", "default", "default"]
         assert fill.focused is buttons[0]
-        # The model and what else Claude Code is given are yours to change for the once.
-        model = fill.query_one("#model", Select)
-        assert (model.value, field(fill, "args").value) == ("haiku", "--effort low")
-        field(fill, "args").value = "--effort 'hi"
+        # The model, its effort and what else Claude Code is given are yours to change for
+        # the once.
+        model, effort = fill.query_one("#model", Select), fill.query_one("#effort", Select)
+        assert (model.value, effort.value) == ("haiku", "low")
+        assert field(fill, "args").value == "--permission-mode plan"
+        field(fill, "args").value = "--permission-mode 'pl"
+        await pilot.pause()
         fill.query_one("#run", Button).press()
         await pilot.pause()
         assert pilot.app.screen is fill
         assert "never closed" in shown(fill.query_one("#problem", Static))
-        field(fill, "args").value = "--effort high"
+        field(fill, "args").value = "--permission-mode acceptEdits"
         model.value = "sonnet"
+        effort.value = "max"
         await pilot.pause()
         assert shown(fill.query_one("#problem", Static)) == ""
         fill.query_one("#run", Button).press()
@@ -3055,13 +3067,13 @@ def test_where_a_prompt_is_sent_comes_first_and_its_model_and_arguments_reach_cl
         assert isinstance(screen, DetailsScreen)
         tab = await kept_tab(pilot, screen, "oo-1")
         # After the ones in your settings, which every session gets.
-        said = "claude oo-1: --verbose --model sonnet --effort high What changed since yesterday?"
-        assert said in terminal_of(tab).text
+        given = "--verbose --model sonnet --effort max --permission-mode acceptEdits"
+        assert f"claude oo-1: {given} What changed since yesterday?" in terminal_of(tab).text
 
     drive(scenario)
 
 
-def test_a_prompt_with_no_more_arguments_shows_only_its_model(library, world):
+def test_a_prompt_with_no_more_arguments_shows_only_its_model_and_effort(library, world):
     async def scenario(pilot: Pilot) -> None:
         await open_library(pilot)
         await pilot.press(*"standup", "enter")
@@ -3071,6 +3083,7 @@ def test_a_prompt_with_no_more_arguments_shows_only_its_model(library, world):
             "Claude Code session", "Run in background", "Type into Claude app", "Copy",
         ]  # fmt: skip
         assert fill.query_one("#model", Select).value == "opus"
+        assert fill.query_one("#effort", Select).value == "high"
         assert not fill.query("#args")
 
     drive(scenario)
@@ -3103,7 +3116,7 @@ def test_a_prompt_sent_to_the_background_leaves_you_be_and_keeps_what_it_says(
         assert isinstance(pilot.app.screen, FleetScreen)
         assert "Started standup in the background in sam/busy" in logged(pilot)
         assert world.sessions[0].sent == ["What changed since yesterday?"]
-        assert world.sessions[0].extra == ["--model", "opus"]
+        assert world.sessions[0].extra == ["--model", "opus", "--effort", "high"]
         (ran,) = fleet(pilot).ran
         assert (ran.title, ran.env, ran.state) == ("standup", "sam/busy", "working")
         screen = await results(pilot)
@@ -3888,7 +3901,10 @@ def test_a_session_started_while_you_stay_put_starts_without_being_looked_at(
         await until(pilot, lambda: "1111-busy" in oo(pilot).details, "its details")
         tab = await kept_tab(pilot, oo(pilot).details["1111-busy"], "oo-1")
         assert isinstance(pilot.app.screen, FleetScreen)
-        assert "claude oo-1: --model opus What changed since yesterday?" in terminal_of(tab).text
+        assert (
+            "claude oo-1: --model opus --effort high What changed since yesterday?"
+            in terminal_of(tab).text
+        )
         assert "Started standup in sam/busy" in logged(pilot)
 
     drive(scenario)
@@ -3905,7 +3921,10 @@ def test_running_a_prompt_starts_claude_code_itself_on_it(library, world):
         assert isinstance(screen, DetailsScreen)
         tab = await kept_tab(pilot, screen, "oo-1")
         assert tab.terminal is not None
-        assert "claude oo-1: --model opus What changed since yesterday?" in tab.terminal.text
+        assert (
+            "claude oo-1: --model opus --effort high What changed since yesterday?"
+            in tab.terminal.text
+        )
         assert tab_names(screen) == ["Overview", "standup"]
         assert world.sessions == []  # not an agent of oo's own
 
@@ -4017,18 +4036,18 @@ def test_the_settings_keep_arguments_for_every_claude_code_oo_runs(world, tmp_pa
     drive(scenario)
 
 
-def test_a_swarms_agents_and_what_follows_them_are_given_its_model_and_arguments(
+def test_a_swarms_agents_and_what_follows_them_are_given_its_model_effort_and_arguments(
     library, world, tmp_path, monkeypatch
 ):
     monkeypatch.setenv("OO_CLAUDE_ARGS", "--verbose")
     (tmp_path / "prompts" / "self-review.md").write_text(
-        TASK.replace("---\nReview", "model: fable\nargs: --effort low\n---\nReview")
+        TASK.replace("---\nReview", "model: fable\neffort: low\nargs: --name mine\n---\nReview")
         + "\n## then\nMerge them.\n"
     )
 
     async def scenario(pilot: Pilot) -> None:
         await run_swarm(pilot, world)
-        given = ["--verbose", "--model", "fable", "--effort", "low"]
+        given = ["--verbose", "--model", "fable", "--effort", "low", "--name", "mine"]
         await until(pilot, lambda: len(world.sessions) == 4, "what's then")
         assert [s.extra for s in world.sessions] == [given] * 4
 
