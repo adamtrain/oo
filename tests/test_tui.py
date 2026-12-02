@@ -2200,6 +2200,75 @@ def test_the_form_creates_an_environment_the_way_oo_new_does(world):
     drive(scenario)
 
 
+def on_its_branch(world, branch: str = "sam/fde-9") -> None:
+    """Have Ona list the new environment on `branch`, as it does a while after the checkout."""
+    world.envs[-1] = Env.from_json(raw_env("9999-new", branch, "running", active=ago()))
+
+
+def test_ona_is_asked_often_until_it_lists_a_new_one_on_its_branch(world, monkeypatch):
+    monkeypatch.setattr(tui, "SETTLE_EVERY", 0.02)
+    asked: list[float] = []
+    monkeypatch.setattr(ona, "list_envs", lambda timeout=None: asked.append(1) or world.list_envs())
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_form(pilot)
+        await pilot.press("tab", *"sam/fde-9", "enter")
+        await until(pilot, lambda: fleet(pilot)._settling, "the checkout")
+        # Nobody asks for the list again, and it's well short of when oo next would have.
+        before = len(asked)
+        await until(pilot, lambda: len(asked) > before + 2, "Ona to be asked again")
+        on_its_branch(world)
+        await until(pilot, lambda: "sam/fde-9" in branches(pilot), "its branch to show")
+        await until(pilot, lambda: not fleet(pilot)._settling, "oo to stop asking so often")
+        await settle(pilot)
+        await asyncio.sleep(0.05)  # a tick for it to notice there's nothing left to wait on
+        after = len(asked)
+        await asyncio.sleep(0.1)
+        await pilot.pause()
+        assert len(asked) == after
+
+    drive(scenario)
+
+
+def test_ona_isnt_asked_often_for_long(world, monkeypatch):
+    monkeypatch.setattr(tui, "SETTLE_EVERY", 0.02)
+    monkeypatch.setattr(tui, "SETTLE_FOR", 0.1)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_form(pilot)
+        await pilot.press("tab", *"sam/fde-9", "enter")
+        await until(pilot, lambda: fleet(pilot)._settling, "the checkout")
+        await until(pilot, lambda: not fleet(pilot)._settling, "oo to give up")
+        await settle(pilot)
+        assert "main" in branches(pilot)  # Ona never did say
+
+    drive(scenario)
+
+
+def test_ona_isnt_asked_often_about_one_youve_deleted(world, monkeypatch):
+    monkeypatch.setattr(tui, "SETTLE_EVERY", 0.02)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_form(pilot)
+        await pilot.press("tab", *"sam/fde-9", "enter")
+        await until(pilot, lambda: fleet(pilot)._settling, "the checkout")
+        world.envs[-1] = replace(world.envs[-1], phase="deleting")
+        await until(pilot, lambda: not fleet(pilot)._settling, "oo to stop asking so often")
+
+    drive(scenario)
+
+
+def test_ona_isnt_asked_often_when_no_branch_was_asked_for(world):
+    async def scenario(pilot: Pilot) -> None:
+        await open_form(pilot)
+        await pilot.press("enter")
+        await settle(pilot)
+        assert "✓ Ran git pull origin main in 2s" in logged(pilot)
+        assert fleet(pilot)._settling == {}
+
+    drive(scenario)
+
+
 def test_one_made_from_a_groups_heading_goes_in_that_group(world, tmp_path):
     (tmp_path / "prompts").mkdir(exist_ok=True)
     (tmp_path / "prompts" / "groups.json").write_text(
@@ -2447,8 +2516,11 @@ class Lines:
 def test_create_leaves_the_branch_alone_when_the_pull_fails(world):
     world.fail["git pull"] = "could not resolve host"
     say = Lines()
-    env = ops.create(ops.NewRequest(project=WIDGETS, branch="sam/fde-9", pesterchum=True), say)
+    switched: list[str] = []
+    request = ops.NewRequest(project=WIDGETS, branch="sam/fde-9", pesterchum=True)
+    env = ops.create(request, say, switched=lambda env, branch: switched.append(branch))
     assert env.id == "9999-new"
+    assert switched == []
     assert [call[-1] for call in world.calls[1:]] == [cli.PULL, cli.INSTALL_PESTERCHUM]
     assert say.said == [
         "ok: Created main",
@@ -2465,9 +2537,12 @@ def test_create_says_when_it_started_the_branch_itself(world, monkeypatch):
 
     monkeypatch.setattr(ona, "quietly", quietly)
     say = Lines()
-    ops.create(ops.NewRequest(project=WIDGETS, env_class=TOKYO, branch="sam/fde-9"), say)
+    switched: list[tuple[str, str]] = []
+    request = ops.NewRequest(project=WIDGETS, env_class=TOKYO, branch="sam/fde-9")
+    ops.create(request, say, switched=lambda env, branch: switched.append((env.id, branch)))
     assert world.calls[0] == ("environment", "create", "p-1", "--class-id", "c-tk")
     assert say.said[-1] == "ok: Started sam/fde-9 as a new branch"
+    assert switched == [("9999-new", "sam/fde-9")]
 
 
 def test_create_fails_when_it_cant_tell_which_environment_is_new(world, monkeypatch):

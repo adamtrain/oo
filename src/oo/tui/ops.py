@@ -239,12 +239,18 @@ def _exec(
         return None
 
 
-def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = None) -> Env:
+def create(
+    request: NewRequest,
+    say: Say,
+    found: Callable[[Env], None] | None = None,
+    switched: Callable[[Env, str], None] | None = None,
+) -> Env:
     """Create an environment the way `oo new` does, and return it once it's set up.
 
     Like `oo new`, only the creating itself can fail: a step after that which doesn't work gets
     a warning, and the rest carry on. `found` hears of it as soon as it exists, which is a
-    while before it's set up.
+    while before it's set up. `switched` hears of it and the branch asked for once it's on
+    that branch, which is a while before Ona's list says so.
     """
     before = {e.id for e in ona.list_envs()}
     took, output = _ona(
@@ -293,7 +299,7 @@ def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = 
             say.ok("Installed pesterchum", f"in {render.duration(installed[0])}")
     # A new branch starts from wherever the environment is, so it waits on the pull.
     if request.branch and pulled:
-        switched = _exec(
+        done = _exec(
             created,
             say,
             f"Checking out {request.branch}…",
@@ -301,10 +307,12 @@ def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = 
             timeout=CHECK_OUT_TIMEOUT,
             failed=f"Ona couldn't check out {request.branch}.",
         )
-        if switched and NEW_BRANCH in switched[1]:
+        if done and NEW_BRANCH in done[1]:
             say.ok(f"Started {request.branch} as a new branch", "GitHub doesn't have one yet")
-        elif switched:
+        elif done:
             say.ok(f"Checked out {request.branch}")
+        if done and switched:
+            switched(created, request.branch)
     elif request.branch:
         say.warn(f"Left it on the default branch rather than checking out {request.branch}.")
     return created
