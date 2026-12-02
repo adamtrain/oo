@@ -624,7 +624,9 @@ A swarm is put together from its parts rather than written out:
   this first.
 - **The agents**: a list of them. Each has a name, how many of it to run, and what it's for.
   `ctrl+g` adds one and `ctrl+r` removes the one you're on. Three of an agent called `tests`
-  run as `tests 1`, `tests 2` and `tests 3`, each asked the same thing.
+  run as `tests 1`, `tests 2` and `tests 3`, each asked the same thing. Each also has a model
+  and an effort, which are the swarm's until you choose others for it. An agent with its own
+  says so in the list, and keeps them when the swarm's change.
 - **Once they've all answered**: optionally, what to make of their answers, like merging
   them into one list.
 
@@ -652,9 +654,11 @@ comes first when you use it, with the cursor on it, and the others are beside it
 
 Each also says which model runs it: Fable, Opus, Sonnet or Haiku. It's Opus unless you choose
 another. And how much effort that model puts in: low, medium, high, extra high or max. It's
-high unless you choose another. A swarm's model and effort are for every one of its agents,
-and for the session that makes something of their answers. You can change both for the once
-when you use it.
+high unless you choose another. A swarm's model and effort are for the session that makes
+something of its agents' answers, and for every agent that hasn't its own. You can change
+both for the once when you use it, which leaves an agent with its own as it is. Sent to one
+Claude Code session, a swarm asks that session to start each such agent as a subagent on its
+model and at its effort.
 
 Arguments for Claude Code are out of the way until you want them: `ctrl+o` brings them out
 when you're writing, for anything else you'd add to `claude`, like `--permission-mode plan`.
@@ -722,6 +726,9 @@ You're reviewing the changes on {{branch}} against main. Don't change anything.
 Look for bugs and edge cases.
 
 ## agent: tests x2
+model: sonnet
+effort: low
+
 Look for behaviour that has no test.
 
 ## then
@@ -729,7 +736,8 @@ Merge these reviews into one list, most important first.
 ```
 
 What comes before the first heading is the job, `x2` after a name runs that many of the
-agent, and what follows `## then` is what to make of their answers.
+agent, and what follows `## then` is what to make of their answers. A `model` or an `effort`
+line straight under an agent's heading is that agent's own, in place of the swarm's.
 
 ### Creating environments
 

@@ -79,13 +79,22 @@ def tilde(path: Path) -> str:
 def described(prompt: Prompt, settings: bool = True) -> Text:
     """What oo makes of a prompt or swarm: its agents, and its blanks.
 
-    With `settings`, where it's sent, what runs it and at what effort are said too.
+    An agent that runs on a model or at an effort of its own has that after its name. With
+    `settings`, where it's sent, what runs it and at what effort are said too.
     """
     said = Text()
     if prompt.agents:
         agents = "1 agent" if prompt.count == 1 else f"{prompt.count} agents"
         said.append(f"A swarm of {agents}", style="bold")
-        names = (a.name if a.copies == 1 else f"{a.name} x{a.copies}" for a in prompt.agents)
+        swarms = prompt.model or MODEL, prompt.effort or EFFORT
+        names = (
+            " ".join(
+                part
+                for part in (a.name, f"x{a.copies}" * (a.copies > 1), a.unlike(*swarms).own)
+                if part
+            )
+            for a in prompt.agents
+        )
         said.append(f": {', '.join(names)}.")
         if prompt.then:
             said.append(" Then one more session is given their answers.")
@@ -176,7 +185,9 @@ class _Write(ModalScreen[Prompt | None]):
                     id="send",
                     compact=True,
                 )
-                yield Label("Model", classes="name also")
+            # On a line of their own: where it's sent takes a line to say.
+            with Horizontal(classes="row"):
+                yield Label("Model", classes="name")
                 yield Select[str](
                     [(model.title(), model) for model in MODELS],
                     value=first.model or MODEL,
@@ -375,8 +386,11 @@ class SwarmScreen(_Write):
         super().__init__(folder, draft, was, heading or "A new swarm")
         written = prompts.parse(draft.text, draft.name, folder / "swarm.md")
         self.job, self.then = written.preamble, written.then
-        # A new one starts with an agent to say something about.
-        self.agents = list(written.agents) or [Agent("agent 1", "")]
+        # A new one starts with an agent to say something about. Each has a model and an
+        # effort only where they're its own: one that's the same as the swarm's goes where
+        # the swarm's goes.
+        swarms = draft.model or MODEL, draft.effort or EFFORT
+        self.agents = [agent.unlike(*swarms) for agent in written.agents] or [Agent("agent 1", "")]
         self.at = 0  # which of them is being written
 
     def asks(self) -> Iterator[Widget]:
@@ -398,6 +412,22 @@ class SwarmScreen(_Write):
                     yield Input(id="agent-name", placeholder="its name", compact=True)
                     yield Label("How many", classes="name also")
                     yield Input(id="agent-copies", type="integer", max_length=2, compact=True)
+                with Horizontal(classes="row"):
+                    yield Label("Model", classes="name")
+                    yield Select[str](
+                        [(model.title(), model) for model in MODELS],
+                        allow_blank=False,
+                        id="agent-model",
+                        compact=True,
+                    )
+                    yield Label("Effort", classes="name also")
+                    yield Select[str](
+                        [(prompts.effort(level).capitalize(), level) for level in EFFORTS],
+                        allow_blank=False,
+                        id="agent-effort",
+                        compact=True,
+                    )
+                    yield Label("", id="agent-own")
                 yield TextArea(
                     id="agent-body",
                     compact=True,
@@ -422,6 +452,11 @@ class SwarmScreen(_Write):
         label.stylize("" if agent.name else render.FAINT)
         if agent.copies > 1:
             label.append(f"  x{agent.copies}", style=render.ACCENT)
+        if agent.own:
+            # In as few words as will do: there's little room beside its name.
+            level = f"{prompts.effort(agent.effort)} effort" if agent.effort else ""
+            its = " · ".join(part for part in (agent.model.title(), level) if part)
+            label.append(f"  {its}", style=render.ACCENT)
         if first := next(iter(agent.body.strip().splitlines()), ""):
             label.append(f"  {first}", style=render.FAINT)
         return label
@@ -440,6 +475,32 @@ class SwarmScreen(_Write):
         self.query_one("#agent-name", Input).value = agent.name
         self.query_one("#agent-copies", Input).value = str(agent.copies)
         self.query_one("#agent-body", TextArea).load_text(agent.body)
+        self._runs()
+
+    def _swarms(self) -> tuple[str, str]:
+        """The model that runs the swarm, and the effort that puts in, as they stand."""
+        return (
+            str(self.query_one("#model", Select).value),
+            str(self.query_one("#effort", Select).value),
+        )
+
+    def _runs(self) -> None:
+        """Show what runs the agent being written: its own, or else the swarm's."""
+        agent = self.agents[self.at]
+        model, effort = self._swarms()
+        self.query_one("#agent-model", Select).value = agent.model or model
+        self.query_one("#agent-effort", Select).value = agent.effort or effort
+        self.query_one("#agent-own", Label).update("its own" if agent.own else "the swarm's")
+
+    @on(Select.Changed, "#model")
+    @on(Select.Changed, "#effort")
+    def _follow(self) -> None:
+        """Have each agent that runs on what the swarm does go where the swarm has gone."""
+        self.agents = [agent.unlike(*self._swarms()) for agent in self.agents]
+        listed = self.query_one("#agents", OptionList)
+        for i, agent in enumerate(self.agents[: listed.option_count]):
+            listed.replace_option_prompt_at_index(i, self._label(agent))
+        self._runs()
 
     @on(OptionList.OptionHighlighted, "#agents")
     def _chose(self, event: OptionList.OptionHighlighted) -> None:
@@ -450,17 +511,25 @@ class SwarmScreen(_Write):
     @on(Input.Changed, "#agent-name")
     @on(Input.Changed, "#agent-copies")
     @on(TextArea.Changed, "#agent-body")
+    @on(Select.Changed, "#agent-model")
+    @on(Select.Changed, "#agent-effort")
     def _keep(self) -> None:
-        """Take what the fields say for the agent being written, and show it in the list."""
+        """Take what the fields say for the agent being written, and show it in the list.
+
+        A model or an effort that's the swarm's isn't the agent's own.
+        """
         copies = self.query_one("#agent-copies", Input).value
         self.agents[self.at] = Agent(
             name=self.query_one("#agent-name", Input).value.strip(),
             body=self.query_one("#agent-body", TextArea).text,
             copies=max(1, min(int(copies), MAX_COPIES)) if copies.isdigit() else 1,
-        )
+            model=str(self.query_one("#agent-model", Select).value),
+            effort=str(self.query_one("#agent-effort", Select).value),
+        ).unlike(*self._swarms())
         listed = self.query_one("#agents", OptionList)
         if self.at < listed.option_count:
             listed.replace_option_prompt_at_index(self.at, self._label(self.agents[self.at]))
+        self._runs()
 
     def action_agent(self) -> None:
         """Another agent, after the ones there are, with the cursor on its name."""
@@ -485,11 +554,17 @@ class SwarmScreen(_Write):
 
     def text(self) -> str:
         job = self.query_one("#job", TextArea).text
-        return prompts.swarm(job, self.agents, self.query_one("#then", TextArea).text)
+        agents = [agent.unlike(*self._swarms()) for agent in self.agents]
+        return prompts.swarm(job, agents, self.query_one("#then", TextArea).text)
 
     def makes(self, name: str, path: Path) -> Text:
         """The agents that have something to do so far, and the blanks in all of it."""
-        ready = [agent for agent in self.agents if agent.name and agent.body.strip()]
+        model, effort = self._swarms()
+        ready = [
+            agent.unlike(model, effort)
+            for agent in self.agents
+            if agent.name and agent.body.strip()
+        ]
         try:
             asked = prompts.swarm(
                 self.query_one("#job", TextArea).text,
@@ -498,7 +573,8 @@ class SwarmScreen(_Write):
             )
         except Unusable:
             return Text()
-        return described(prompts.parse(asked, name, path), settings=False)
+        made = replace(prompts.parse(asked, name, path), model=model, effort=effort)
+        return described(made, settings=False)
 
     def stands(self) -> Any:
         texts = [self.query_one(f"#{each}", TextArea).text for each in ("job", "then")]

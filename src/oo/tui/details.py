@@ -682,7 +682,7 @@ class DetailsScreen(Screen[None]):
         # Before any of them starts: a quick one can answer while the rest are still opening.
         self._groups.append(group)
         for i, (name, asked) in enumerate(run.agents):
-            pane = ClaudePane(self.env, name, asked, self._args(run.args))
+            pane = ClaudePane(self.env, name, asked, self._args(run.given(i)))
             group.panes.append(pane)
             await self._open(pane, show=show and i == 0)
 

@@ -361,6 +361,8 @@ class FillScreen(ModalScreen[Chosen | None]):
                         with Horizontal(classes="row"):
                             yield Label("Arguments", classes="name")
                             yield Input(value=self.prompt.args, id="args", compact=True)
+                    if kept := self._kept():
+                        yield Static(Text(kept), classes="note", id="kept")
             yield Static("", id="problem")
             with Horizontal(classes="buttons"):
                 usual = self.prompt.goes(bool(self.where))
@@ -371,6 +373,16 @@ class FillScreen(ModalScreen[Chosen | None]):
             if self.where:
                 yield Static(Text(f"For {self.where}"), classes="note")
             yield Static(footer.line([("tab", "next field"), ("esc", "back")]), classes="keys")
+
+    def _kept(self) -> str:
+        """Which of a swarm's agents run on a model or at an effort of their own, in words.
+
+        They keep it whatever model and effort are chosen here.
+        """
+        swarms = self.prompt.model or MODEL, self.prompt.effort or EFFORT
+        own = [(agent.name, agent.unlike(*swarms).own) for agent in self.prompt.agents]
+        said = ", ".join(f"{name} runs {its}" for name, its in own if its)
+        return f"Whatever these say, {said}." if said else ""
 
     def _offered(self) -> list[tuple[str, str]]:
         """Where it can be sent, and what the button for each says."""

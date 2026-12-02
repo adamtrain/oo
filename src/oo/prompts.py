@@ -12,7 +12,7 @@ import re
 import shlex
 import tempfile
 from collections.abc import Iterable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from .envs import Env
@@ -29,6 +29,8 @@ FRONT_MATTER = re.compile(r"\A---[ \t]*\n(.*?)\n---[ \t]*(?:\n|\Z)", re.DOTALL)
 HEADING = re.compile(r"^#\s+(.+?)\s*#*\s*$", re.MULTILINE)
 # What makes a file a swarm: a `## agent: name` heading over what each agent is for, with `x3`
 # after the name for three of them, and perhaps a `## then` over what to do with their answers.
+# An agent that runs on a model or at an effort of its own says so in the lines straight under
+# its heading, as `model: sonnet` and `effort: low`.
 SECTION = re.compile(r"^##[ \t]+(?:agent[ \t]*:[ \t]*(.*?)|(then))[ \t]*$", re.I | re.MULTILINE)
 COPIES = re.compile(r"^(.*?)\s+x\s*(\d+)$", re.I)
 # More agents than this from one heading is surely a slip of the keyboard.
@@ -63,6 +65,12 @@ def effort(level: str) -> str:
     return {"xhigh": "extra high"}.get(level, level)
 
 
+def on(model: str, level: str) -> str:
+    """What something runs on, in words, like `on Sonnet at low effort`. Either can be left out."""
+    said = [f"on {model.title()}"] if model else []
+    return " ".join([*said, *([f"at {effort(level)} effort"] if level else [])])
+
+
 def arguments(text: str) -> tuple[str, ...]:
     """Arguments for Claude Code, from how they'd be typed in a shell."""
     try:
@@ -87,11 +95,30 @@ class Blank:
 
 @dataclass(frozen=True, slots=True)
 class Agent:
-    """One agent in a swarm: what to call it, what it's for, and how many of it to run."""
+    """One agent in a swarm: what to call it, what it's for, and how many of it to run.
+
+    And the model that runs it, and the effort that puts in, where they're its own. One
+    that doesn't say runs on the swarm's.
+    """
 
     name: str
     body: str
     copies: int = 1
+    model: str = ""
+    effort: str = ""
+
+    @property
+    def own(self) -> str:
+        """What's its own about how it runs, in words, like `on Sonnet at low effort`."""
+        return on(self.model, self.effort)
+
+    def unlike(self, model: str, level: str) -> Agent:
+        """It, saying only what's its own in a swarm that runs on `model` at that `level`."""
+        return replace(
+            self,
+            model="" if self.model == model else self.model,
+            effort="" if self.effort == level else self.effort,
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -102,6 +129,14 @@ class Run:
     agents: tuple[tuple[str, str], ...]  # each one's name, and its prompt
     then: str = ""  # what to ask of one more session, given what they all said
     args: tuple[str, ...] = ()  # what Claude Code is given besides, in every session it starts
+    # Where an agent runs on a model or at an effort of its own: what Claude Code is given for
+    # each agent in turn, in place of `args`, and what's its own about each in words.
+    each: tuple[tuple[str, ...], ...] = ()
+    own: tuple[str, ...] = ()
+
+    def given(self, i: int) -> tuple[str, ...]:
+        """What Claude Code is given besides for the agent at `i`."""
+        return self.each[i] if self.each else self.args
 
     @property
     def alone(self) -> bool:
@@ -113,16 +148,27 @@ class Run:
         """It all as one prompt, for a single session of Claude Code to carry out.
 
         A swarm becomes instructions to run its agents as subagents, all at once, and then
-        do what follows `## then`, or failing that report what each one said.
+        do what follows `## then`, or failing that report what each one said. An agent with
+        a model or an effort of its own has it in brackets after its name.
         """
         if self.alone:
             return self.agents[0][1]
-        agents = "\n\n".join(f"## agent: {name}\n\n{asked}" for name, asked in self.agents)
+        own = self.own or ("",) * len(self.agents)
+        agents = "\n\n".join(
+            f"## agent: {name}{f' ({its})' if its else ''}\n\n{asked}"
+            for (name, asked), its in zip(self.agents, own, strict=True)
+        )
         after = self.then or "Tell me what each agent said, under its name."
+        bracketed = (
+            "Where a name is followed by a model or an effort in brackets, start that "
+            "subagent on that model and at that effort. "
+            if any(own)
+            else ""
+        )
         return (
             f"Use subagents for this. Start all {len(self.agents)} of the agents below at "
             "once, each as a subagent of its own, giving each exactly the prompt under its "
-            "name. Wait for every one of them to finish.\n\n"
+            f"name. {bracketed}Wait for every one of them to finish.\n\n"
             f"{agents}\n\n"
             f"## once they have all finished\n\n{after}"
         )
@@ -203,22 +249,35 @@ class Prompt:
         """What to start, with the blanks filled in: one agent for a prompt, or a swarm's lot.
 
         Claude Code is asked for `model` and for that much `effort`, or else the file's, and
-        given `args`, or else the file's, after those. Raises Unusable if they can't be made
-        sense of.
+        given `args`, or else the file's, after those. An agent of a swarm that has a model
+        or an effort of its own keeps it. Raises Unusable if they can't be made sense of.
         """
         asked = model if model in MODELS else self.model or MODEL
         level = effort if effort in EFFORTS else self.effort or EFFORT
         more = arguments(self.args if args is None else args)
-        given = ("--model", asked, "--effort", level, *more)
+
+        def given(model: str, level: str) -> tuple[str, ...]:
+            return ("--model", model, "--effort", level, *more)
+
         if not self.agents:
-            return Run(self.title, ((self.title, self.fill(values)),), args=given)
-        agents = []
+            return Run(self.title, ((self.title, self.fill(values)),), args=given(asked, level))
+        agents, each, own = [], [], []
         for agent in self.agents:
-            asked = "\n\n".join(part for part in (self.preamble, agent.body) if part)
+            body = "\n\n".join(part for part in (self.preamble, agent.body) if part)
+            its = agent.unlike(asked, level)
             for i in range(agent.copies):
                 name = agent.name if agent.copies == 1 else f"{agent.name} {i + 1}"
-                agents.append((name, self.fill(values, asked)))
-        return Run(self.title, tuple(agents), self.fill(values, self.then), given)
+                agents.append((name, self.fill(values, body)))
+                each.append(given(its.model or asked, its.effort or level))
+                own.append(its.own)
+        return Run(
+            self.title,
+            tuple(agents),
+            self.fill(values, self.then),
+            given(asked, level),
+            # Only a swarm with an agent that's unlike the rest says what each is given.
+            *((tuple(each), tuple(own)) if any(own) else ()),
+        )
 
 
 def _opening(text: str) -> tuple[list[str], str]:
@@ -269,15 +328,28 @@ def _sections(body: str) -> tuple[tuple[Agent, ...], str, str]:
         return (), "", ""
     agents, then = [], ""
     for match, after in zip(found, [*found[1:], None], strict=True):
-        text = body[match.end() : after.start() if after else len(body)].strip()
+        under = body[match.end() : after.start() if after else len(body)]
         if match[2]:
-            then = text
-        elif text:
+            then = under.strip()
+            continue
+        # The lines straight under its heading can say what runs it. The rest is what it's for.
+        lines, its = under.split("\n")[1:], {}
+        while lines and (said := _runs(lines[0])) and said[0] not in its:
+            its[said[0]] = said[1]
+            del lines[0]
+        if text := "\n".join(lines).strip():
             name, copies = match[1].strip(), 1
             if counted := COPIES.match(name):
                 name, copies = counted[1].strip(), max(1, min(int(counted[2]), MAX_COPIES))
-            agents.append(Agent(name or f"agent {len(agents) + 1}", text, copies))
+            agents.append(Agent(name or f"agent {len(agents) + 1}", text, copies, **its))
     return tuple(agents), body[: found[0].start()].strip(), then
+
+
+def _runs(line: str) -> tuple[str, str] | None:
+    """What a line says runs an agent: `model` or `effort`, and which. None if it's neither."""
+    key, value = _setting(line)
+    allowed = {"model": MODELS, "effort": EFFORTS}.get(key, ())
+    return (key, value.lower()) if value.lower() in allowed else None
 
 
 def library(root: Path | None = None) -> list[Prompt]:
@@ -370,8 +442,14 @@ def swarm(task: str, agents: Iterable[Agent], then: str = "") -> str:
         if not agent.body.strip():
             raise Unusable(f"Say what {name} is for.")
         copies = max(1, min(agent.copies, MAX_COPIES))
-        heading = f"## agent: {name}{f' x{copies}' if copies > 1 else ''}"
-        parts.append(f"{heading}\n{agent.body.strip()}")
+        lines = [f"## agent: {name}{f' x{copies}' if copies > 1 else ''}"]
+        lines += [f"model: {agent.model}"] if agent.model in MODELS else []
+        lines += [f"effort: {agent.effort}"] if agent.effort in EFFORTS else []
+        asked = agent.body.strip()
+        # A line apart from what runs it, and from anything it asks that reads like that.
+        if len(lines) > 1 or _runs(asked.split("\n")[0]):
+            lines.append("")
+        parts.append("\n".join([*lines, asked]))
     if any(SECTION.search(text) for text in (task, then, *(agent.body for agent in agents))):
         raise Unusable("No line in it can start with '## agent:', or be '## then'.")
     return "\n\n".join([*parts, *([f"## then\n{then.strip()}"] if then.strip() else [])])

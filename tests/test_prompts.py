@@ -249,6 +249,51 @@ def test_a_swarm_is_put_together_from_its_parts_and_comes_apart_again():
             prompts.swarm(task, crew, then)
 
 
+def test_an_agent_can_say_what_runs_it_and_keeps_that_whatever_runs_the_swarm():
+    text = prompts.swarm(
+        "Job.",
+        [
+            prompts.Agent("bugs", "Find bugs.", model="sonnet", effort="low"),
+            prompts.Agent("tests", "Model: opus\nis how it starts.", 2),
+            prompts.Agent("docs", "Read.", effort="max"),
+        ],
+    )
+    # What runs it is straight under its name, and a line apart from what it's for.
+    assert text == (
+        "Job.\n\n## agent: bugs\nmodel: sonnet\neffort: low\n\nFind bugs.\n\n"
+        "## agent: tests x2\n\nModel: opus\nis how it starts.\n\n"
+        "## agent: docs\neffort: max\n\nRead."
+    )
+    made = parse(text)
+    assert [(a.name, a.model, a.effort, a.own) for a in made.agents] == [
+        ("bugs", "sonnet", "low", "on Sonnet at low effort"),
+        ("tests", "", "", ""),
+        ("docs", "", "max", "at max effort"),
+    ]
+    assert made.agents[1].body == "Model: opus\nis how it starts."
+    # Each is given its own, and the rest what the swarm is: yours for the once, or the file's.
+    run = made.run({}, model="haiku")
+    assert run.args == ("--model", "haiku", "--effort", "high")
+    assert [run.given(i) for i in range(4)] == [
+        ("--model", "sonnet", "--effort", "low"),
+        ("--model", "haiku", "--effort", "high"),
+        ("--model", "haiku", "--effort", "high"),
+        ("--model", "haiku", "--effort", "max"),
+    ]
+    # One session is told which of its subagents to start on what.
+    asked = run.orchestration
+    assert "Where a name is followed by a model or an effort in brackets" in asked
+    assert "## agent: bugs (on Sonnet at low effort)\n\nJob.\n\nFind bugs." in asked
+    assert "## agent: tests 1\n\nJob." in asked and "## agent: docs (at max effort)\n\n" in asked
+    # One that says what the swarm does has nothing of its own, and only what oo knows of
+    # is read: the rest is what it's for.
+    same = parse("---\nmodel: sonnet\n---\n## agent: a\nMODEL: Sonnet\neffort: huge\nGo.")
+    assert same.agents == (prompts.Agent("a", "effort: huge\nGo.", model="sonnet"),)
+    run = same.run({})
+    assert run.each == () and run.given(0) == run.args == ("--model", "sonnet", "--effort", "high")
+    assert "brackets" not in parse(TASK).run({"branch": "b"}).orchestration
+
+
 def test_the_starters_are_two_prompts_and_a_swarm_that_say_where_theyre_sent(tmp_path):
     for draft in prompts.starters():
         prompts.save(draft, tmp_path)

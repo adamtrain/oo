@@ -2868,6 +2868,69 @@ def test_changing_a_swarm_shows_each_agent_to_change_or_take_out(world, tmp_path
     drive(scenario)
 
 
+def test_an_agent_of_a_swarm_can_run_on_a_model_and_at_an_effort_of_its_own(world, tmp_path):
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "self-review.md").write_text(SWARM)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        swarm = await writing(pilot, "ctrl+e", SwarmScreen)
+        model = swarm.query_one("#agent-model", Select)
+        effort = swarm.query_one("#agent-effort", Select)
+        own = swarm.query_one("#agent-own", Label)
+        # One that doesn't say runs on what the swarm does.
+        assert (model.value, effort.value, shown(own)) == ("sonnet", "low", "the swarm's")
+        model.value = "haiku"
+        await pilot.pause()
+        assert shown(own) == "its own"
+        assert agents_listed(swarm)[0] == "bugs  Haiku  Look for bugs."
+        # Where the swarm goes the rest go with it, and that one stays put.
+        swarm.query_one("#effort", Select).value = "max"
+        await pilot.pause()
+        assert (model.value, effort.value) == ("haiku", "max")
+        swarm.query_one("#agents", OptionList).highlighted = 1
+        await pilot.pause()
+        assert (model.value, effort.value, shown(own)) == ("sonnet", "max", "the swarm's")
+        effort.value = "xhigh"
+        await pilot.pause()
+        assert agents_listed(swarm)[1] == "tests  x2  extra high effort  Look for missing tests."
+        reads = shown(swarm.query_one("#reads", Static))
+        assert "A swarm of 3 agents: bugs on Haiku, tests x2 at extra high effort." in reads
+        # Choosing what the swarm has makes it the swarm's again.
+        effort.value = "max"
+        await pilot.pause()
+        assert shown(own) == "the swarm's" and agents_listed(swarm)[1].startswith("tests  x2  Look")
+        effort.value = "xhigh"
+        await pilot.pause()
+        await pilot.press("ctrl+s")
+        await pilot.pause()
+        assert (tmp_path / "prompts" / "self-review.md").read_text() == (
+            "---\nsend: background\nmodel: sonnet\neffort: max\n---\nReview {{branch}}.\n\n"
+            "## agent: bugs\nmodel: haiku\n\nLook for bugs.\n\n"
+            "## agent: tests x2\neffort: xhigh\n\nLook for missing tests.\n\n"
+            "## then\nMerge them.\n"
+        )
+        # Using it, what you choose for the once is for the rest: each keeps its own.
+        await pilot.press("enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        assert shown(fill.query_one("#kept", Static)) == (
+            "Whatever these say, bugs runs on Haiku, tests runs at extra high effort."
+        )
+        fill.query_one("#model", Select).value = "opus"
+        await pilot.pause()
+        fill.query_one("#background", Button).press()
+        await until(pilot, lambda: len(world.sessions) >= 3, "the agents")
+        assert sorted(s.extra for s in world.sessions[:3]) == [
+            ["--model", "haiku", "--effort", "max"],
+            ["--model", "opus", "--effort", "xhigh"],
+            ["--model", "opus", "--effort", "xhigh"],
+        ]
+
+    drive(scenario)
+
+
 def test_changing_a_prompt_can_move_it_and_say_how_its_run(library, tmp_path):
     folder = tmp_path / "prompts"
     (folder / "review" / "pr.md").write_text(

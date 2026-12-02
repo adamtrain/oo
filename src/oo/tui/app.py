@@ -1828,7 +1828,8 @@ class OoApp(App[None]):
     LibraryScreen #facts, ResultsScreen #facts { height: auto; margin-bottom: 1; }
     .write .row { margin-bottom: 0; }
     .write .also { width: 11; padding-left: 2; }
-    .write #model, .write #effort { width: 16; }
+    .write #model, .write #effort, .write #agent-model, .write #agent-effort { width: 16; }
+    .write #agent-own { width: 1fr; padding-left: 2; color: $text-muted; }
     .write #agent-copies { width: 6; }
     .write TextArea, .write #crew {
         height: 1fr; min-height: 3; margin-top: 1; padding: 0; background: transparent;
