@@ -176,7 +176,9 @@ were when it stopped.
 
 `oo ui` shows the same list, full screen, and keeps it up to date: it asks Ona again every 10
 seconds and GitHub every 60. Here the environments are in order of branch, A to Z, so each
-stays where it is when it starts or stops. Nothing in it takes the screen away: SSH, the
+stays where it is when it starts or stops. An environment on `main` that's less than 5 minutes
+old says `main (new)`: Ona takes a while to say which branch a new one has been put on, so it
+may be off `main` already. Nothing in it takes the screen away: SSH, the
 library and each environment's details all open over the list, which carries on underneath.
 
 The bottom line names the keys that do something where you are, most useful first, and `?`

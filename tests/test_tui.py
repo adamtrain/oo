@@ -476,6 +476,23 @@ def test_lists_environments_with_what_wants_a_look(world):
     drive(scenario)
 
 
+def test_one_on_main_thats_only_just_been_made_says_its_new(world):
+    world.envs = [
+        Env.from_json(raw_env("e-1", "main", "running", created=ago(minutes=2))),
+        Env.from_json(raw_env("e-2", "main", "running", created=ago(minutes=6))),
+        Env.from_json(raw_env("e-3", "sam/fde-9", "running", created=ago(minutes=2))),
+    ]
+    world.github = {}
+
+    async def scenario(pilot: Pilot) -> None:
+        assert branches(pilot) == ["main", "main (new)", "sam/fde-9"]  # oldest first on a branch
+        cell = fleet(pilot).query_one(EnvTable).get_row_at(1)[1]
+        looks = {cell.plain[span.start : span.end]: span.style for span in cell.spans}
+        assert looks == {"main": "bold", " (new)": render.FAINT}
+
+    drive(scenario)
+
+
 def test_the_list_is_in_order_of_branch_whatever_each_is_doing(world):
     world.envs = [
         Env.from_json(raw_env("e-1", "sam/fde-10", "running", active=ago(minutes=1))),

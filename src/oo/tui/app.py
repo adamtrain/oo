@@ -8,7 +8,7 @@ import threading
 import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, ClassVar
 
@@ -67,6 +67,9 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPIN_EVERY = 0.1
 
 FLAG = "▲"
+# What follows main in the list for an environment made this recently. It's on main for being
+# only just made, and may be off it already: Ona is a while saying where a new one has gone.
+NEW, NEW_FOR = " (new)", timedelta(minutes=5)
 # What the PR column says for a branch that has no pull request.
 NO_PR = "-"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
@@ -1021,6 +1024,10 @@ class FleetScreen(Screen[None]):
         envs = [env for _, members in sections for env in members]
         flagged = {e.id: self.wants(e, self._status(e), now) for e in envs}
         headings, cells = render.env_cells(envs, branch_prefix(), github=self.github)
+        at = headings.index("Branch")
+        for env, row in zip(envs, cells, strict=True):
+            if env.branch == "main" and env.created and now - env.created < NEW_FOR:
+                row[at] = Text.assemble(row[at], (NEW, render.FAINT))
         headings, cells = self._with_reviews(envs, headings, cells)
         if "Changes" in headings:
             at = headings.index("Changes")
