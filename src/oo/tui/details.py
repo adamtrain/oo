@@ -197,13 +197,14 @@ class DetailsScreen(Screen[None]):
         """
         if not self.is_mounted:
             return
-        focused, lead = self.focused, ""
+        focused = self.focused
+        lead: str | Text = ""
         tabs = self.query_one(TabbedContent)
         shown: list[footer.Key]
         around: list[footer.Key] = [("[ ]", "tabs"), ("o", "open"), ("esc", "list")]
         env = self.env
         if self.in_session:
-            lead = "Typing to Claude Code"
+            lead = footer.typing_to_claude()
             shown = [("ctrl+\\", "back to oo's keys")]
         elif isinstance(focused, Permission):
             always = f"always allow {focused.standing[1]}" if focused.standing else ""

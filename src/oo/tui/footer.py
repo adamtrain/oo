@@ -17,7 +17,12 @@ GAP = "  ·  "
 Key = tuple[str, str] | None
 
 
-def line(keys: Sequence[Key], width: int = 0, lead: str = "") -> Text:
+def typing_to_claude() -> Text:
+    """What leads the line while every key goes to Claude Code: a block of Claude's orange."""
+    return Text(" Typing to Claude Code ", style=f"bold {render.ON_CLAUDE} on {render.CLAUDE}")
+
+
+def line(keys: Sequence[Key], width: int = 0, lead: str | Text = "") -> Text:
     """`keys` as one line, after `lead` if there's anything to say first.
 
     They come most useful first. Given a `width`, the ones that don't fit are left off from
@@ -26,7 +31,8 @@ def line(keys: Sequence[Key], width: int = 0, lead: str = "") -> Text:
     fitting = [key for key in keys if key]
 
     def drawn() -> Text:
-        text = Text(lead, style=f"bold {render.ACCENT}")
+        text = Text(style=f"bold {render.ACCENT}")
+        text.append_text(lead) if isinstance(lead, Text) else text.append(lead)
         for i, (key, does) in enumerate(fitting):
             text.append(GAP if i or lead else "", style=render.FAINT)
             text.append(key, style="bold")

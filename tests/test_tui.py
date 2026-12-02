@@ -17,6 +17,7 @@ import textual.app
 import textual.pilot
 from conftest import raw_env
 from rich.console import Console
+from textual.color import Color
 from textual.pilot import Pilot
 from textual.widgets import (
     Button,
@@ -57,7 +58,7 @@ from oo.github import BranchStatus, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
 from oo.tui import app as tui
-from oo.tui import asking, clipboard, ops
+from oo.tui import asking, clipboard, footer, ops
 from oo.tui import details as details_module
 from oo.tui import help as key_help
 from oo.tui.app import EnvTable, FleetScreen, OoApp
@@ -3522,6 +3523,36 @@ def test_x_ends_a_session_for_good_once_youve_said_so(world):
         await until(pilot, lambda: world.ended == [("1111-busy", "oo-1")], "it to end there")
         await until(pilot, lambda: not screen.kept, "its tab to go")
         assert tab_names(screen) == ["Overview"]
+
+    drive(scenario)
+
+
+def test_a_session_is_framed_in_claudes_orange_only_while_what_you_type_goes_to_it(world):
+    orange = Color.parse(render.CLAUDE)
+
+    def frame(tab: KeptTab) -> tuple[str, Color]:
+        return tab.styles.border_top
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        hints = screen.query_one("#hints", Static)
+        await open_in(pilot, "o")
+        tab = await kept_tab(pilot, screen, "oo-1")
+        terminal = terminal_of(tab)
+        assert pilot.app.focused is terminal and frame(tab) == ("heavy", orange)
+        assert tab.border_title == "Typing to Claude Code"
+        assert shown(hints).startswith(str(footer.typing_to_claude()))
+        assert render.CLAUDE in str(footer.typing_to_claude().style)
+        size = terminal.size
+        # Out at the tabs the frame goes quiet and says nothing, and nothing else is orange.
+        await pilot.press("ctrl+backslash")
+        await pilot.pause()
+        assert frame(tab)[0] == "round" and frame(tab)[1] != orange and not tab.border_title
+        assert "Typing" not in shown(hints)
+        assert terminal.size == size  # the session isn't redrawn for it
+        await pilot.press("enter")
+        await pilot.pause()
+        assert frame(tab) == ("heavy", orange) and tab.border_title == "Typing to Claude Code"
 
     drive(scenario)
 

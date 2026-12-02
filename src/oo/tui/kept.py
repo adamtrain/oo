@@ -26,10 +26,18 @@ class KeptTab(Vertical):
     wait their turn.
     """
 
-    DEFAULT_CSS = """
-    KeptTab { height: 1fr; }
-    KeptTab .state { height: auto; padding: 0 1; }
+    # The frame is always there, so the session keeps its size as the cursor comes and goes.
+    # With the cursor in it, it's heavy and Claude's orange: the one frame in oo that is.
+    DEFAULT_CSS = f"""
+    KeptTab {{ height: 1fr; border: round $panel; }}
+    KeptTab:focus-within {{
+        border: heavy {render.CLAUDE};
+        border-title-color: {render.ON_CLAUDE}; border-title-background: {render.CLAUDE};
+        border-title-style: bold;
+    }}
+    KeptTab .state {{ height: auto; padding: 0 1; }}
     """
+    TYPING = "Typing to Claude Code"  # what the frame says while the cursor is in the session
 
     class Ended(Message):
         """Claude Code has exited, so the session is over."""
@@ -96,6 +104,12 @@ class KeptTab(Vertical):
         self._reaching = False
         if self._wanted and self.showing:
             self.terminal.focus()
+
+    def on_descendant_focus(self) -> None:
+        self.border_title = self.TYPING
+
+    def on_descendant_blur(self) -> None:
+        self.border_title = ""
 
     @property
     def showing(self) -> bool:

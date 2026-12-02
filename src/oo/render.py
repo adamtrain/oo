@@ -19,6 +19,9 @@ GREEN = "#1fbf8f"
 AMBER = "#eb9a12"
 PURPLE = "#a871f7"
 BLUE = "#3b9eff"
+# Claude's own orange. It marks where what you type goes to Claude Code, and nothing else.
+CLAUDE = "#d97757"
+ON_CLAUDE = "#1a1a1a"  # what's written on it
 
 PR_LOOKS = {
     "draft": FAINT,
