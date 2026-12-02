@@ -114,6 +114,10 @@ class DetailsScreen(Screen[None]):
         self.summary = ""  # what Claude last wrote about them
         self.summary_of = ""  # the fingerprint of the changes it wrote that about
         self._looking = False
+        self._again = False  # whether r has asked for the summary again, and is yet to get it
+        self._cleared = False  # whether the last one is off the screen until that comes
+        self._writing = False  # whether Claude is writing one now
+        self._asking = threading.Lock()  # held to decide whether there's more looking to do
         self._count = 0
         self._reports: dict[str, str] = {}  # what each report tab says, by the tab's ID
         self._groups: list[_Group] = []
@@ -242,7 +246,7 @@ class DetailsScreen(Screen[None]):
                 self.fleet.github_key(env),
                 ("i", "ignore threads") if found and self._ignorable(found) else None,
                 *around,
-                ("r", "refresh"),
+                ("r", "refresh, rewrite summary" if self._summarizable else "refresh"),
                 ("u", "copy summary") if self.summary else None,
                 ("s", "start" if env.phase == "stopped" else "stop"),
                 ("l", "library"),
@@ -330,18 +334,36 @@ class DetailsScreen(Screen[None]):
             )
         )
 
+    @property
+    def _summarizable(self) -> bool:
+        """Whether there's anything for Claude to write a summary of, as far as git has said."""
+        return self.env.running and self.changes is not None and not self.changes.empty
+
     def look(self, again: bool = False) -> None:
-        """Ask git what's changed, and Claude what for if that's new or it's asked `again`."""
+        """Ask git what's changed, and Claude what for if that's new or it's asked `again`.
+
+        Asked `again` while it's already looking, it still gets its summary: from this look
+        if Claude hasn't been asked yet, and from another straight after if it's been decided
+        there's nothing new to say. While Claude is writing one, that's the one it gets.
+        Either way the last summary goes from the screen at once, to show it's been heard.
+        """
         self._facts()
         if not self.env.running:
             self._stopped()
             return
-        if self._looking:
+        with self._asking:
+            if again and not self._writing:
+                self._again = True
+            if again and self._summarizable:
+                self._cleared = True
+            looking, self._looking = self._looking, True
+        if self._cleared:
+            self._show_summary()
+        if looking:
             return
-        self._looking = True
         if self.changes is None:
             self.query_one("#changes", Static).update(render.working("Asking git…"))
-        threading.Thread(target=self._look, args=(again,), daemon=True).start()
+        threading.Thread(target=self._look, daemon=True).start()
 
     def _stopped(self) -> None:
         env = self.env
@@ -354,34 +376,60 @@ class DetailsScreen(Screen[None]):
                 Text("None yet. It's written once the environment is running.", style=render.FAINT)
             )
 
-    def _look(self, again: bool) -> None:
-        """The asking, which takes a while. Runs off to one side."""
+    def _look(self) -> None:
+        """The asking, which takes a while. Runs off to one side, until there's no more to ask."""
+        try:
+            while True:
+                self._look_once()
+                with self._asking:
+                    if not self._again:
+                        self._looking = False
+                        return
+        except BaseException:
+            self._looking = False
+            raise
+
+    def _look_once(self) -> None:
         env = self.env
         try:
-            try:
-                ops.ensure_ssh(env.id)
-                found = changes.fetch(env.id, env.checkout)
-            except ops.ERRORS as e:
-                said = " ".join(part for part in ops.problem(e) if part)
-                self._on_ui(self._changes_failed, said)
-                return
-            self._on_ui(self._show_changes, found)
-            if found.empty:
-                self.summary = self.summary_of = ""
-            if found.empty or (self.summary_of == found.fingerprint and not again):
+            ops.ensure_ssh(env.id)
+            found = changes.fetch(env.id, env.checkout)
+        except ops.ERRORS as e:
+            with self._asking:
+                asked, self._again, self._cleared = self._cleared, False, False
+            said = " ".join(part for part in ops.problem(e) if part)
+            self._on_ui(self._changes_failed, said)
+            # Git never said, so what Claude last wrote, if anything, is still all there is.
+            if asked and self.summary:
                 self._on_ui(self._show_summary)
-                return
-            self._on_ui(self._show_summary, True)
-            try:
-                wrote = summary.generate(summary.prompt(env, found, self.status))
-            except summary.SummaryError as e:
-                said = " ".join(part for part in (str(e), e.hint) if part)
-                self._on_ui(self.query_one("#summary", Static).update, render.error_line(said))
-                return
-            self.summary, self.summary_of = wrote, found.fingerprint
+            elif asked:
+                self._on_ui(self.query_one("#summary", Static).update, "")
+            return
+        self._on_ui(self._show_changes, found)
+        if found.empty:
+            self.summary = self.summary_of = ""
+        with self._asking:
+            again, self._again = self._again, False
+            self._writing = not found.empty and (again or self.summary_of != found.fingerprint)
+            if not self._writing:
+                self._cleared = False
+        if not self._writing:
             self._on_ui(self._show_summary)
+            return
+        self._on_ui(self._show_summary, True)
+        problem = ""
+        try:
+            wrote = summary.generate(summary.prompt(env, found, self.status))
+        except summary.SummaryError as e:
+            problem = " ".join(part for part in (str(e), e.hint) if part)
         finally:
-            self._looking = False
+            with self._asking:
+                self._writing = self._cleared = False
+        if problem:
+            self._on_ui(self.query_one("#summary", Static).update, render.error_line(problem))
+            return
+        self.summary, self.summary_of = wrote, found.fingerprint
+        self._on_ui(self._show_summary)
 
     def _on_ui(self, callback, *args) -> None:
         # It fails once this screen, or oo, has gone.
@@ -420,13 +468,16 @@ class DetailsScreen(Screen[None]):
         self.query_one("#changes", Static).update(Text("\n").join(lines))
 
     def _show_summary(self, rewriting: bool = False) -> None:
-        """Show what Claude wrote. While it's `rewriting`, the last one stays up to read."""
+        """Show what Claude wrote. While it's `rewriting`, the last one stays up to read.
+
+        Unless r asked for it: then the last one goes, so it's plain that it's being done.
+        """
         box = self.query_one("#summary", Static)
-        if rewriting and self.summary:
+        if self._cleared or (rewriting and not self.summary):
+            box.update(render.working("Asking Claude…"))
+        elif rewriting:
             note = "*The changes have moved on since this was written. Claude is writing it again…*"
             box.update(Markdown(f"{self.summary}\n\n{note}"))
-        elif rewriting:
-            box.update(render.working("Asking Claude…"))
         elif not self.summary:
             box.update(Text("Nothing has changed, so there's nothing to say.", style=render.FAINT))
         else:

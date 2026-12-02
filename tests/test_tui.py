@@ -1215,16 +1215,44 @@ def test_the_keys_for_loose_ends_are_nothing_until_a_prompt_is_on_them(world, tm
         assert hotkey.value == "none"
         await pilot.pause()
         assert "overview" not in shown(write.query_one("#reads", Static))
+        # Each choice names the blank that's for it, and nothing warns of one until it's chosen.
+        offered = [str(said) for said, _ in hotkey._options]
+        assert (
+            offered[1] == "a in an environment's overview: its unresolved threads go in {{threads}}"
+        )
+        assert offered[2] == "f in an environment's overview: its failed checks go in {{checks}}"
+        warning, write_keys = write.query_one("#missing", Static), write.query_one(".keys", Static)
+        assert not warning.display and "ctrl+t" not in shown(write_keys)
+        await pilot.press("ctrl+t")
+        assert area(write, "text").text == "See to these."
+        # On a key without its blank, it's warned of on a line of its own, and a key adds it.
         hotkey.value = "threads"
         await pilot.pause()
-        reads = shown(write.query_one("#reads", Static))
-        assert "On a in an environment's overview, but not told its pull request's" in reads
-        assert "unresolved review threads until it has a {{threads}} blank." in reads
-        area(write, "text").text = "See to these:\n\n{{threads}}"
+        assert warning.display and shown(warning) == (
+            "On a in an environment's overview, but not told its pull request's unresolved "
+            "review threads until it has a {{threads}} blank."
+        )
+        assert "overview" not in shown(write.query_one("#reads", Static))
+        assert shown(write_keys).startswith("ctrl+s save  ·  ctrl+t add {{threads}}  ·  ")
+        area(write, "text").text = "See to these:\n\n"
+        area(write, "text").focus()
+        area(write, "text").move_cursor(area(write, "text").document.end)
+        await pilot.press("ctrl+t")
         await pilot.pause()
+        assert area(write, "text").text == "See to these:\n\n{{threads}}"
+        # With it, the warning and its key go, and what the key is given is said instead.
+        assert not warning.display and "ctrl+t" not in shown(write_keys)
         reads = shown(write.query_one("#reads", Static))
         assert "oo fills in threads from the environment." in reads
         assert "with its pull request's unresolved review threads in {{threads}}." in reads
+        # On both keys, each blank is added in turn.
+        hotkey.value = "threads, checks"
+        await pilot.pause()
+        assert "failed checks until it has a {{checks}} blank." in shown(warning)
+        assert "ctrl+t add {{checks}}" in shown(write_keys)
+        hotkey.value = "threads"
+        await pilot.pause()
+        assert not warning.display
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert pilot.app.screen is library
@@ -3602,6 +3630,109 @@ def test_the_last_summary_stays_up_while_the_next_is_written(world, monkeypatch)
         await pilot.pause()
         assert "Summary 2." in text_of(screen, "#summary")
         assert "writing it again" not in text_of(screen, "#summary")
+
+    drive(scenario)
+
+
+def test_r_has_the_summary_rewritten_and_clears_the_last_one_meanwhile(world, monkeypatch):
+    waiting = threading.Event()
+
+    def generate(text, timeout=180):
+        world.summaries.append(text)
+        if len(world.summaries) > 1:
+            waiting.wait(5)
+        return f"Summary {len(world.summaries)}."
+
+    monkeypatch.setattr(summary, "generate", generate)
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        # The bottom line says what r is for here, beyond looking at it all again.
+        assert "r refresh, rewrite summary" in keys(screen)
+        await pilot.press("r")
+        await until(pilot, lambda: len(world.summaries) == 2, "Claude to be asked again")
+        await pilot.pause()
+        # The last one goes at once, so that it's plain it's being written again.
+        shown_now = text_of(screen, "#summary")
+        assert "Asking Claude…" in shown_now and "Summary 1." not in shown_now
+        # Asking again while it's being written asks for nothing more: this is the one.
+        await pilot.press("r")
+        await pilot.pause()
+        assert "Asking Claude…" in text_of(screen, "#summary")
+        waiting.set()
+        await until(pilot, lambda: not screen._looking, "it to finish")
+        await pilot.pause()
+        assert "Summary 2." in text_of(screen, "#summary")
+        assert len(world.summaries) == 2
+
+    drive(scenario)
+
+
+def test_r_still_has_the_summary_rewritten_while_git_is_being_asked(world, monkeypatch):
+    asking, waiting = threading.Event(), threading.Event()
+
+    def fetch(env_id, checkout, timeout=60):
+        world.asked_git.append(env_id)
+        if len(world.asked_git) > 1:
+            asking.set()
+            waiting.wait(5)
+        return world.changes
+
+    monkeypatch.setattr(changes, "fetch", fetch)
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        assert len(world.summaries) == 1
+        # Its time comes round, and oo looks again of its own accord: nothing's different, so
+        # it wouldn't ask Claude. r is pressed while git has yet to answer.
+        screen.look()
+        await until(pilot, asking.is_set, "git to be asked")
+        await pilot.press("r")
+        await pilot.pause()
+        # It's heard at once, before git has answered.
+        shown_now = text_of(screen, "#summary")
+        assert "Asking Claude…" in shown_now and "(take 1)" not in shown_now
+        waiting.set()
+        await until(pilot, lambda: not screen._looking, "it to finish")
+        await pilot.pause()
+        assert len(world.summaries) == 2 and "(take 2)" in text_of(screen, "#summary")
+        # It was the look already under way that wrote it, with no other after it.
+        assert len(world.asked_git) == 2
+
+    drive(scenario)
+
+
+def test_the_last_summary_comes_back_when_r_cant_reach_the_environment(world, monkeypatch):
+    def fetch(env_id, checkout, timeout=60):
+        world.asked_git.append(env_id)
+        if len(world.asked_git) > 1:
+            raise OnaError("the environment isn't answering")
+        return world.changes
+
+    monkeypatch.setattr(changes, "fetch", fetch)
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.press("r")
+        await until(pilot, lambda: len(world.asked_git) == 2, "git to be asked again")
+        await until(pilot, lambda: not screen._looking, "it to finish")
+        await pilot.pause()
+        assert "isn't answering" in text_of(screen, "#changes")
+        assert "(take 1)" in text_of(screen, "#summary") and len(world.summaries) == 1
+
+    drive(scenario)
+
+
+def test_r_names_no_summary_to_rewrite_where_nothing_has_changed(world):
+    world.changes = Changes()
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        assert "r refresh" in keys(screen) and "rewrite summary" not in keys(screen)
+        await pilot.press("r")
+        await until(pilot, lambda: len(world.asked_git) == 2, "git to be asked again")
+        await until(pilot, lambda: not screen._looking, "it to finish")
+        assert world.summaries == []
 
     drive(scenario)
 

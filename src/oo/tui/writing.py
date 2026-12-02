@@ -6,7 +6,7 @@ each is for, and what to make of their answers.
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import replace
 from pathlib import Path
 from typing import Any, ClassVar
@@ -25,6 +25,7 @@ from textual.widgets.text_area import Selection
 from .. import prompts, render
 from ..prompts import (
     BACKGROUND,
+    BLANK,
     CHECKS,
     COPY,
     DESKTOP,
@@ -77,9 +78,9 @@ KEYED = {
 NO_KEY = "none"
 ON_KEYS = {
     NO_KEY: "None",
-    THREADS: "a in an environment's overview, for its pull request's unresolved threads",
-    CHECKS: "f in an environment's overview, for its pull request's failed checks",
-    f"{THREADS}, {CHECKS}": "Both a and f in an environment's overview",
+    THREADS: "a in an environment's overview: its unresolved threads go in {{threads}}",
+    CHECKS: "f in an environment's overview: its failed checks go in {{checks}}",
+    f"{THREADS}, {CHECKS}": "Both a and f in an environment's overview: {{threads}} and {{checks}}",
 }
 # What a new blank is called until you type over it.
 NAME = "name"
@@ -135,26 +136,28 @@ def described(prompt: Prompt, settings: bool = True) -> Text:
     if settings and prompt.args:
         said.append(f" Claude Code is also given {prompt.args}.")
     if settings:
-        said.append_text(keyed(prompt))
+        blanks = {blank.name for blank in prompt.blanks}
+        for told in (True, False):
+            if keys := [key for key in prompt.keys if (key in blanks) == told]:
+                said.append(" ").append_text(keyed(keys, told))
     return said
 
 
-def keyed(prompt: Prompt) -> Text:
-    """What being on a key in an environment's overview means for a prompt or swarm.
+def keyed(keys: Iterable[str], told: bool) -> Text:
+    """What being on `keys` in an environment's overview means for a prompt or swarm.
 
-    One with no blank for what the key is about is told nothing of it, which is said.
+    `told` is whether it has the blank each key is for. One without is told nothing of what
+    the key is about, which is a warning.
     """
-    said = Text()
-    blanks = {blank.name for blank in prompt.blanks}
-    for name in prompt.keys:
+    parts = []
+    for name in keys:
         key, about = KEYED[name]
-        said.append(" On ").append(key, style="bold").append(" in an environment's overview, ")
-        told = "with" if name in blanks else "but not told"
-        said.append(f"{told} its pull request's {about}")
-        said.append(" in " if name in blanks else " until it has a ")
-        said.append(f"{{{{{name}}}}}", style=render.ACCENT)
-        said.append("." if name in blanks else " blank.")
-    return said
+        said = Text("On ").append(key, style="bold").append(" in an environment's overview, ")
+        said.append(f"{'with' if told else 'but not told'} its pull request's {about}")
+        said.append(" in " if told else " until it has a ")
+        said.append(f"{{{{{name}}}}}", style=render.ACCENT if told else "bold")
+        parts.append(said.append("." if told else " blank."))
+    return Text(" ", style="" if told else render.AMBER).join(parts)
 
 
 class _Write(ModalScreen[Prompt | None]):
@@ -168,6 +171,7 @@ class _Write(ModalScreen[Prompt | None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("ctrl+s", "save", show=False, priority=True),
         Binding("ctrl+f", "blank", show=False, priority=True),
+        Binding("ctrl+t", "its_blank", show=False, priority=True),
         Binding("ctrl+o", "more", show=False, priority=True),
         Binding("escape", "cancel", show=False),
     ]
@@ -259,6 +263,7 @@ class _Write(ModalScreen[Prompt | None]):
                 )
             yield from self.asks()
             yield Static("", id="reads")
+            yield Static("", id="missing")
             yield Static("", id="problem")
             with Horizontal(classes="buttons"):
                 yield Button("Save", variant="primary", id="save")
@@ -290,7 +295,10 @@ class _Write(ModalScreen[Prompt | None]):
 
     def _keys(self) -> None:
         more = None if self.query_one("#more").display else ("ctrl+o", "arguments")
-        keys = [("ctrl+s", "save"), *self.KEYS, more, ("esc", "cancel")]
+        # The blank its key is for comes first while it's missing: without it, the key is
+        # of little use.
+        its = [("ctrl+t", f"add {{{{{name}}}}}") for name in self.missing()[:1]]
+        keys = [("ctrl+s", "save"), *its, *self.KEYS, more, ("esc", "cancel")]
         width = min(self.size.width * 95 // 100, 110) - 6
         self.query_one(".keys", Static).update(footer.line(keys, width))
 
@@ -328,8 +336,29 @@ class _Write(ModalScreen[Prompt | None]):
         if name:
             said.append(f"Kept as {tilde(path)}. ", style=render.FAINT)
         said.append_text(self.makes(name, path))
+        # The key it's on, and on a line of its own, any blank that key is for and it lacks.
+        missing = self.missing()
+        if told := [key for key in self.keys() if key not in missing]:
+            said.append(" ").append_text(keyed(told, True))
         self.query_one("#reads", Static).update(said)
+        warning = self.query_one("#missing", Static)
+        warning.display = bool(missing)
+        warning.update(keyed(missing, False))
         self.query_one("#problem", Static).update("")
+        self._keys()
+
+    def keys(self) -> tuple[str, ...]:
+        """The keys in an environment's overview that it's on, as the screen stands."""
+        return prompts.keys(self.settings()["keys"])
+
+    def written(self) -> str:
+        """Everything it asks, as it stands on the screen, whether or not a file could say it."""
+        return "\n".join(area.text for area in self.query(TextArea))
+
+    def missing(self) -> list[str]:
+        """The keys it's on whose blank is nowhere in what it asks."""
+        blanks = {match[1] for match in BLANK.finditer(self.written())}
+        return [key for key in self.keys() if key not in blanks]
 
     def makes(self, name: str, path: Path) -> Text:
         """What oo makes of what it asks, as it stands."""
@@ -339,12 +368,7 @@ class _Write(ModalScreen[Prompt | None]):
             return Text()
         if not asked.strip():
             return Text()
-        return self.reads(prompts.parse(asked, name, path))
-
-    def reads(self, made: Prompt) -> Text:
-        """What oo makes of it, and of the key that's chosen for it."""
-        keys = prompts.keys(self.settings()["keys"])
-        return described(made, settings=False).append_text(keyed(replace(made, keys=keys)))
+        return described(prompts.parse(asked, name, path), settings=False)
 
     @on(Input.Submitted)
     def _next(self) -> None:
@@ -357,6 +381,16 @@ class _Write(ModalScreen[Prompt | None]):
         area.insert("{{" + NAME + "}}", (row, column))
         # Its name is picked out, to type over.
         area.selection = Selection((row, column + 2), (row, column + 2 + len(NAME)))
+        area.focus()
+
+    def action_its_blank(self) -> None:
+        """The blank that the key it's on is for, where the cursor is, if it hasn't one."""
+        missing = self.missing()
+        if not missing:
+            self.app.bell()
+            return
+        area = self.focused if isinstance(self.focused, TextArea) else self.query(TextArea).first()
+        area.insert(f"{{{{{missing[0]}}}}}")
         area.focus()
 
     def action_more(self) -> None:
@@ -606,6 +640,10 @@ class SwarmScreen(_Write):
         self._list()
         self._read()
 
+    def written(self) -> str:
+        # The fields only have the agent being written: the rest are as they were left.
+        return "\n".join([super().written(), *(agent.body for agent in self.agents)])
+
     def text(self) -> str:
         job = self.query_one("#job", TextArea).text
         agents = [agent.unlike(*self._swarms()) for agent in self.agents]
@@ -627,7 +665,8 @@ class SwarmScreen(_Write):
             )
         except Unusable:
             return Text()
-        return self.reads(replace(prompts.parse(asked, name, path), model=model, effort=effort))
+        made = replace(prompts.parse(asked, name, path), model=model, effort=effort)
+        return described(made, settings=False)
 
     def stands(self) -> Any:
         texts = [self.query_one(f"#{each}", TextArea).text for each in ("job", "then")]

@@ -483,7 +483,8 @@ something of you, and is its overview:
 - **Summary of changes:** a few lines from Claude on what the changes do, to remind you what
   each environment is up to. oo writes it the first time you open the environment and keeps
   it while `oo ui` is open. Whenever the changes move on, oo has it written again, with the
-  last one left up to read meanwhile.
+  last one left up to read meanwhile. `r` has it written again whenever you like, and
+  clears the last one at once to show that it is.
 
 - **Environment:** its repository, branch, folder, ticket, pull request, when it was created
   and last active, and its ID, a line each. The pull request's link is followed by how it
@@ -676,6 +677,11 @@ write it, is none, `a`, `f` or both:
 - **`a`** is for its pull request's unresolved review threads. Put `{{threads}}` where the
   prompt should say what they are.
 - **`f`** is for its pull request's failed checks. Put `{{checks}}` where it should list them.
+
+Each choice names its blank. While something on a key hasn't the blank for it, a warning
+under what it asks says it won't be told what the key is about, and `ctrl+t` puts the blank
+in where the cursor is. It can be saved without: a prompt may as well tell Claude to look
+them up itself.
 
 Pressing the key uses the prompt as it would be used from the library, with its blanks
 filled in from the environment, and sends it where it says it's sent. You're only asked
