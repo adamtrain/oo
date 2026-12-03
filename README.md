@@ -370,8 +370,10 @@ CI column of one that's left out. It's the pull request that's left out, not the
 new one from the same branch is updated like any other.
 
 GitHub says no when the base has nothing new, and oo passes that on: the checks need
-running again some other way. The environment's own copy of the branch is behind
-afterwards, so pull there before pushing more.
+running again some other way. With oo updating branches itself, it updates that one once
+its base moves on, and being told no doesn't count towards the updates running. The
+environment's own copy of the branch is behind after an update, so pull there before
+pushing more.
 
 The SSH terminal is a real one, in a box. `ctrl+\` hides it and leaves the session running,
 and `o` then `t` brings it back. It closes itself when you exit the shell. The mouse wheel scrolls back.

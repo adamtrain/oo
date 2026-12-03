@@ -408,6 +408,7 @@ class PullRequest:
     queue: int = 0  # how many are in that queue with it
     id: str = ""  # what GitHub knows it by, which is what it takes to change anything about it
     head: str = ""  # the latest commit on its branch
+    base: str = ""  # the latest commit on the branch it's to be merged into
     mine: bool = False  # whether you opened it
     automerge: bool = False  # whether GitHub is to merge it itself, once it can
     # What programs have said on it that hasn't been judged yet: each comment's ID, and when
@@ -477,6 +478,7 @@ class PullRequest:
             queue=_dig(data, "mergeQueueEntry", "mergeQueue", "entries", "totalCount") or 0,
             id=data.get("id") or "",
             head=data.get("headRefOid") or "",
+            base=_dig(data, "baseRef", "target", "oid") or "",
             mine=data.get("viewerDidAuthor") is True,
             automerge=isinstance(data.get("autoMergeRequest"), dict),
             unjudged=_unjudged(data, ignored or {}, judged),
@@ -523,7 +525,7 @@ BRIEF = (
 )
 # The last few commits come too, to tell an approval of the work as it stands from an older one.
 MORE = (
-    " id headRefOid viewerDidAuthor"
+    " id headRefOid baseRef { target { oid } } viewerDidAuthor"
     " title mergeable updatedAt reviewRequests { totalCount }"
     " comments(last: 30) { totalCount nodes { id createdAt lastEditedAt viewerDidAuthor"
     " author { __typename } reactionGroups { viewerHasReacted } } }"

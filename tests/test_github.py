@@ -196,6 +196,12 @@ def test_a_pull_request_knows_whose_it_is_and_whether_updating_it_would_help():
     mine = {"id": "PR_12", "headRefOid": "c" * 40, "viewerDidAuthor": True}
     pr = PullRequest.from_json({**MORE, **mine})
     assert (pr.id, pr.head, pr.mine) == ("PR_12", "c" * 40, True)
+    # Where its base has got to says when there's something new to update it with. A base
+    # that's been deleted has got nowhere.
+    based = PullRequest.from_json({**MORE, "baseRef": {"target": {"oid": "b" * 40}}})
+    assert (based.base, pr.base) == ("b" * 40, "")
+    assert PullRequest.from_json({**MORE, "baseRef": None}).base == ""
+    assert "baseRef { target { oid } }" in github.MORE
     # Its checks have failed, so updating its branch would run them again.
     assert pr.failing and not PullRequest.from_json(MORE).mine
     # Not in the merge queue, once it's merged, or while nothing has failed.

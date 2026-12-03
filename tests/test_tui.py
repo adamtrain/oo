@@ -1565,6 +1565,71 @@ def test_failed_checks_have_the_branch_updated_until_they_pass_or_its_given_up(w
     drive(scenario)
 
 
+def test_a_branch_with_all_of_its_base_is_updated_once_its_base_moves_on(world, tmp_path):
+    failing(world, base="a" * 40)
+    world.wont_update = github.UpToDate("There are no new commits on the base branch.")
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "settings.json").write_text('{"auto_update": true, "max_updates": 1}')
+
+    async def scenario(pilot: Pilot) -> None:
+        # GitHub has nothing to update it with, which oo says, and what it's waiting for.
+        assert world.updated == [("PR_7", "c" * 40, "merge")]
+        nothing = "! #7 on sam/busy already has all of its base, so there's nothing to update"
+        assert nothing in logged(pilot)
+        assert "  oo will update it once its base moves on." in logged(pilot)
+        # Not again while its base is where it was.
+        await asked_again(pilot)
+        assert len(world.updated) == 1
+        # Its base has moved on, so there's something to update it with now. Being told no
+        # wasn't an update, so the one the settings allow is still to come.
+        world.wont_update = None
+        failing(world, base="b" * 40)
+        await asked_again(pilot)
+        assert len(world.updated) == 2
+        assert "✓ Merged its base into the branch of #7 on sam/busy" in logged(pilot)
+        assert "still fails" not in logged(pilot)
+        # That one went through, so its base moving on again is no reason for another.
+        failing(world, base="d" * 40)
+        await asked_again(pilot)
+        assert len(world.updated) == 2
+        # Failing on what came of it, that's the one update running, and it's left to you.
+        failing(world, head="e" * 40, base="d" * 40)
+        await asked_again(pilot)
+        assert len(world.updated) == 2
+        assert logged(pilot).count("! #7 on sam/busy still fails after 1 update") == 1
+
+    drive(scenario)
+
+
+def test_a_branch_you_updated_yourself_waits_for_its_base_as_well(world, updating):
+    passed = github.Checks("passing", passed=27)
+    yours = PullRequest(7, "open", PR_URL, checks=passed, id="PR_7", mine=True)
+    world.github["1111-busy"] = BranchStatus(pr=yours, pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        # Left out of oo's own updates, it's told no when you ask, and oo won't be back.
+        await on_github(pilot, "u")
+        await settle(pilot)
+        failing(world, base="a" * 40)
+        await asked_again(pilot)
+        world.wont_update = github.UpToDate("There are no new commits on the base branch.")
+        await on_github(pilot, "m")
+        await until(pilot, lambda: world.updated, "GitHub to be asked")
+        await settle(pilot)
+        assert "! #7 on sam/busy already has all of its base" in logged(pilot)
+        assert "once its base moves on" not in logged(pilot)
+        # Put back, it has nothing new to be updated with until its base moves on.
+        world.wont_update = None
+        await on_github(pilot, "u")
+        await settle(pilot)
+        assert len(world.updated) == 1
+        failing(world, base="b" * 40)
+        await asked_again(pilot)
+        assert len(world.updated) == 2
+
+    drive(scenario)
+
+
 def test_some_pull_requests_are_never_updated_without_being_asked(world, updating):
     spared = [
         {"mine": False},

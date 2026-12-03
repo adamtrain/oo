@@ -196,6 +196,9 @@ class FleetScreen(Screen[None]):
         # how many times running oo has updated each without being asked.
         self.manual: set[str] = store.load_manual()
         self._updated: dict[str, str] = {}
+        # The commit of its base that each one's branch already had all of, when GitHub
+        # said there was nothing to update it with: it's updated once its base moves on.
+        self._caught_up: dict[str, str] = {}
         # What you've changed about a pull request's merging, by address, and when: an
         # answer GitHub was asked for before then doesn't know of it.
         self._ours: dict[str, tuple[float, dict[str, Any]]] = {}
@@ -565,6 +568,7 @@ class FleetScreen(Screen[None]):
             pulls = ((env, self._pull(env)) for env in self.envs)
             watched = {self._address(env, pull) for env, pull in pulls if pull and pull.open}
             self._updated = {k: v for k, v in self._updated.items() if k in watched}
+            self._caught_up = {k: v for k, v in self._caught_up.items() if k in watched}
             self._tries = {k: v for k, v in self._tries.items() if k in watched}
             strays = self.manual - watched
         ids = self.oo.ignored.keys() | self.oo.judged.keys() | self.oo.assumed.keys()
@@ -688,7 +692,8 @@ class FleetScreen(Screen[None]):
         one because it isn't finished, nor one with conflicts, which GitHub can't update,
         nor one you've said to leave out. Each is updated once from any one commit, and
         left to you once it's been updated as many times running as the settings allow,
-        and still fails.
+        and still fails. One that already had all of its base when that was tried is
+        updated from the same commit once its base has moved on.
         """
         seen = set()
         for env in self.envs:
@@ -701,10 +706,14 @@ class FleetScreen(Screen[None]):
                 store.save_manual(self.manual)
             if pull.checks and pull.checks.state == "passing":
                 self._tries.pop(key, None)
+                self._caught_up.pop(key, None)
             wanted = self.settings.auto_update and pull.mine and pull.failing
             fit = pull.state != "draft" and not pull.conflicts and key not in self.manual
-            if not (wanted and fit) or self._updated.get(key) == pull.head:
+            had = self._caught_up.get(key)
+            moved = bool(had and pull.base and pull.base != had)
+            if not (wanted and fit) or (self._updated.get(key) == pull.head and not moved):
                 continue
+            self._caught_up.pop(key, None)
             most = self.settings.max_updates
             if most and self._tries.get(key, 0) >= most:
                 self._updated[key] = pull.head  # so that it's only said once
@@ -732,6 +741,7 @@ class FleetScreen(Screen[None]):
         else:
             key = self._address(env, pull)
             self._updated[key] = pull.head
+            self._caught_up.pop(key, None)
             # Asking for it yourself starts the count again.
             self._tries[key] = self._tries.get(key, 0) + 1 if auto else 0
             self.spawn(partial(self._update, env, pull, auto))
@@ -743,14 +753,29 @@ class FleetScreen(Screen[None]):
         try:
             github.update_branch(pull.id, pull.head, self.settings.update_method)
         except github.UpToDate:
-            nothing = f"{where} already has all of its base, so there's nothing to update it with."
-            self.on_ui(self._not_updated, nothing, auto)
+            self.on_ui(self._nothing_new, env, pull, auto)
         except GitHubError as e:
             self.on_ui(self._not_updated, f"Couldn't update the branch of {where}.", auto, str(e))
         else:
             self.on_ui(self._branch_updated, where, auto)
         finally:
             self.say.doing("")
+
+    def _nothing_new(self, env: Env, pull: PullRequest, auto: bool) -> None:
+        """GitHub had nothing to update `pull`'s branch with. Say so, and remember which
+        commit of its base that was true of, so that it's updated once that's moved on."""
+        key = self._address(env, pull)
+        waits = False
+        if self._updated.get(key) == pull.head:  # nothing has been asked of it since
+            if auto and self._tries.get(key):
+                self._tries[key] -= 1  # nothing was updated, so it doesn't count as one
+            if pull.base:
+                self._caught_up[key] = pull.base
+                waits = self.settings.auto_update and pull.mine and key not in self.manual
+        where = f"#{pull.number} on {render.names([env])}"
+        nothing = f"{where} already has all of its base, so there's nothing to update it with."
+        then = "oo will update it once its base moves on." if waits else None
+        self._not_updated(nothing, auto, then)
 
     def _not_updated(self, said: str, auto: bool, why: str | None = None) -> None:
         self.log_line(render.warning_line(said), why)
