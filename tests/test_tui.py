@@ -62,6 +62,7 @@ from oo.tui import app as tui
 from oo.tui import asking, asleep, clipboard, footer, ops
 from oo.tui import details as details_module
 from oo.tui import help as key_help
+from oo.tui import results as results_module
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.asleep import AsleepScreen, ShutDownScreen
@@ -1317,6 +1318,43 @@ def test_the_keys_for_loose_ends_are_nothing_until_a_prompt_is_on_them(world, tm
         await pilot.press("a")
         threads = await kept_tab(pilot, screen, "oo-1")
         assert threads.prompt == f"See to these:\n\n{THREADS_AS_ASKED}"
+
+    drive(scenario)
+
+
+def test_a_prompt_on_v_checks_the_ticket_its_branch_is_named_for(world, tmp_path, monkeypatch):
+    monkeypatch.setenv("OO_TICKET_URL", "https://acme.atlassian.net/browse/{}")
+    busy = raw_env("1111-busy", "sam/fde-924-busy", "running", active=ago(minutes=4))
+    world.envs[0] = Env.from_json(busy)
+    kept_in_library(
+        tmp_path, check=on_key("ticket", "Check it", "Check {{ticket}} ({{ticket_url}}).")
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot)
+        await pilot.pause()
+        assert "v check against the ticket" in keys(screen)
+        assert "v" in await key_help_for(pilot)
+        await pilot.press("v")
+        checking = await kept_tab(pilot, screen, "oo-1")
+        assert (checking.heading, checking.prompt) == (
+            "Check it",
+            "Check FDE-924 (https://acme.atlassian.net/browse/FDE-924).",
+        )
+
+    drive(scenario)
+
+
+def test_v_does_nothing_on_a_branch_that_isnt_named_for_a_ticket(world, tmp_path):
+    kept_in_library(tmp_path, check=on_key("ticket", "Check it", "Check {{ticket}}."))
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await open_details(pilot, "down")
+        await pilot.pause()
+        assert "check against the ticket" not in keys(screen)
+        await pilot.press("v")
+        await pilot.pause()
+        assert pilot.app.screen is screen and not screen.kept
 
     drive(scenario)
 
@@ -2918,10 +2956,11 @@ def test_an_empty_library_offers_to_start_one(world, tmp_path):
         assert not screen.query_one("#none").display
         assert headings(screen) == ["Prompts", "Swarms"]
         assert titles(screen) == [
-            "address-threads", "fix-checks", "review-pr", "whats-changed", "self-review",
+            "address-threads", "check-ticket", "fix-checks", "review-pr", "whats-changed",
+            "self-review",
         ]  # fmt: skip
         assert screen.focused is screen.query_one("#filter")
-        assert len(list((tmp_path / "prompts").glob("*.md"))) == 5
+        assert len(list((tmp_path / "prompts").glob("*.md"))) == 6
         await pilot.press("escape")
 
     drive(scenario)
@@ -3559,6 +3598,74 @@ def test_a_prompt_sent_to_the_background_leaves_you_be_and_keeps_what_it_says(
         await pilot.pause()
         assert fleet(pilot).ran == [] and screen.query_one("#none").display
         assert json.loads((tmp_path / "prompts" / "ran.json").read_text()) == {"ran": []}
+
+    drive(scenario)
+
+
+def test_evidence_left_by_a_background_prompt_is_copied_here_and_kept_with_it(
+    library, world, tmp_path, monkeypatch
+):
+    world.hold = True
+    (tmp_path / "prompts" / "shots.md").write_text(
+        "---\nsend: background\n---\nTake screenshots of {{branch}} into {{evidence}}."
+    )
+    fetched: list[tuple[str, str]] = []
+
+    def fetch(env_id, folder, dest, timeout=300):
+        fetched.append((env_id, folder))
+        dest.mkdir(parents=True)
+        (dest / "home.png").write_bytes(b"png")
+        (dest / "report.md").write_text("| home | pass | home.png |")
+        return True
+
+    monkeypatch.setattr(ssh, "fetch", fetch)
+    monkeypatch.setattr(ops, "ensure_ssh", lambda env_id: None)
+    opened: list[Path] = []
+    monkeypatch.setattr(results_module, "reveal", lambda folder: opened.append(folder) or True)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"shots", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#background", Button).press()
+        await until(pilot, lambda: world.sessions and world.sessions[0].sent, "it to start")
+        (asked,) = world.sessions[0].sent
+        folder = asked.removeprefix("Take screenshots of sam/busy into ").removesuffix(".")
+        assert folder.startswith("/tmp/oo-evidence/")
+        (ran,) = fleet(pilot).ran
+        assert ran.evidence == folder
+        screen = await results(pilot)
+        assert "oo copies /tmp/oo-evidence/" in shown(screen.query_one("#facts", Static))
+        assert "open its evidence" not in shown(screen.query_one(".keys", Static))
+        # Once it's done, oo copies the folder here and says where it is.
+        world.sessions[0].go.set()
+        await until(pilot, lambda: bool(ran.kept), "the evidence to be copied")
+        await pilot.pause()
+        assert fetched == [("1111-busy", folder)]
+        assert ran.kept.startswith(str(tmp_path / "prompts" / "evidence"))
+        assert f"2 files in {ran.kept}" in shown(screen.query_one("#facts", Static))
+        assert "o open its evidence" in shown(screen.query_one(".keys", Static))
+        await pilot.press("o")
+        assert opened == [Path(ran.kept)]
+        kept = json.loads((tmp_path / "prompts" / "ran.json").read_text())["ran"]
+        assert (kept[0]["evidence"], kept[0]["kept"]) == (folder, ran.kept)
+
+    drive(scenario)
+
+
+def test_a_background_prompt_without_an_evidence_folder_copies_nothing(library, world, monkeypatch):
+    monkeypatch.setattr(ssh, "fetch", lambda *args, **kwargs: pytest.fail("copied evidence"))
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"standup", "enter")
+        await pilot.pause()
+        pilot.app.screen.query_one("#background", Button).press()
+        await until(pilot, lambda: fleet(pilot).ran, "it to start")
+        (ran,) = fleet(pilot).ran
+        await until(pilot, lambda: ran.state == "done", "it to finish")
+        await pilot.pause()
+        assert (ran.evidence, ran.kept) == ("", "")
 
     drive(scenario)
 

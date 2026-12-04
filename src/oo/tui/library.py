@@ -438,6 +438,7 @@ class FillScreen(ModalScreen[Chosen | None]):
         nothing = {
             prompts.THREADS: "unresolved review threads",
             prompts.CHECKS: "failed checks",
+            prompts.TICKET: "ticket its branch is named for",
         }
         return " ".join(
             f"{{{{{blank.name}}}}} is left empty: oo knows of no {nothing[blank.name]} here."

@@ -9,10 +9,12 @@ from __future__ import annotations
 import contextlib
 import os
 import re
+import secrets
 import shlex
 import tempfile
 from collections.abc import Iterable
 from dataclasses import dataclass, replace
+from datetime import UTC, datetime
 from pathlib import Path
 
 from .envs import Env
@@ -51,12 +53,19 @@ MODEL = "opus"
 EFFORTS = ("low", "medium", "high", "xhigh", "max")
 EFFORT = "high"
 # The keys in an environment's overview that something in your library can be on: `a`, for
-# its pull request's unresolved review threads, and `f`, for its failed checks. A key does
-# nothing until something is on it. Each is also a blank, which oo fills in with them.
-THREADS, CHECKS = "threads", "checks"
-KEYS = (THREADS, CHECKS)
+# its pull request's unresolved review threads, `f`, for its failed checks, and `v`, for the
+# ticket its branch is named for, to check the work against. A key does nothing until
+# something is on it. Each is also a blank, which oo fills in with them.
+THREADS, CHECKS, TICKET = "threads", "checks", "ticket"
+KEYS = (THREADS, CHECKS, TICKET)
+# A blank for a folder in the environment, new each time, for an agent sent to the background
+# to leave what it made in: screenshots, logs, a report. Once it's done, oo copies the folder
+# to this machine and keeps it with what the agent said.
+EVIDENCE = "evidence"
+# Where those folders go in an environment.
+EVIDENCE_IN = "/tmp/oo-evidence"
 # The blanks oo can fill in by itself, from the environment something is used on.
-KNOWN = ("branch", "repo", "env", "pr", "pr_url", *KEYS)
+KNOWN = ("branch", "repo", "env", "pr", "pr_url", "ticket_url", EVIDENCE, *KEYS)
 # What oo reads from the lines a file can open with. Any others are kept as they're written.
 SETTINGS = ("title", "description", "send", "model", "effort", "args", "keys")
 
@@ -144,6 +153,8 @@ class Run:
     # each agent in turn, in place of `args`, and what's its own about each in words.
     each: tuple[tuple[str, ...], ...] = ()
     own: tuple[str, ...] = ()
+    # The folder in the environment its {{evidence}} blank was filled in with, if it has one.
+    evidence: str = ""
 
     def given(self, i: int) -> tuple[str, ...]:
         """What Claude Code is given besides for the agent at `i`."""
@@ -271,8 +282,16 @@ class Prompt:
         def given(model: str, level: str) -> tuple[str, ...]:
             return ("--model", model, "--effort", level, *more)
 
+        evidence = ""
+        if any(blank.name == EVIDENCE for blank in self.blanks):
+            evidence = self.fill(values, f"{{{{{EVIDENCE}}}}}")
         if not self.agents:
-            return Run(self.title, ((self.title, self.fill(values)),), args=given(asked, level))
+            return Run(
+                self.title,
+                ((self.title, self.fill(values)),),
+                args=given(asked, level),
+                evidence=evidence,
+            )
         agents, each, own = [], [], []
         for agent in self.agents:
             body = "\n\n".join(part for part in (self.preamble, agent.body) if part)
@@ -288,7 +307,8 @@ class Prompt:
             self.fill(values, self.then),
             given(asked, level),
             # Only a swarm with an agent that's unlike the rest says what each is given.
-            *((tuple(each), tuple(own)) if any(own) else ()),
+            *((tuple(each), tuple(own)) if any(own) else ((), ())),
+            evidence=evidence,
         )
 
 
@@ -545,6 +565,25 @@ def starters() -> list[Draft]:
             "what's wrong in the code, and run what you can here to check. Don't push: tell "
             "me what you found and what you changed.",
         ),
+        Draft(
+            name="check-ticket",
+            title="Check against the ticket",
+            description="on v, in an environment's overview",
+            send=BACKGROUND,
+            model=MODEL,
+            effort=EFFORT,
+            keys=(TICKET,),
+            body="Check that {{branch}} does what ticket {{ticket}} asks for. Read the "
+            "ticket ({{ticket_url}}) for what it should do, then check each thing it asks "
+            "for in the running app, not only in tests. Don't change any code, and don't "
+            "push.\n\n"
+            "Keep what shows each result, like screenshots, command output or a response, "
+            "in {{evidence}}. Make the folder first. Save something there when a check "
+            "fails, too.\n\n"
+            "Then write {{evidence}}/report.md: a table of each thing checked, whether it "
+            "passed, failed or couldn't be checked, and the files that show it. Never say "
+            "something passed without a file that shows it.",
+        ),
     ]
 
 
@@ -635,11 +674,14 @@ def spare(name: str, taken: set[str]) -> str:
     return next(each for each in tried if each.lower() not in have) + suffix
 
 
-def about(env: Env, status: BranchStatus | None, detail: Detail | None = None) -> dict[str, str]:
+def about(
+    env: Env, status: BranchStatus | None, detail: Detail | None = None, tickets: str = ""
+) -> dict[str, str]:
     """What oo can fill in by itself for an environment, by the blank's name.
 
     `detail` is what GitHub said of its pull request, if its details have asked. While
     that's open, its unresolved review threads and its failed checks are filled in from it.
+    `tickets` is where tickets live, as the settings say, for the link to its ticket.
     """
     detail = detail if detail and detail.state == "open" else None
     pr = (status.pr if status else None) or detail
@@ -649,9 +691,18 @@ def about(env: Env, status: BranchStatus | None, detail: Detail | None = None) -
         "env": env.name or env.branch or env.id,
         "pr": f"#{pr.number}" if pr else "",
         "pr_url": pr.url if pr else "",
+        "ticket_url": env.ticket_at(tickets),
+        EVIDENCE: evidence_folder(),
         THREADS: threads(detail) if detail else "",
         CHECKS: checks(detail) if detail else "",
+        TICKET: env.ticket,
     }
+
+
+def evidence_folder(now: datetime | None = None) -> str:
+    """A folder in an environment that nothing has used yet, for an agent's evidence."""
+    stamp = (now or datetime.now(UTC)).strftime("%Y%m%d-%H%M%S")
+    return f"{EVIDENCE_IN}/{stamp}-{secrets.token_hex(3)}"
 
 
 def threads(detail: Detail) -> str:

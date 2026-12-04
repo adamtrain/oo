@@ -209,6 +209,20 @@ def test_whats_run_in_the_background_is_remembered_with_what_it_came_to(folder):
     assert second.state == "failed"
 
 
+def test_a_runs_evidence_folder_and_where_oo_copied_it_are_remembered(folder):
+    (env,) = envs("busy")
+    ran = store.began("Check against the ticket", env, evidence="/tmp/oo-evidence/20261204-a1")
+    assert ran.evidence == "/tmp/oo-evidence/20261204-a1"
+    dest = store.evidence_for(ran)
+    assert dest.parent == folder / "evidence"
+    assert dest.name.endswith("-sam-busy-20261204-a1")
+    ran.end(True, "All passed.")
+    ran.kept = str(dest)
+    store.save_ran([ran])
+    (kept,) = store.load_ran()
+    assert (kept.evidence, kept.kept) == (ran.evidence, str(dest))
+
+
 def test_only_the_latest_of_whats_been_run_is_kept_and_a_mangled_file_is_nothing(folder):
     (env,) = envs("busy")
     many = [store.began(f"Run {i}", env) for i in range(store.REMEMBERED + 5)]

@@ -31,7 +31,7 @@ from .. import attention, changes, github, judge, prompts, render, ssh, store, s
 from ..changes import Changes
 from ..envs import Env
 from ..github import BranchStatus
-from ..prompts import CHECKS, THREADS, Prompt, Run, Unusable
+from ..prompts import CHECKS, THREADS, TICKET, Prompt, Run, Unusable
 from . import clipboard, footer, help, links, ops, pr
 from .asking import Permission, Question
 from .help import HelpScreen
@@ -94,9 +94,10 @@ class DetailsScreen(Screen[None]):
         Binding("d", "delete", show=False),
         Binding("g", "github", show=False),
         Binding("G", "group", show=False),
-        # These two do nothing until something in your library is on them.
+        # These do nothing until something in your library is on them.
         Binding("a", f"hand_on('{THREADS}')", show=False),
         Binding("f", f"hand_on('{CHECKS}')", show=False),
+        Binding("v", f"hand_on('{TICKET}')", show=False),
         Binding("b", "results", show=False),
         Binding("L", "log", show=False),
         Binding("comma", "settings", show=False),
@@ -245,6 +246,7 @@ class DetailsScreen(Screen[None]):
                 ("enter", "collapse" if threads.opened else "expand") if listed else None,
                 ("a", "have Claude address threads") if listed and self._on(THREADS) else None,
                 ("f", "have Claude fix checks") if failed and self._on(CHECKS) else None,
+                ("v", "check against the ticket") if env.ticket and self._on(TICKET) else None,
                 self.fleet.github_key(env),
                 ("i", "ignore threads") if found and self._ignorable(found) else None,
                 *around,
@@ -730,7 +732,7 @@ class DetailsScreen(Screen[None]):
         if not background:
             await self.add_kept(run.title, run.orchestration, show=show, args=run.args)
             return
-        ran = self.fleet.began(run.title, self.env, len(run.agents))
+        ran = self.fleet.began(run.title, self.env, len(run.agents), run.evidence)
         ran.tab = f"agent-{self._count + 1}"
         if run.alone:
             pane = ClaudePane(self.env, run.title, run.agents[0][1], self._args(run.args))
@@ -1033,28 +1035,44 @@ class DetailsScreen(Screen[None]):
         self.fleet.group(self.env)
 
     def _on(self, key: str) -> list[Prompt]:
-        """What in your library is on `key`, one of the two that are nothing without."""
+        """What in your library is on `key`, one of the ones that are nothing without."""
         return prompts.on_key(key, self._library)
 
     def action_hand_on(self, key: str) -> None:
-        """Use what's on `key` on the pull request's unresolved threads, or its failed checks.
+        """Use what's on `key` on the pull request's unresolved threads, its failed checks, or
+        the ticket the branch is named for.
 
         The key does nothing until something in your library is on it. With several on it,
         you choose which.
         """
-        found, theirs = self._open_pull, self._on(key)
-        if self.query_one(TabbedContent).active != OVERVIEW or found is None or not theirs:
+        theirs = self._on(key)
+        if self.query_one(TabbedContent).active != OVERVIEW or not theirs:
             self.app.bell()
             return
-        if not (found.unresolved if key == THREADS else found.failed):
-            nothing = "no unresolved threads" if key == THREADS else "no failed checks"
-            self.app.notify(f"#{found.number} has {nothing}.", severity="warning")
-            return
+        if key == TICKET:
+            if not self.env.ticket:
+                self.app.notify(
+                    f"{self.env.branch or 'Its branch'} isn't named for a ticket.",
+                    severity="warning",
+                    markup=False,
+                )
+                return
+            what = f"Check {self.env.ticket}"
+        else:
+            found = self._open_pull
+            if found is None:
+                self.app.bell()
+                return
+            if not (found.unresolved if key == THREADS else found.failed):
+                nothing = "no unresolved threads" if key == THREADS else "no failed checks"
+                self.app.notify(f"#{found.number} has {nothing}.", severity="warning")
+                return
+            action = "Address the threads" if key == THREADS else "Fix the checks"
+            what = f"{action} on #{found.number}"
         if len(theirs) == 1:
             self._hand_on(theirs[0])
             return
-        what = "Address the threads" if key == THREADS else "Fix the checks"
-        self.app.push_screen(PickScreen(f"{what} on #{found.number} with", theirs), self._hand_on)
+        self.app.push_screen(PickScreen(f"{what} with", theirs), self._hand_on)
 
     def _hand_on(self, prompt: Prompt | None) -> None:
         """Send a prompt or swarm where it says it goes, filled in from this environment.
@@ -1063,7 +1081,7 @@ class DetailsScreen(Screen[None]):
         """
         if prompt is None:
             return
-        about = prompts.about(self.env, self.status, self.pull)
+        about = prompts.about(self.env, self.status, self.pull, self.fleet.settings.ticket_url)
         use = partial(self.fleet.use, self.env)
         values = {blank.name: blank.default or about.get(blank.name, "") for blank in prompt.blanks}
         if not all(values.values()):

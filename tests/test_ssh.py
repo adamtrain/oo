@@ -134,3 +134,54 @@ def test_feed_gives_up_on_an_environment_that_hangs(fed_runs, monkeypatch):
     with pytest.raises(SshError, match="too long") as raised:
         ssh.feed("1234", "bk", b"secret\n", failed="It didn't work.")
     assert raised.value.__cause__ is None
+
+
+def test_fetch_copies_the_evidence_folder_with_scp_when_theres_something_in_it(
+    monkeypatch, tmp_path
+):
+    runs: list[list[str]] = []
+
+    def run(args, **kwargs):
+        runs.append(args)
+        found = b"report.md\n" if args[0] == "ssh" else b""
+        return subprocess.CompletedProcess(args, 0, found, b"")
+
+    monkeypatch.setattr(ssh, "binary", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", run)
+    dest = tmp_path / "evidence" / "run-1"
+    assert ssh.fetch("env-1", "/tmp/oo-evidence/run-1", dest)
+    look, copy = runs
+    assert look[:4] == ["ssh", "-o", "BatchMode=yes", "env-1.ona.environment"]
+    assert "/tmp/oo-evidence/run-1" in look[4]
+    assert copy == [
+        *("scp", "-O", "-r", "-q", "-o", "BatchMode=yes", "--"),
+        *("env-1.ona.environment:/tmp/oo-evidence/run-1", str(dest)),
+    ]
+    assert dest.parent.is_dir()
+
+
+def test_fetch_copies_nothing_when_the_folder_is_missing_or_empty(monkeypatch, tmp_path):
+    runs: list[list[str]] = []
+
+    def run(args, **kwargs):
+        runs.append(args)
+        return subprocess.CompletedProcess(args, 0, b"", b"")
+
+    monkeypatch.setattr(ssh, "binary", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", run)
+    assert not ssh.fetch("env-1", "/tmp/oo-evidence/none", tmp_path / "none")
+    assert [args[0] for args in runs] == ["ssh"]
+    assert not (tmp_path / "none").exists()
+
+
+def test_fetch_says_why_a_copy_failed(monkeypatch, tmp_path):
+    def run(args, **kwargs):
+        if args[0] == "ssh":
+            return subprocess.CompletedProcess(args, 0, b"shot.png\n", b"")
+        return subprocess.CompletedProcess(args, 1, b"", b"scp: Permission denied")
+
+    monkeypatch.setattr(ssh, "binary", lambda name: name)
+    monkeypatch.setattr(subprocess, "run", run)
+    with pytest.raises(SshError, match="Couldn't copy the evidence") as e:
+        ssh.fetch("env-1", "/tmp/oo-evidence/x", tmp_path / "x")
+    assert e.value.hint == "scp: Permission denied"

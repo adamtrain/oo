@@ -24,7 +24,7 @@ from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import DataTable, Static
 
-from .. import attention, claude, github, judge, ona, prompts, render, store, tmux
+from .. import attention, claude, github, judge, ona, prompts, render, ssh, store, tmux
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
 from ..envs import Env, branch_prefix, by_branch
@@ -48,6 +48,7 @@ from .modals import (
 from .new import NewScreen
 from .results import ResultsScreen
 from .terminal import TerminalScreen
+from .writing import tilde
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
 REFRESH = 10.0
@@ -1704,7 +1705,8 @@ class FleetScreen(Screen[None]):
         # Its details know its pull request's threads and checks, once they've been open.
         details = self.oo.details.get(env.id) if env else None
         pull = details.pull if details else None
-        about = prompts.about(env, self._status(env), pull) if env else {}
+        tickets = self.settings.ticket_url
+        about = prompts.about(env, self._status(env), pull, tickets) if env else {}
         where = render.names([env]) if env else ""
         self.app.push_screen(
             LibraryScreen(prompts.library(), prompts.folder(), about, where),
@@ -1754,9 +1756,9 @@ class FleetScreen(Screen[None]):
 
     # What's run in the background.
 
-    def began(self, title: str, env: Env, agents: int = 1) -> Ran:
+    def began(self, title: str, env: Env, agents: int = 1, evidence: str = "") -> Ran:
         """Remember something that's starting in the background on `env`."""
-        ran = store.began(title, env, agents)
+        ran = store.began(title, env, agents, evidence)
         self.ran.append(ran)
         store.save_ran(self.ran)
         return ran
@@ -1769,6 +1771,27 @@ class FleetScreen(Screen[None]):
         store.save_ran(self.ran)
         if isinstance(self.app.screen, ResultsScreen):
             self.app.screen.relist()
+        if ran.evidence:
+            self.collect(ran)
+
+    def collect(self, ran: Ran) -> None:
+        """Copy what `ran` left in its evidence folder to this machine, to keep with it."""
+        dest = store.evidence_for(ran)
+
+        def work() -> bool:
+            ops.ensure_ssh(ran.env_id)
+            return ssh.fetch(ran.env_id, ran.evidence, dest)
+
+        def copied(found: bool) -> None:
+            if not found:
+                return
+            ran.kept = str(dest)
+            store.save_ran(self.ran)
+            if isinstance(self.app.screen, ResultsScreen):
+                self.app.screen.relist()
+            self.toast(f"Copied the evidence from {ran.title} to {tilde(dest)}.")
+
+        self.job(work, copied)
 
     def _reachable(self, ran: Ran) -> bool:
         """Whether what was run still has a tab, in the details of an environment that's there."""

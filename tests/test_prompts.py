@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -94,16 +95,61 @@ def test_library_of_a_folder_that_isnt_there_is_empty(tmp_path):
 def test_about_fills_in_what_oo_knows():
     env = Env.from_json(raw_env("1", "sam/feat", name="feat"))
     pr = PullRequest(12, "open", "https://github.com/acme/widgets/pull/12")
-    assert prompts.about(env, BranchStatus(pr=pr)) == {
+    about = prompts.about(env, BranchStatus(pr=pr))
+    evidence = about.pop("evidence")
+    assert about == {
         "branch": "sam/feat",
         "repo": "widgets",
         "env": "feat",
         "pr": "#12",
         "pr_url": "https://github.com/acme/widgets/pull/12",
+        "ticket_url": "",
         "threads": "",
         "checks": "",
+        "ticket": "",
     }
+    assert evidence.startswith("/tmp/oo-evidence/")
     assert prompts.about(env, None)["pr"] == ""
+
+
+def test_about_fills_in_the_ticket_a_branch_is_named_for_and_where_it_lives(monkeypatch):
+    monkeypatch.delenv("OO_TICKET_URL", raising=False)
+    env = Env.from_json(raw_env("1", "sam/fde-924-end-date"))
+    tickets = "https://acme.atlassian.net/browse/{}"
+    about = prompts.about(env, None, tickets=tickets)
+    assert (about["ticket"], about["ticket_url"]) == (
+        "FDE-924",
+        "https://acme.atlassian.net/browse/FDE-924",
+    )
+    # Without the settings saying where tickets live, there's only its name.
+    assert prompts.about(env, None)["ticket_url"] == ""
+    assert prompts.about(env, None)["ticket"] == "FDE-924"
+
+
+def test_each_use_gets_an_evidence_folder_of_its_own():
+    at = datetime(2026, 12, 4, 9, 30, 5, tzinfo=UTC)
+    first, second = prompts.evidence_folder(at), prompts.evidence_folder(at)
+    assert first.startswith("/tmp/oo-evidence/20261204-093005-")
+    assert first != second
+
+
+def test_a_run_knows_its_evidence_folder_only_when_it_asks_for_one():
+    values = {"evidence": "/tmp/oo-evidence/x", "branch": "sam/feat"}
+    asks = prompts.parse("Check {{branch}}. Keep screenshots in {{evidence}}.", "c", Path("c.md"))
+    assert asks.run(values).evidence == "/tmp/oo-evidence/x"
+    plain = prompts.parse("Check {{branch}}.", "p", Path("p.md"))
+    assert plain.run(values).evidence == ""
+    swarm = prompts.parse(
+        "Check it.\n\n## agent: ui\nScreenshots in {{evidence}}/ui.\n\n## agent: api\nCall it.",
+        "s",
+        Path("s.md"),
+    )
+    assert swarm.run(values).evidence == "/tmp/oo-evidence/x"
+
+
+def test_ticket_is_a_key_a_prompt_can_be_on():
+    assert prompts.keys("ticket") == ("ticket",)
+    assert prompts.keys("checks, ticket, threads") == ("threads", "checks", "ticket")
 
 
 def test_about_fills_in_a_pull_requests_threads_and_checks_once_its_details_have_them():
@@ -344,14 +390,18 @@ def test_the_starters_are_prompts_and_a_swarm_that_say_where_theyre_sent(tmp_pat
         prompts.save(draft, tmp_path)
     found = prompts.library(tmp_path)
     assert [(p.name, p.count) for p in found] == [
-        ("address-threads", 1), ("fix-checks", 1), ("review-pr", 1), ("self-review", 3),
-        ("whats-changed", 1),
+        ("address-threads", 1), ("check-ticket", 1), ("fix-checks", 1), ("review-pr", 1),
+        ("self-review", 3), ("whats-changed", 1),
     ]  # fmt: skip
     assert all(p.send and p.model and p.effort for p in found)
-    # Two of them are on the keys in an environment's overview, each with the blank for it.
+    # Three of them are on the keys in an environment's overview, each with the blank for it.
     assert [(p.name, p.keys) for p in found if p.keys] == [
-        ("address-threads", ("threads",)), ("fix-checks", ("checks",)),
+        ("address-threads", ("threads",)), ("check-ticket", ("ticket",)),
+        ("fix-checks", ("checks",)),
     ]  # fmt: skip
+    # The one on v keeps what it finds where oo copies it from.
+    (check,) = [p for p in found if p.name == "check-ticket"]
+    assert {"ticket", "ticket_url", "evidence"} <= {blank.name for blank in check.blanks}
     assert all(key in [blank.name for blank in p.blanks] for p in found for key in p.keys)
 
 
