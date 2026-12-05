@@ -14,7 +14,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Label, Static
 
 from .. import render
-from ..prompts import CHECKS, KEYS, THREADS
+from ..prompts import CHECKS, KEYS, THREADS, TICKET
 from . import footer
 
 # A heading, and under it each key with what it does.
@@ -48,6 +48,7 @@ AGENTS = (
 ON_KEYS = {
     THREADS: ("a", "Have Claude Code address the unresolved review threads"),
     CHECKS: ("f", "Have Claude Code fix the failed checks"),
+    TICKET: ("v", "Have Claude Code check the work against the ticket its branch is named for"),
 }
 
 

@@ -491,11 +491,12 @@ def test_what_people_say_under_a_pull_request_is_new_the_same_way():
     assert under(by("User", reacted=True), by("User", mine=True)) == 0
     # A reply of yours in a review thread is your last word on these too.
     replied = thread("T1", said("10:00", mine=True))
-    assert PullRequest.from_json(threaded(replied, under=(by("User"),))).reviews.under == 0
+    reviews = PullRequest.from_json(threaded(replied, under=(by("User"),))).reviews
+    assert reviews is not None and reviews.under == 0
     # They're counted apart from the ones in threads, where a program's do count.
     pr = threaded(thread("T1", by("Bot")), under=(by("Bot"), by("User")))
     reviews = PullRequest.from_json(pr).reviews
-    assert (reviews.new, reviews.under) == (1, 1)
+    assert reviews is not None and (reviews.new, reviews.under) == (1, 1)
 
 
 AT = "2026-09-30T09:00:00Z"

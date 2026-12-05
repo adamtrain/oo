@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable, Iterator
 from dataclasses import replace
+from itertools import combinations
 from pathlib import Path
 from typing import Any, ClassVar
 
@@ -37,6 +38,7 @@ from ..prompts import (
     MODELS,
     RUN,
     THREADS,
+    TICKET,
     Agent,
     Draft,
     Prompt,
@@ -69,18 +71,39 @@ SENT = {
     COPY: "your clipboard",
 }
 # The keys in an environment's overview that something can be on: the key itself, and what
-# of its pull request's that's for, which oo fills the blank of that name in with.
+# that's for, which oo fills the blank of that name in with.
 KEYED = {
-    THREADS: ("a", "unresolved review threads"),
-    CHECKS: ("f", "failed checks"),
+    THREADS: ("a", "its pull request's unresolved review threads"),
+    CHECKS: ("f", "its pull request's failed checks"),
+    TICKET: ("v", "the ticket its branch is named for"),
 }
-# The choice of them, as it reads, by what a file's `keys:` line would say. None is a choice.
+# The choice of them, as it reads, by what a file's `keys:` line would say. None is a choice,
+# and so is any of them together.
 NO_KEY = "none"
-ON_KEYS = {
-    NO_KEY: "None",
+ALONE = {
     THREADS: "a in an environment's overview: its unresolved threads go in {{threads}}",
     CHECKS: "f in an environment's overview: its failed checks go in {{checks}}",
-    f"{THREADS}, {CHECKS}": "Both a and f in an environment's overview: {{threads}} and {{checks}}",
+    TICKET: "v in an environment's overview: its ticket goes in {{ticket}}",
+}
+
+
+def _together(keys: tuple[str, ...]) -> str:
+    letters = [KEYED[key][0] for key in keys]
+    blanks = [f"{{{{{key}}}}}" for key in keys]
+    named = f"{', '.join(blanks[:-1])} and {blanks[-1]}"
+    both = "Both" if len(keys) == 2 else "All of"
+    return (
+        f"{both} {', '.join(letters[:-1])} and {letters[-1]} in an environment's overview: {named}"
+    )
+
+
+ON_KEYS = {
+    NO_KEY: "None",
+    **{
+        ", ".join(keys): ALONE[keys[0]] if len(keys) == 1 else _together(keys)
+        for size in range(1, len(KEYED) + 1)
+        for keys in combinations(KEYED, size)
+    },
 }
 # What a new blank is called until you type over it.
 NAME = "name"
@@ -153,7 +176,7 @@ def keyed(keys: Iterable[str], told: bool) -> Text:
     for name in keys:
         key, about = KEYED[name]
         said = Text("On ").append(key, style="bold").append(" in an environment's overview, ")
-        said.append(f"{'with' if told else 'but not told'} its pull request's {about}")
+        said.append(f"{'with' if told else 'but not told'} {about}")
         said.append(" in " if told else " until it has a ")
         said.append(f"{{{{{name}}}}}", style=render.ACCENT if told else "bold")
         parts.append(said.append("." if told else " blank."))

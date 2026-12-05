@@ -497,15 +497,17 @@ something of you, and is its overview:
 While you're looking at an environment's details, oo asks again about all of it every
 minute, and every 30 seconds while its pull request is in the merge queue.
 
-Three more keys in the overview deal with its pull request's loose ends. The first two use
-prompts from [your library](#the-library), and do nothing until you've put one on them: until
-then they aren't named along the bottom or listed by `?`. With one prompt on a key, the key
-uses it. With several, it asks which. See [on a key](#on-a-key).
+Four more keys in the overview deal with its pull request's loose ends, and with whether it
+does what its ticket asks. The first three use prompts from [your library](#the-library), and
+do nothing until you've put one on them: until then they aren't named along the bottom or
+listed by `?`. With one prompt on a key, the key uses it. With several, it asks which. See
+[on a key](#on-a-key).
 
 | Key | |
 | --- | --- |
 | `a` | Have Claude Code address the unresolved review threads, with a prompt you've put on `a` |
 | `f` | Have Claude Code fix the failed checks, with a prompt you've put on `f` |
+| `v` | Have Claude Code check the work against the ticket its branch is named for, with a prompt you've put on `v`. Only on a branch named for a ticket, like `adam/fde-390-1`. |
 | `i` | Choose review threads to ignore. An ignored thread isn't counted, listed as unresolved or handed to Claude, here or in the list, until someone says more in it. It's for the ones that want no answer and shouldn't be resolved either. A bot's thread that oo set aside itself is there too, marked `set aside`: stop ignoring it to bring it back. |
 
 `a` and `f` tell Claude not to push, and to say what it did. oo itself only reads pull
@@ -700,9 +702,12 @@ environment:
 | `{{pr}}`, `{{pr_url}}` | Its pull request, like `#1234`, and the link to it |
 | `{{threads}}` | Its pull request's unresolved review threads: where each is, who started it and what they said |
 | `{{checks}}` | Its pull request's failed checks: each one's name and its link |
+| `{{ticket}}`, `{{ticket_url}}` | The ticket its branch is named for, like `FDE-390` for `adam/fde-390-1`, and the link to it once the [settings](#settings) or `OO_TICKET_URL` say where tickets live |
+| `{{evidence}}` | A folder in the environment that nothing has used yet, like `/tmp/oo-evidence/20261204-093005-a1b2c3`, for an agent to leave screenshots, logs or a report in. See [the background](#the-background). |
 
-The last two run to many lines, so they aren't fields to type in: oo fills them in from what
-an environment's details have read of its pull request, and says so when it knows of none.
+`{{threads}}` and `{{checks}}` run to many lines, so they aren't fields to type in: oo fills
+them in from what an environment's details have read of its pull request, and says so when it
+knows of none. `{{ticket}}` is oo's to fill in too, from the branch's name.
 
 #### Swarms
 
@@ -751,11 +756,15 @@ model and at its effort.
 #### On a key
 
 A prompt or a swarm can also be on a key in an environment's overview. **Hotkey**, when you
-write it, is none, `a`, `f` or both:
+write it, is none, `a`, `f`, `v` or any of them together:
 
 - **`a`** is for its pull request's unresolved review threads. Put `{{threads}}` where the
   prompt should say what they are.
 - **`f`** is for its pull request's failed checks. Put `{{checks}}` where it should list them.
+- **`v`** is for the ticket its branch is named for, to check the work against. Put
+  `{{ticket}}` where the prompt should say which, and `{{ticket_url}}` for the link to it.
+  With `{{evidence}}` as well, and sent to the background, what the agent leaves to show
+  for each check comes back to you.
 
 Each choice names its blank. While something on a key hasn't the blank for it, a warning
 under what it asks says it won't be told what the key is about, and `ctrl+t` puts the blank
@@ -766,7 +775,7 @@ Pressing the key uses the prompt as it would be used from the library, with its 
 filled in from the environment, and sends it where it says it's sent. You're only asked
 anything if it has a blank oo can't fill in. With several on one key, you choose between
 them first. A key with nothing on it does nothing, and oo has no prompt of its own for
-either: the few to start from include one for each.
+any of them: the few to start from include one for each.
 
 Arguments for Claude Code are out of the way until you want them: `ctrl+o` brings them out
 when you're writing, for anything else you'd add to `claude`, like `--permission-mode plan`.
@@ -787,7 +796,15 @@ answers, with what each of them said underneath.
 | --- | --- |
 | `Enter` | Go to it in its environment's details, where its agents' tabs are |
 | `u` | Copy what it said |
+| `o` | Open the evidence oo copied from it |
 | `d` | Forget it |
+
+A prompt or swarm with an `{{evidence}}` blank is given a folder in the environment that
+nothing has used yet. Once it's done, oo looks in that folder, and if the agent left anything
+there, copies it all to this machine with `scp`, into `evidence` beside your library. What it
+came to then says how many files there are and where, and `o` opens the folder. An agent that
+says it took a screenshot has to have left it there for you to see it. A folder that's missing
+or empty copies nothing.
 
 What each came to is kept in `ran.json`, beside your library, so it's still there to read
 the next time you open `oo ui`. The agents themselves end when oo does: one that was still

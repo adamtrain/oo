@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import subprocess
+import sys
 from collections.abc import Callable
+from pathlib import Path
 from typing import ClassVar
 
 from rich.console import Group
@@ -42,6 +47,36 @@ def standing(ran: Ran) -> str:
     return f"{agents}{how.get(ran.state, ran.state)} {render.ago(ran.when)}"
 
 
+def _there(ran: Ran) -> bool:
+    return bool(ran.kept) and Path(ran.kept).is_dir()
+
+
+def kept(ran: Ran) -> str:
+    """Where its evidence is, how many files it has, or what became of it, in a few words."""
+    if _there(ran):
+        files = sum(1 for each in Path(ran.kept).rglob("*") if each.is_file())
+        return f"{files} file{'' if files == 1 else 's'} in {ran.kept}"
+    if ran.kept:
+        return f"was in {ran.kept}, which is gone"
+    if ran.evidence and ran.state == WORKING:
+        return f"oo copies {ran.evidence} here once it's done"
+    return ""
+
+
+def reveal(folder: Path) -> bool:
+    """Open `folder` in the file manager. Says whether that worked."""
+    if sys.platform == "win32":
+        try:
+            os.startfile(folder)
+        except OSError:
+            return False
+        return True
+    opener = shutil.which("open" if sys.platform == "darwin" else "xdg-open")
+    if not opener:
+        return False
+    return not subprocess.run([opener, str(folder)], capture_output=True).returncode
+
+
 class ResultsScreen(ModalScreen[Ran | None]):
     """Everything sent to the background, newest first, with what each came to beside it.
 
@@ -51,6 +86,7 @@ class ResultsScreen(ModalScreen[Ran | None]):
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", show=False),
         Binding("u", "copy", show=False),
+        Binding("o", "evidence", show=False),
         Binding("d", "forget", show=False),
     ]
     AUTO_FOCUS = "#names"
@@ -111,6 +147,8 @@ class ResultsScreen(ModalScreen[Ran | None]):
         if ran := self._highlighted():
             facts = Text(f"{ran.title} on {ran.env}\n", style="bold")
             facts.append(standing(ran), style=render.FAINT)
+            if evidence := kept(ran):
+                facts.append("\nEvidence ", style=render.FAINT).append(evidence)
             self.query_one("#facts", Static).update(facts)
             said = Markdown(ran.result) if ran.state == DONE else Text(ran.result)
             self.query_one("#body", Static).update(Group(said) if ran.result else "")
@@ -121,6 +159,7 @@ class ResultsScreen(ModalScreen[Ran | None]):
         keys = [
             ("enter", "go to it") if ran and self.reachable(ran) else None,
             ("u", "copy what it said") if ran and ran.result else None,
+            ("o", "open its evidence") if ran and _there(ran) else None,
             ("d", "forget it") if ran and ran.state != WORKING else None,
             ("esc", "close"),
         ]
@@ -140,6 +179,15 @@ class ResultsScreen(ModalScreen[Ran | None]):
             self.app.notify("Copied what it said to your clipboard.", markup=False)
         else:
             self.app.bell()
+
+    def action_evidence(self) -> None:
+        """Open the folder oo copied the evidence of the one under the cursor to."""
+        ran = self._highlighted()
+        if ran is None or not _there(ran):
+            self.app.bell()
+            return
+        if not reveal(Path(ran.kept)):
+            self.app.notify(f"Its evidence is in {ran.kept}.", markup=False)
 
     def action_forget(self) -> None:
         """Drop the one under the cursor from the list. One that's still working stays."""

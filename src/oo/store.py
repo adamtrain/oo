@@ -13,7 +13,7 @@ import re
 import tempfile
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import attention, prompts, tmux
@@ -27,6 +27,8 @@ JUDGED = "judged.json"
 MANUAL = "manual.json"
 RAN = "ran.json"
 ASLEEP = "asleep.json"
+# The folder, beside them, that evidence copied from environments goes in.
+EVIDENCE = "evidence"
 
 
 def _read(name: str) -> dict[str, Any]:
@@ -244,6 +246,10 @@ class Ran:
     state: str = WORKING
     ended: str = ""
     result: str = ""  # what it said at the end, or what each of a swarm's agents said
+    # The folder in the environment its {{evidence}} blank was filled in with, and where oo
+    # copied that folder to on this machine once it was done, if there was anything in it.
+    evidence: str = ""
+    kept: str = ""
     # Where it is while the oo that ran it is open: a tab in the environment's details.
     tab: str = ""
 
@@ -261,11 +267,25 @@ class Ran:
         self.result = result
 
 
-def began(title: str, env: Env, agents: int = 1) -> Ran:
+def began(title: str, env: Env, agents: int = 1, evidence: str = "") -> Ran:
     """A record of something that's starting now on `env`."""
     name = env.name or env.branch or env.id
     started = datetime.now(UTC).isoformat(timespec="seconds")
-    return Ran(title=title, env=name, env_id=env.id, started=started, agents=agents)
+    return Ran(
+        title=title, env=name, env_id=env.id, started=started, agents=agents, evidence=evidence
+    )
+
+
+def evidence_home() -> Path:
+    """Where the evidence oo copies from environments is kept, beside your library."""
+    return prompts.folder() / EVIDENCE
+
+
+def evidence_for(ran: Ran) -> Path:
+    """Where on this machine to keep what `ran` left in its evidence folder."""
+    stamp = re.sub(r"[^0-9]", "", ran.started)[:14]
+    name = re.sub(r"[^A-Za-z0-9._-]+", "-", ran.env).strip("-") or "env"
+    return evidence_home() / f"{stamp}-{name}-{PurePosixPath(ran.evidence).name}"
 
 
 def load_ran() -> list[Ran]:
@@ -278,12 +298,15 @@ def load_ran() -> list[Ran]:
         if not all(isinstance(value, str) and value for value in text.values()):
             continue
         agents, ended, result = kept.get("agents"), kept.get("ended"), kept.get("result")
+        evidence, copied = kept.get("evidence"), kept.get("kept")
         found.append(
             Ran(
                 **text,
                 agents=agents if isinstance(agents, int) and agents > 0 else 1,
                 ended=ended if isinstance(ended, str) else "",
                 result=result if isinstance(result, str) else "",
+                evidence=evidence if isinstance(evidence, str) else "",
+                kept=copied if isinstance(copied, str) else "",
             )
         )
         if found[-1].state == WORKING:

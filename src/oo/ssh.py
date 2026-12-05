@@ -142,6 +142,41 @@ def capture(env_id: str, command: str, *, failed: str, timeout: float = 60) -> s
     return done.stdout.decode(errors="replace")
 
 
+def fetch(env_id: str, folder: str, dest: Path, timeout: float = 300) -> bool:
+    """Copy the folder `folder` in the environment, and all that's in it, to `dest` here.
+
+    Says whether there was anything to copy: a folder that's missing or empty copies nothing
+    and makes no `dest`. Raises SshError if the copy fails.
+    """
+    found = capture(
+        env_id,
+        f"test -d {shlex.quote(folder)} && ls -A {shlex.quote(folder)} | head -n 1 || true",
+        failed="Couldn't look for the evidence over SSH.",
+    )
+    if not found.strip():
+        return False
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        done = subprocess.run(
+            # -O: Ona's SFTP server would leave the copies owned by root.
+            [
+                *(binary("scp"), "-O", "-r", "-q", "-o", "BatchMode=yes", "--"),
+                *(f"{host(env_id)}:{folder}", str(dest)),
+            ],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            timeout=timeout,
+        )
+    except subprocess.TimeoutExpired:
+        raise SshError("Copying the evidence took too long.") from None
+    if done.returncode:
+        raise SshError(
+            "Couldn't copy the evidence.",
+            hint=done.stderr.decode(errors="replace").strip() or None,
+        )
+    return True
+
+
 def replace_with_scp(*args: str) -> NoReturn:
     """Become scp, so it can show its progress and ask for anything it needs."""
     scp = binary("scp")
