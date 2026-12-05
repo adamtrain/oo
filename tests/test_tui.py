@@ -10,6 +10,7 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 import pytest
@@ -1482,7 +1483,7 @@ def test_theres_nothing_to_hand_on_from_a_tidy_pull_request(world, tmp_path):
 def failing(world: World, head: str = "c" * 40, state: str = "open", **more) -> None:
     """Have checks fail on sam/busy's pull request, which is yours unless `more` says not."""
     failed = github.Checks("failing", passed=26, failed=1)
-    about = {"checks": failed, "id": "PR_7", "head": head, "mine": True, **more}
+    about: dict[str, Any] = {"checks": failed, "id": "PR_7", "head": head, "mine": True, **more}
     world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, state, PR_URL, **about), pushed=True)
 
 
@@ -1669,7 +1670,7 @@ def test_a_branch_you_updated_yourself_waits_for_its_base_as_well(world, updatin
 
 
 def test_some_pull_requests_are_never_updated_without_being_asked(world, updating):
-    spared = [
+    spared: list[dict[str, Any]] = [
         {"mine": False},
         {"state": "draft"},
         {"conflicts": True},
@@ -3428,7 +3429,8 @@ def test_a_copy_starts_from_the_prompt_under_a_name_thats_free(library, tmp_path
         await pilot.press("ctrl+s")
         await pilot.pause()
         assert titles(screen) == ["standup", "standup-copy"]
-        assert screen.query_one("#names", OptionList).highlighted_option.id == "standup-copy"
+        option = screen.query_one("#names", OptionList).highlighted_option
+        assert option is not None and option.id == "standup-copy"
         folder = tmp_path / "prompts"
         assert (folder / "standup-copy.txt").read_text() == (
             "---\nsend: copy\nmodel: opus\neffort: high\n---\nWhat changed since yesterday?\n"
@@ -3458,7 +3460,8 @@ def test_deleting_a_prompt_takes_a_capital_y_and_its_file(library, tmp_path):
         assert not (folder / "review").exists()
         assert titles(screen) == ["fix-ci", "standup"]
         # The cursor stays where it was, on what has taken its place.
-        assert names.highlighted_option.id == "standup"
+        option = names.highlighted_option
+        assert option is not None and option.id == "standup"
         for _ in range(2):
             await pilot.press("ctrl+d")
             await pilot.pause()
@@ -4211,7 +4214,7 @@ def test_a_session_is_framed_in_claudes_orange_only_while_what_you_type_goes_to_
         tab = await kept_tab(pilot, screen, "oo-1")
         terminal = terminal_of(tab)
         assert pilot.app.focused is terminal and frame(tab) == ("heavy", orange)
-        assert tab.border_title == "Typing to Claude Code"
+        assert str(tab.border_title) == "Typing to Claude Code"
         assert shown(hints).startswith(str(footer.typing_to_claude()))
         assert render.CLAUDE in str(footer.typing_to_claude().style)
         size = terminal.size

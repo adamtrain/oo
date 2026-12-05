@@ -271,9 +271,9 @@ class SettingsScreen(ModalScreen[Settings | None]):
 
     @on(Select.Changed)
     def _chosen(self, event: Select.Changed) -> None:
-        name = event.select.id
-        if name in self.CHOICES and event.value in self.CHOICES[name]:
-            self.query_one(f"#{name}-about", Static).update(self.CHOICES[name][event.value][1])
+        name, value = event.select.id, event.value
+        if name in self.CHOICES and isinstance(value, str) and value in self.CHOICES[name]:
+            self.query_one(f"#{name}-about", Static).update(self.CHOICES[name][value][1])
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box settings"):
