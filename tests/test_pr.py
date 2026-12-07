@@ -152,7 +152,7 @@ def test_checks_in_the_merge_queue_arent_yours_to_fix():
     assert prompts.checks(detail(checks=(Check("unit", "passed"),))) == ""
 
 
-def test_the_number_is_blue_while_github_is_to_merge_it_itself():
+def test_the_number_is_blue_while_github_is_to_merge_it_itself_or_its_queued():
     def color(pr: PullRequest) -> str | None:
         style = pr_number(pr).style
         return style.color.name if not isinstance(style, str) and style.color else None
@@ -162,4 +162,6 @@ def test_the_number_is_blue_while_github_is_to_merge_it_itself():
     assert color(pull("approved", automerge=True)) == render.BLUE
     assert color(pull()) is None
     assert color(pull("merged", automerge=True)) is None  # it's done with by then
+    assert color(pull("approved", queued=3, queue=22)) == render.BLUE  # as it is once queued
+    assert color(pull("merged", queued=1)) is None
     assert pr.number(pull(automerge=True)).plain == "#12"  # and it's all that says so

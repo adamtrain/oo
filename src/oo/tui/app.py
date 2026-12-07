@@ -1280,7 +1280,7 @@ class FleetScreen(Screen[None]):
             lines.append(Text(f"Uncommitted: {listed}", style=render.FAINT))
         pull = status.pr if status else None
         if pull is not None and pull.title:
-            look = render.BLUE if pull.open and pull.automerge else render.FAINT
+            look = render.BLUE if pull.merging else render.FAINT
             number = (f"#{pull.number}", links.to(pull.url, look) if pull.url else "")
             lines.append(Text.assemble(number, " ", pull.title))
             # In the merge queue its place there is all there is to say of it.

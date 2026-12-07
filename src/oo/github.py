@@ -420,6 +420,12 @@ class PullRequest:
         return self.state in ("draft", "open", "approved", STALE, "changes requested")
 
     @property
+    def merging(self) -> bool:
+        """Whether its merge is in GitHub's hands: it's open, and in the merge queue or GitHub
+        is to merge it itself once it can."""
+        return self.open and (self.automerge or self.queued is not None)
+
+    @property
     def failing(self) -> bool:
         """Whether checks its merge waits on have failed, with it open and out of the merge
         queue: when updating its branch would have them run again."""

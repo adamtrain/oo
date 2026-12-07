@@ -21,8 +21,9 @@ SAID, REPLY = (0, 0, 0, 4), (0, 0, 0, 2)
 
 def number(pr: PullRequest) -> Text:
     """Its number, linked, and its state if that's anything other than open: draft, merged
-    or closed. The number is blue while GitHub is to merge it itself, once it can."""
-    look = render.BLUE if pr.open and pr.automerge else ""
+    or closed. The number is blue while GitHub is to merge it itself, once it can, and while
+    it's in the merge queue."""
+    look = render.BLUE if pr.merging else ""
     cell = Text(f"#{pr.number}", style=links.to(pr.url, look) if pr.url else look)
     if pr.state in ("draft", "merged", "closed"):
         cell.append(f" {pr.state}", style=render.PR_LOOKS.get(pr.state, render.FAINT))

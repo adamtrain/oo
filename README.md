@@ -262,7 +262,7 @@ open in a browser to know:
 
 | Column | |
 | --- | --- |
-| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. The number is blue while GitHub is set to [merge it itself](#on-github). `-` for a branch with no pull request. |
+| **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. The number is blue while GitHub is set to [merge it itself](#on-github), and while it's in the merge queue. `-` for a branch with no pull request. |
 | **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. Then `no auto-update`, like `✕ 2 · no auto-update`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
 | **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in blue, and nothing else. It says how things stand and doesn't count approvals or who's still to answer. It's `approved` once an approval that stands is all the review GitHub wants before merging: while it still wants a code owner's, or another, it's `in review`. `changes` names whoever asked for changes and hasn't been asked to review again since: once they have, they're one more still to answer, and it's `in review`. |
 
@@ -343,10 +343,11 @@ press its key. What can't be done as things stand is greyed out, and says why.
 `a` is GitHub's own **Enable auto-merge**: the pull request merges once it's approved and
 everything required of it has passed, the way you last merged in that repository, or the
 way the repository usually does. Where there's a merge queue, that's joining it. While
-it's on, the pull request's number is blue in the list. oo asks first where `a` does
-something at once: for one that's already approved and passing where there's a queue,
-which goes straight in, and for one in the queue, which loses its place. Elsewhere GitHub
-turns down one that's ready as it stands, having nothing to wait for, and oo says so.
+it's on, the pull request's number is blue in the list, as it is in the merge queue. oo
+asks first where `a` does something at once: for one that's already approved and passing
+where there's a queue, which goes straight in, and for one in the queue, which loses its
+place. Elsewhere GitHub turns down one that's ready as it stands, having nothing to wait
+for, and oo says so.
 
 ##### Updating a branch
 
