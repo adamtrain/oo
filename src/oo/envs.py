@@ -68,6 +68,7 @@ class Env:
     class_id: str = ""
     created: datetime | None = None
     checkout: str = ""
+    started: str = ""  # when Ona last started it, as Ona says it: a new one for each start
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Env:
@@ -107,6 +108,7 @@ class Env:
             class_id=_dig(data, "spec", "machine", "class") or "",
             created=created,
             checkout=checkout,
+            started=_dig(data, "metadata", "lastStartedAt") or "",
         )
 
     @property

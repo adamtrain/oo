@@ -253,6 +253,28 @@ def test_reviving_starts_each_session_where_it_left_off_unseen(monkeypatch):
     assert shlex.split(runs.partition("; exec ")[2])[3:] == ["--resume", "abc-5", "--verbose"]
 
 
+def test_reviving_can_type_what_a_session_is_told_at_its_prompt_for_you_to_send(monkeypatch):
+    monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
+    again = [
+        (Kept("oo-2", "Fix", session="abc-2"), tmux.STOPPED),
+        (Kept("oo-5", "Claude 5", session="abc-5"), ""),
+    ]
+    script = script_of(tmux.reviving_script("/workspaces/repo", again, typed=True))
+    # Claude Code is started with nothing to say, and each one this starts is noted.
+    for at, name in enumerate(("oo-2", "oo-5")):
+        runs = started(script.replace("|| { ", "|| "), name)[10]
+        assert shlex.split(runs.partition("; exec ")[2])[3:] == ["--resume", f"abc-{name[-1]}"]
+        assert f'new="$new {at} "' in script
+    # Once the first says it's at its prompt, or has had long enough to be, it's typed in:
+    # on one line, with nothing after it that would send it. The other is told nothing.
+    assert "\n" not in tmux.STOPPED
+    typing = f"send-keys -t '=oo-2:' -l -- {shlex.quote(tmux.STOPPED)} >/dev/null"
+    assert script.count("send-keys") == 1 and typing in script
+    waits = "display-message -p -t '=oo-2:' '#{@oo_state}' 2>/dev/null)\" = idle ] && break"
+    assert waits in script and script.index(waits) < script.index(typing)
+    assert script.index(typing) < script.index("; sleep 3; ")
+
+
 def test_a_watchs_listings_arrive_whole_and_its_beats_say_nothing():
     sent = [
         "oo-1|1|working|||Fix\n", ".\n", ":\n", "\n", ".\n", "oo-1|1|idle|||Fix\n", "oo-2|1",
@@ -425,5 +447,24 @@ def test_the_real_tmux_ends_sessions_and_starts_them_again_where_they_left_off(
         # Asked again, it starts nothing twice.
         once_more = tmux.parse(run(tmux.reviving_script(str(tmp_path), again)).stdout)
         assert [k.name for k in once_more] == ["oo-1", "oo-2"]
+
+        # Typed, what a session is told waits at its prompt, unsent: Claude Code isn't
+        # started with it, and it has no new line in it to send it. The stand-in has no
+        # hooks to say it's up, so it's typed in once it's been given long enough. One
+        # that was already running is told nothing.
+        monkeypatch.setattr(tmux, "READY_FOR", 1)
+        told = "Check where\nthings stand."
+        typed = [(was[0], told), (Kept("oo-4", "New", session="abc-4"), told)]
+        back = tmux.parse(run(tmux.reviving_script(str(tmp_path), typed, typed=True)).stdout)
+        assert [k.name for k in back] == ["oo-1", "oo-2", "oo-4"]
+        got, typed_in = "", ""
+        for _ in range(50):  # what's typed takes a moment to show
+            got, _, typed_in = screen("oo-4").strip().rpartition("\n")
+            if typed_in.startswith("Check"):
+                break
+            time.sleep(0.1)
+        assert got.rstrip().endswith("--resume abc-4") and "claude got:" in got
+        assert typed_in.strip() == "Check where things stand."
+        assert "Check where" not in screen("oo-1")
     finally:
         run(f"tmux -L {server} kill-server")

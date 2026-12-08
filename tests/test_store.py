@@ -299,6 +299,43 @@ def test_what_shutting_down_stopped_is_kept_until_oo_starts_up_again(folder):
     store.save_asleep(None)  # and nothing to remove twice
 
 
+def test_the_sessions_last_heard_in_each_environment_are_kept_until_there_are_none(folder):
+    assert store.load_left() == {}
+    cut = tmux.Kept("oo-2", "Self-review", None, "working", "abc-2", ("--model", "opus"))
+    left = {
+        "e-1": store.Left("2026-09-30T08:00:00Z", [cut, tmux.Kept("oo-5", "Claude 5")]),
+        "e-2": store.Left("2026-09-30T09:00:00Z"),  # with none, there's nothing to keep
+    }
+    store.save_left(left)
+    kept = json.loads((folder / "sessions.json").read_text())
+    assert kept == {
+        "e-1": {
+            "started": "2026-09-30T08:00:00Z",
+            "sessions": [
+                {
+                    "name": "oo-2",
+                    "label": "Self-review",
+                    "state": "working",
+                    "session": "abc-2",
+                    "args": ["--model", "opus"],
+                },
+                {"name": "oo-5", "label": "Claude 5", "state": "", "session": "", "args": []},
+            ],
+        }
+    }
+    assert store.load_left() == {"e-1": left["e-1"]}
+    # What can't be read is nothing, and what can is kept.
+    kept["e-3"], kept["e-4"] = "?", {"started": 3, "sessions": [{"name": "oo-1"}, {}, "?"]}
+    kept["e-5"] = {"started": "", "sessions": {"oo-1": {}}}
+    (folder / "sessions.json").write_text(json.dumps(kept))
+    assert store.load_left() == {
+        "e-1": left["e-1"],
+        "e-4": store.Left("", [tmux.Kept("oo-1", "oo-1")]),
+    }
+    store.save_left({})
+    assert not (folder / "sessions.json").exists()
+
+
 def test_a_mangled_record_of_shutting_down_keeps_what_can_be_made_of_it(folder):
     folder.mkdir()
     (folder / "asleep.json").write_text(

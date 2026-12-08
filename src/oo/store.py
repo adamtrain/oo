@@ -1,5 +1,6 @@
 """What oo keeps on this machine between runs: your settings for `oo ui`, your groups, what
-it has run in the background for you, and what it stopped when you shut down for the day.
+it has run in the background for you, what it stopped when you shut down for the day, and
+the Claude Code sessions it last heard running in each environment.
 
 They live as JSON files in the same folder as your library, which reads only .md and .txt
 files, so they stay out of its way.
@@ -27,6 +28,7 @@ JUDGED = "judged.json"
 MANUAL = "manual.json"
 RAN = "ran.json"
 ASLEEP = "asleep.json"
+SESSIONS = "sessions.json"
 # The folder, beside them, that evidence copied from environments goes in.
 EVIDENCE = "evidence"
 
@@ -432,6 +434,30 @@ class Asleep:
         return sum(len(env.sessions) for env in self.envs)
 
 
+def _session(said: Any) -> tmux.Kept | None:
+    """A session as a file has it. One with no name is none."""
+    name = said.get("name") if isinstance(said, dict) else None
+    if not isinstance(name, str) or not name:
+        return None
+    text = {key: said.get(key) for key in ("label", "state", "session")}
+    label, state, session = (v if isinstance(v, str) else "" for v in text.values())
+    args = said.get("args")
+    good = isinstance(args, list) and all(isinstance(arg, str) for arg in args)
+    state = state if state in tmux.STATES else ""
+    return tmux.Kept(name, label or name, None, state, session, tuple(args) if good else ())
+
+
+def _said(kept: tmux.Kept) -> dict[str, Any]:
+    """A session as a file keeps it: all that it takes to start it again as it was."""
+    return {
+        "name": kept.name,
+        "label": kept.label,
+        "state": kept.state,
+        "session": kept.session,
+        "args": list(kept.args),
+    }
+
+
 def asleep(envs: list[Slept]) -> Asleep:
     """A record of shutting down now, with `envs` to bring back."""
     return Asleep(at=datetime.now(UTC).isoformat(timespec="seconds"), envs=envs)
@@ -447,19 +473,7 @@ def load_asleep() -> Asleep | None:
     for env in kept.get("environments") or []:
         if not isinstance(env, dict) or not isinstance(env.get("id"), str) or not env["id"]:
             continue
-        sessions = []
-        for said in env.get("sessions") or []:
-            name = said.get("name") if isinstance(said, dict) else None
-            if not isinstance(name, str) or not name:
-                continue
-            text = {key: said.get(key) for key in ("label", "state", "session")}
-            label, state, session = (v if isinstance(v, str) else "" for v in text.values())
-            args = said.get("args")
-            good = isinstance(args, list) and all(isinstance(arg, str) for arg in args)
-            state = state if state in tmux.STATES else ""
-            sessions.append(
-                tmux.Kept(name, label or name, None, state, session, tuple(args) if good else ())
-            )
+        sessions = [kept for said in env.get("sessions") or [] if (kept := _session(said))]
         name = env.get("name")
         found.append(
             Slept(env["id"], name if isinstance(name, str) and name else env["id"], sessions)
@@ -473,20 +487,48 @@ def save_asleep(asleep: Asleep | None) -> None:
         _remove(ASLEEP)
         return
     listed = [
-        {
-            "id": env.id,
-            "name": env.name,
-            "sessions": [
-                {
-                    "name": kept.name,
-                    "label": kept.label,
-                    "state": kept.state,
-                    "session": kept.session,
-                    "args": list(kept.args),
-                }
-                for kept in env.sessions
-            ],
-        }
+        {"id": env.id, "name": env.name, "sessions": [_said(kept) for kept in env.sessions]}
         for env in asleep.envs
     ]
     _write(ASLEEP, {"at": asleep.at, "environments": listed})
+
+
+@dataclass(slots=True)
+class Left:
+    """The Claude Code sessions oo last heard running in an environment, each as it was then,
+    and when Ona had last started the environment, as Ona says it.
+
+    Stopping an environment ends its sessions. One that Ona says it has started since has
+    lost the ones here that it isn't running, and they're there to be started again.
+    """
+
+    started: str
+    sessions: list[tmux.Kept] = field(default_factory=list)
+
+
+def load_left() -> dict[str, Left]:
+    """The sessions last heard running in each environment that had any, by its ID."""
+    found = {}
+    for env_id, kept in _read(SESSIONS).items():
+        if not isinstance(kept, dict):
+            continue
+        started, listed = kept.get("started"), kept.get("sessions")
+        listed = listed if isinstance(listed, list) else []
+        sessions = [session for said in listed if (session := _session(said))]
+        if sessions:
+            found[env_id] = Left(started if isinstance(started, str) else "", sessions)
+    return found
+
+
+def save_left(left: dict[str, Left]) -> None:
+    """Keep them. An environment with none left isn't kept, and nor is the file with no
+    environments."""
+    kept = {
+        env_id: {"started": each.started, "sessions": [_said(kept) for kept in each.sessions]}
+        for env_id, each in left.items()
+        if each.sessions
+    }
+    if kept:
+        _write(SESSIONS, kept)
+    else:
+        _remove(SESSIONS)

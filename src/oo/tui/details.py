@@ -614,6 +614,23 @@ class DetailsScreen(Screen[None]):
                 tabs.get_tab(f"kept-{tab.kept}").label = f"{mark}{tab.heading}"
         self._keys()
 
+    def lose_kept(self) -> None:
+        """Its environment has stopped, which ended its sessions. The tabs of the ones you
+        weren't connected to go, as the tabs of the others do by themselves: going into
+        one would start a new session under its name, in place of the one to come back."""
+        if self.is_mounted:
+            self.run_worker(self._lose_kept())
+
+    async def _lose_kept(self) -> None:
+        tabs = self.query_one(TabbedContent)
+        for tab in self.kept:
+            if tab.unconnected:
+                if tabs.active == f"kept-{tab.kept}":
+                    self.set_focus(self.query_one(Tabs))
+                await tabs.remove_pane(f"kept-{tab.kept}")
+                self._tabbed.discard(tab.kept)
+        self._tell_list()
+
     def in_kept(self, name: str) -> bool:
         """Whether the cursor is in the session called `name`, where you can see for yourself."""
         return self.in_session and any(tab.kept == name and tab.showing for tab in self.kept)
@@ -633,7 +650,10 @@ class DetailsScreen(Screen[None]):
         With `show`, the tab comes to the front and the cursor goes into it. A new session's
         Claude Code is given the arguments in your settings, and then `args`.
         """
-        name = name or tmux.next_name(self._tabbed)
+        # A new one takes a name that no session waiting to be started again here has.
+        left = self.fleet.left.get(self.env.id)
+        waiting = {kept.name for kept in left.sessions} if left else set()
+        name = name or tmux.next_name(self._tabbed | waiting)
         self._tabbed.add(name)
         heading = heading or f"Claude {tmux.number(name)}"
         tab = KeptTab(self.env, name, heading, prompt, later, self._args(args))
@@ -658,7 +678,7 @@ class DetailsScreen(Screen[None]):
         self.set_focus(self.query_one(Tabs))
         await self.query_one(TabbedContent).remove_pane(f"kept-{event.tab.kept}")
         self._tabbed.discard(event.tab.kept)
-        self.fleet.session_gone(self.env, event.tab.kept)
+        self.fleet.session_gone(self.env, event.tab.kept, for_good=event.clean)
 
     @on(Terminal.Copied)
     def _copied(self, event: Terminal.Copied) -> None:
@@ -940,7 +960,7 @@ class DetailsScreen(Screen[None]):
         self.set_focus(self.query_one(Tabs))
         await self.query_one(TabbedContent).remove_pane(f"kept-{tab.kept}")
         self._tabbed.discard(tab.kept)
-        self.fleet.session_gone(self.env, tab.kept)
+        self.fleet.session_gone(self.env, tab.kept, for_good=True)
         threading.Thread(target=self._end_there, args=(tab.kept,), daemon=True).start()
 
     def _end_there(self, name: str) -> None:

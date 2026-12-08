@@ -254,7 +254,9 @@ A pane too narrow for that column leaves it out, and the reason shows under the 
 
 What Claude Code is up to there has a column of its own, Agents, which shows once there's a
 session or an agent anywhere and never raises a `▲` by itself: **1 waiting**, **2 working**,
-**2 sessions** when none of them is in the middle of a turn, and **done**.
+**2 sessions** when none of them is in the middle of a turn, and **done**. A stopped
+environment says **2 to resume** when stopping it ended sessions that
+[come back](#an-environments-details) once it's running.
 
 #### Pull requests
 
@@ -546,6 +548,29 @@ each session its tab back when you open the environment. They last until Claude 
 you end one with `x`, or the environment stops. Without tmux in an environment, Claude Code
 still runs, but ends when oo does.
 
+**Sessions come back after their environment stops.** Ona stops an environment by itself
+once nothing has been connected to it for as long as its timeout allows, and oo's
+connections are what keep yours up. So with oo closed overnight,
+or your laptop asleep, the environments stop and their sessions end with them. oo keeps
+what each environment had going in `sessions.json`, beside your library, as it hears of it.
+When it next finds the environment running, started since then, it starts each session it
+lost again in the background: the same tab, with the same name, its conversation where it
+left off and the arguments it was first started with. That goes for an environment you
+stopped with `s` too, and the question `s` asks says so.
+
+A session that was back at its prompt waits there as it did. One that was in the middle of
+a turn, or waiting on you, when oo last heard from it is resumed with a message typed at
+its prompt and not sent: the turn may have finished after oo stopped listening, which oo
+can't know, so it's yours to send with `Enter`, change, or clear. It tells Claude the
+environment was stopped, to check the actual state before carrying on if the turn was cut
+off, and to say where things stand if it wasn't. oo says in a notification and in the log
+which sessions came back and which have a message waiting.
+
+What doesn't come back is a session you ended with `x`, one whose Claude Code you exited,
+one with no conversation on record, and one whose conversation Claude Code can no longer
+find, which oo names. If the environment can't be reached, the sessions stay kept, and `r`
+tries again. What's kept for an environment is forgotten once the environment is deleted.
+
 **Sessions say what they're doing through Claude Code's hooks.** oo starts each session with
 hooks of its own, on its command line, so nothing in the environment's settings changes. They
 record whether the session is in the middle of a turn, waiting on you, or back at its prompt,
@@ -660,9 +685,11 @@ be started, or reached once it has, the rest come back and oo stops there:
 | `W` | Wake up without them. They're left as they are, and their sessions aren't brought back. |
 | `q` | Quit, still shut down |
 
-Sessions only come back this way. An environment that Ona stops by itself, or that you stop
-with `s`, loses its sessions as before: its conversations are still in the environment, but
-oo doesn't start them again.
+Shutting down isn't the only way sessions come back. An environment that Ona stops by
+itself, or that you stop with `s`, has its sessions
+[started again](#an-environments-details) when oo next finds it running. The difference is
+that starting up starts the environments too, and sends a session that was cut short its
+message instead of leaving it typed for you.
 
 ### The library
 
@@ -1060,6 +1087,16 @@ arguments it had, and oo's message as the prompt if it was cut short. A conversa
 Code can't find ends its session at once, so oo lists the sessions a moment later, and
 what isn't there didn't come back. An environment is taken out of `asleep.json` as it comes
 back, and the file goes when the last one has.
+
+What each environment's sessions were when oo last heard goes in `sessions.json`, with the
+`lastStartedAt` Ona gave for the environment then. A running environment whose
+`lastStartedAt` has changed has been stopped and started since, so the sessions kept for it
+that it isn't running are started again the same way, with one difference: a session that
+was cut short isn't given oo's message as its prompt. Once its `@oo_state` says it's at its
+prompt, or 20 seconds have passed, the message is typed there with `tmux send-keys -l`, on
+one line so that nothing sends it. A session that goes missing while `lastStartedAt` stays
+the same is forgotten only after its environment has run without it for a minute, since a
+session can go a moment before Ona says its environment is stopping.
 
 The agents oo runs in the background are Claude Code too, run another way: one `claude -p` per turn over `ssh`,
 through a login `bash` so that `claude` is on the `PATH`, with `--input-format stream-json`

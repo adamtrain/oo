@@ -19,7 +19,9 @@ new listing comes whenever anything in the last one has changed.
 A session also keeps, the same way, which of Claude Code's conversations it is, and what its
 Claude Code was started with. That's what it takes to start it again where it left off, once
 stopping its environment has ended it: shutting down for the day does that to all of them, and
-starting up brings them back.
+starting up brings them back. So does Ona stopping an environment by itself, which it does
+once nothing has been connected to it for a while, as when oo has been closed: oo starts
+its sessions again when it next finds it running.
 """
 
 from __future__ import annotations
@@ -99,6 +101,21 @@ shells, subagents. Start again whatever you still need.
 Then continue what you were doing. If your last turn was instead interrupted by the user \
 before the shut down, don't continue: say where things stand and wait."""
 
+# What's typed at the prompt of a session that was in the middle of a turn when oo last heard
+# from it, once it's been started again after its environment stopped without oo being told
+# to shut down. It's left for you to send, since the turn may have ended before the
+# environment did, which oo can't know. It's one line: a new one would send it.
+STOPPED = (
+    "This session ended when its environment stopped, and has been started again now that "
+    "the environment is running. Nothing went wrong. Your last turn may have been cut off "
+    "part-way: if it was, check the actual state (files, git status) instead of assuming the "
+    "last tool call ran, start again anything you had running in the background, and "
+    "continue what you were doing. If you had finished it, say where things stand and wait."
+)
+# Seconds a session started again gets to reach its prompt before something is typed there,
+# and how long the typing waits once it says it has.
+READY_FOR, READY_PAUSE = 20, 1
+
 # What a watch sends on a line of its own after each listing, and every so often when nothing
 # has changed. The second is how a watch that nobody's reading any more finds out, and stops.
 END, BEAT = ".", ":"
@@ -166,14 +183,18 @@ def unpack(kept: str) -> tuple[str, ...]:
     return tuple(args) if good else ()
 
 
-def _keep(name: str, option: str, value: str) -> str:
-    """The shell that has tmux keep `value`, already quoted, for the session `name`.
+def _pane(name: str) -> str:
+    """The session called `name`, as tmux is told which one is meant, quoted for a shell.
 
-    The session is in quotes whether or not it needs them: tmux runs what a session is
-    started with in your own shell there, and to zsh a bare `=name` is something to look up.
+    It's in quotes whether or not it needs them: tmux runs what a session is started with
+    in your own shell there, and to zsh a bare `=name` is something to look up.
     """
-    session = "'" + f"={name}:".replace("'", "'\"'\"'") + "'"
-    return _tmux(f"set -t {session} {option} {value}") + " >/dev/null 2>&1"
+    return "'" + f"={name}:".replace("'", "'\"'\"'") + "'"
+
+
+def _keep(name: str, option: str, value: str) -> str:
+    """The shell that has tmux keep `value`, already quoted, for the session `name`."""
+    return _tmux(f"set -t {_pane(name)} {option} {value}") + " >/dev/null 2>&1"
 
 
 def hooks(name: str) -> str:
@@ -432,7 +453,9 @@ def restarted(stopped: datetime, now: datetime | None = None) -> str:
     return RESTARTED.format(stopped=at(stopped), now=at(now or datetime.now(UTC)))
 
 
-def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
+def reviving_script(
+    checkout: str, sessions: Sequence[tuple[Kept, str]], typed: bool = False
+) -> str:
     """The shell that starts sessions again in an environment, each where it left off, and
     then lists what's running there.
 
@@ -441,13 +464,16 @@ def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
     way it was the first time. One that's already running is left alone, so this can be run
     again. A conversation Claude Code can't find ends its session at once, which is why the
     listing waits a moment: what isn't in it didn't come back.
+
+    With `typed`, what a session is told isn't sent to it: it's typed at its prompt once it
+    has one, and left there for you to send. Only a session this starts is typed in.
     """
     width, height = UNSEEN
     where = f"-c {shlex.quote(checkout)} " if checkout else ""
-    starts = []
-    for kept, prompt in sessions:
+    starts, typing = [], []
+    for at, (kept, prompt) in enumerate(sessions):
         session = shlex.quote(kept.name)
-        runs = _runs(kept.name, prompt, kept.args, resume=kept.session)
+        runs = _runs(kept.name, "" if typed else prompt, kept.args, resume=kept.session)
         there = _tmux(f"has-session -t {shlex.quote('=' + kept.name)}") + " 2>/dev/null"
         start = _tmux(
             "start-server",
@@ -456,27 +482,51 @@ def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
             f"set -t {session} @oo_label {shlex.quote(clean(kept.label))}",
             f"set -t {session} {SESSION} {shlex.quote(kept.session)}",
         )
-        starts.append(f"{there} || {start}; ")
+        if not typed:
+            starts.append(f"{there} || {start}; ")
+            continue
+        # Which of them this started is kept, since only those are typed in.
+        starts.append(f'{there} || {{ {start}; new="$new {at} "; }}; ')
+        if prompt:
+            pane = _pane(kept.name)
+            state = _tmux(f"display-message -p -t {pane} '#{{{STATE}}}'") + " 2>/dev/null"
+            line = re.sub(r"\s+", " ", prompt).strip()  # a new line would send it
+            types = _tmux(f"send-keys -t {pane} -l -- {shlex.quote(line)}")
+            # Its hooks say when Claude Code is up. One without any is typed in regardless.
+            typing.append(
+                f'case "$new" in *" {at} "*) n=0; while [ $n -lt {READY_FOR} ] && {there}; do '
+                f'[ "$({state})" = {IDLE} ] && break; sleep 1; n=$((n + 1)); done; '
+                f"{there} && {{ sleep {READY_PAUSE}; {types} >/dev/null 2>&1; }};; esac; "
+            )
     script = (
         (f"cd {shlex.quote(checkout)} 2>/dev/null; " if checkout else "")
         + 'PATH="$HOME/.local/bin:$PATH"; export PATH; '
         + f"command -v claude >/dev/null || {{ echo {shlex.quote(headless.NOT_INSTALLED)} >&2; "
         + "exit 127; }; "
         + f"command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}; "
+        + 'new=""; ' * typed
         + "".join(starts)
+        + "".join(typing)
         + f"sleep {SETTLE}; {_listing()}; true"
     )
     return f"bash -lc {shlex.quote(script)}"
 
 
 def revive(
-    env_id: str, checkout: str, sessions: Sequence[tuple[Kept, str]], timeout: float = 120
+    env_id: str,
+    checkout: str,
+    sessions: Sequence[tuple[Kept, str]],
+    timeout: float = 120,
+    typed: bool = False,
 ) -> list[Kept]:
     """Start sessions again in an environment, each where it left off. Returns the sessions
-    running there once that's done: one that isn't among them didn't come back."""
+    running there once that's done: one that isn't among them didn't come back.
+
+    With `typed`, what each is told is typed at its prompt for you to send, not sent.
+    """
     said = ssh.capture(
         env_id,
-        reviving_script(checkout, sessions),
+        reviving_script(checkout, sessions, typed),
         failed="Couldn't start the sessions again in the environment.",
         timeout=timeout,
     )

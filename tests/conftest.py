@@ -27,15 +27,19 @@ def raw_env(
     env_class: str = "c-fr",
     desired: str = "running",
     checkout: str = "/workspaces/widgets",
+    started: str = "",
 ) -> dict[str, Any]:
     """Just enough of `ona environment list --format json` to be realistic."""
     git: dict[str, Any] = {"branch": branch, "cloneUrl": repo, "latestCommit": commit}
     if changed:
         git["changedFiles"] = [{"changeType": "CHANGE_TYPE_MODIFIED", "path": p} for p in changed]
         git["totalChangedFiles"] = len(changed)
+    metadata = {"name": name, "createdAt": created, "projectId": project}
+    if started:
+        metadata["lastStartedAt"] = started
     return {
         "id": id,
-        "metadata": {"name": name, "createdAt": created, "projectId": project},
+        "metadata": metadata,
         "spec": {
             "desiredPhase": f"ENVIRONMENT_PHASE_{desired.upper()}",
             "machine": {"class": env_class},

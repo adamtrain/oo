@@ -63,6 +63,12 @@ HISTORY = 2000
 # the list on screen can get before it asks Ona what's running for itself.
 KEEP_EVERY = REFRESH
 STALE_AFTER = 2 * REFRESH
+# Seconds a session can be missing from an environment that goes on running before oo takes
+# it to have ended by itself, and not with an environment that's on its way down.
+GONE_AFTER = 60.0
+# How many times oo tries to start an environment's sessions again, how long it waits
+# between tries, and how long each gets.
+REVIVE_TRIES, REVIVE_IN, REVIVE_WITHIN = 3, 5.0, 240.0
 
 # What turns at the end of the strip while something's under way, and how fast.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -210,6 +216,16 @@ class FleetScreen(Screen[None]):
         self._swept: float | None = None  # when oo last forgot what nothing wants, if it has
         # The watch kept on the Claude Code sessions of each running environment, by its ID.
         self._watches: dict[str, tmux.Watch] = {}
+        # The sessions last heard running in each environment, by its ID, kept between runs:
+        # one that Ona has started since has lost them, and they're started again. Then when
+        # each one that a listing has since lacked was first missed, the ones you've ended,
+        # the environments whose sessions are being started again, and the ones where that
+        # couldn't be done.
+        self.left: dict[str, store.Left] = store.load_left()
+        self._missed: dict[tuple[str, str], float] = {}
+        self._ended: set[tuple[str, str]] = set()
+        self._reviving: set[str] = set()
+        self._unrevived: set[str] = set()
         self.ssh_setup = threading.Lock()
         # What was stopped when you shut down for the day, while oo is shut down. Until
         # you start up again it asks nothing of Ona, GitHub or any environment.
@@ -294,6 +310,7 @@ class FleetScreen(Screen[None]):
         what's since changed, so they're asked once more when it's done."""
         self._github_asked = 0.0
         self._again = self._loading
+        self._unrevived.clear()  # sessions that couldn't be started again are tried again
         self.reload()
 
     def _catch_up(self) -> None:
@@ -313,6 +330,8 @@ class FleetScreen(Screen[None]):
         for env_id in [env_id for env_id in self._watches if env_id not in running]:
             self._watches.pop(env_id).stop()
             self.oo.found.pop(env_id, None)  # its sessions ended when it stopped
+            if details := self.oo.details.get(env_id):
+                details.lose_kept()
         for env_id, env in running.items():
             if env_id not in self._watches:
                 watch = self._watches[env_id] = tmux.Watch(env_id)
@@ -343,6 +362,7 @@ class FleetScreen(Screen[None]):
         was = self.oo.found.get(env.id, [])
         before = {kept.name: kept.state for kept in was}
         self.oo.found[env.id] = found
+        self._remember(env.id)
         details = self.oo.details.get(env.id)
         for kept in found:
             newly = kept.state == tmux.WAITING and before.get(kept.name) != tmux.WAITING
@@ -354,11 +374,175 @@ class FleetScreen(Screen[None]):
         if [(k.name, k.label, k.state) for k in found] != [(k.name, k.label, k.state) for k in was]:
             self.draw()
 
-    def session_gone(self, env: Env, name: str) -> None:
-        """A session in `env` has ended, so it has nothing more to say."""
+    def session_gone(self, env: Env, name: str, for_good: bool = False) -> None:
+        """A session in `env` has ended, so it has nothing more to say.
+
+        `for_good` is that it was ended on purpose: you ended it, or Claude Code exited. It
+        isn't one to start again, then. One that went any other way may have gone with its
+        environment, which is known once the environment has gone on running without it.
+        """
         found = self.oo.found.get(env.id, [])
         self.oo.found[env.id] = [kept for kept in found if kept.name != name]
+        if for_good:
+            self._ended.add((env.id, name))
+            self._missed.pop((env.id, name), None)
+            left = self.left.get(env.id)
+            if left and any(kept.name == name for kept in left.sessions):
+                left.sessions = [kept for kept in left.sessions if kept.name != name]
+                if not left.sessions:
+                    del self.left[env.id]
+                store.save_left(self.left)
         self.draw()
+
+    # Sessions that outlive their environment being stopped: what each environment had is
+    # kept, and started again once Ona has started the environment since.
+
+    def _remember(self, env_id: str) -> None:
+        """Keep what an environment last said of its sessions, for when it's next started,
+        and start again the ones it lost by being stopped since they were kept."""
+        env = next((e for e in self.envs if e.id == env_id), None)
+        heard = env_id in self.oo.found and env_id not in self._reviving
+        if env is None or not env.running or not heard or self.asleep is not None:
+            return
+        found = self.oo.found[env_id]
+        there = {kept.name for kept in found}
+        left = self.left.get(env_id)
+        was = left.sessions if left else []
+        if left and left.started and env.started and left.started != env.started:
+            # Ona has started it since, so what it had then and hasn't now went with the stop.
+            if lost := [kept for kept in was if kept.name not in there]:
+                self._bring_back(env, lost)
+                return
+            was = []
+        now = time.monotonic()
+        sessions = [
+            replace(kept, created=None) for kept in found if (env_id, kept.name) not in self._ended
+        ]
+        for kept in was:
+            if kept.name in there:
+                self._missed.pop((env_id, kept.name), None)
+            elif (env_id, kept.name) not in self._ended:
+                # It may only be that its environment is stopping, so it's kept for now.
+                self._missed.setdefault((env_id, kept.name), now)
+                sessions.append(kept)
+        # One you ended is still listed until it's gone, and is then nothing to remember.
+        self._ended = {(e, name) for e, name in self._ended if e != env_id or name in there}
+        self._leave(env, sessions)
+
+    def _leave(self, env: Env, sessions: list[tmux.Kept]) -> None:
+        """Keep `sessions` as what `env` has had running since Ona last started it."""
+        sessions = sorted(sessions, key=lambda kept: (tmux.number(kept.name), kept.name))
+        left = store.Left(env.started, sessions) if sessions else None
+        if left != self.left.get(env.id):
+            if left:
+                self.left[env.id] = left
+            else:
+                del self.left[env.id]
+            store.save_left(self.left)
+
+    def _settle_sessions(self) -> None:
+        """Ona has answered: forget the sessions that ended by themselves, and see to each
+        environment that has sessions to start again."""
+        running = {env.id for env in self.envs if env.running}
+        # One missed in an environment that isn't running went with it, and is to come back.
+        self._missed = {key: at for key, at in self._missed.items() if key[0] in running}
+        now = time.monotonic()
+        for key, at in list(self._missed.items()):
+            if now - at >= GONE_AFTER and key[0] in self._watches:
+                # Its environment has gone on running without it, and is still being heard.
+                del self._missed[key]
+                self._ended.add(key)
+        for env_id in list(self.oo.found):
+            self._remember(env_id)
+
+    def _bring_back(self, env: Env, lost: list[tmux.Kept]) -> None:
+        """Start again, in the background, the sessions `env` lost when it was stopped."""
+        if env.id in self._unrevived:
+            return  # it couldn't be done, and r asks again
+        self._reviving.add(env.id)
+        self._missed = {key: at for key, at in self._missed.items() if key[0] != env.id}
+        self.spawn(partial(self._revive, env, lost))
+        self.draw()
+
+    def _revive(self, env: Env, lost: list[tmux.Kept]) -> None:
+        """Start them again, each where it left off. Runs off to one side.
+
+        One that was in the middle of a turn has what to tell it typed at its prompt, for
+        you to send: the turn may have ended before the environment did, which oo can't know.
+        One with no conversation on record can't be started again.
+        """
+        again = [(kept, tmux.STOPPED if kept.cut else "") for kept in lost if kept.session]
+        found: list[tmux.Kept] | None = None
+        try:
+            if again:
+                with self.ssh_setup:
+                    ops.ensure_ssh(env.id)
+            for attempt in range(REVIVE_TRIES if again else 0):
+                try:
+                    found = tmux.revive(
+                        env.id, env.checkout, again, timeout=REVIVE_WITHIN, typed=True
+                    )
+                    break
+                except ssh.SshError:
+                    # One that's only just started can take a moment to reach.
+                    if attempt == REVIVE_TRIES - 1:
+                        raise
+                    time.sleep(REVIVE_IN)
+        except ops.ERRORS as e:
+            self.on_ui(self._not_revived, env, " ".join(part for part in ops.problem(e) if part))
+            return
+        self.on_ui(self._revived, env, lost, found)
+
+    def _not_revived(self, env: Env, why: str) -> None:
+        """They're still kept, to be tried again: by r, or the next time oo is opened."""
+        self._reviving.discard(env.id)
+        self._unrevived.add(env.id)
+        said = f"Couldn't bring back the sessions in {render.names([env])}."
+        self.log_line(render.warning_line(said), why)
+        self.toast(f"{said} r tries again.", "warning")
+        self.draw()
+
+    def _revived(self, env: Env, lost: list[tmux.Kept], found: list[tmux.Kept] | None) -> None:
+        """What could be started again of `env`'s sessions has been, and oo says what was.
+
+        What it has running now is what's kept of it, so one that didn't come back isn't
+        tried again.
+        """
+        self._reviving.discard(env.id)
+        if self.asleep is not None:
+            return  # oo has shut down since, which ended them again and kept them itself
+        running = {
+            kept.name for kept in (self.oo.found.get(env.id, []) if found is None else found)
+        }
+        back = [kept for kept in lost if kept.name in running]
+        typed = [kept.label for kept in back if kept.cut]
+        missing = [kept.label for kept in lost if kept.name not in running]
+        where = render.names([env])
+        if back:
+            count = f"{len(back)} session{'' if len(back) == 1 else 's'}"
+            one = len(typed) == 1
+            note = (
+                f"{' and '.join(typed)} {'was' if one else 'were'} in the middle of a turn: what "
+                f"to tell {'it' if one else 'each'} is typed at its prompt, for you to send"
+            ) * bool(typed)
+            self.log_line(render.success_line(f"Brought back {count} in {where}", note))
+            self.toast(
+                f"Brought back {count} in {where}."
+                + (f" {note[0].upper()}{note[1:]}." * bool(note))
+            )
+        if missing:
+            said = f"{', '.join(missing)} didn't come back in {where}."
+            self.log_line(render.warning_line(said))
+            self.toast(said, "warning")
+        if found is None:
+            self._leave(
+                env, [replace(kept, created=None) for kept in self.oo.found.get(env.id, [])]
+            )
+            self.draw()
+        else:
+            self._leave(env, [replace(kept, created=None) for kept in found])
+            self.sessions_heard(env, found)
+            self.draw()
 
     def _load(self) -> None:
         try:
@@ -445,6 +629,7 @@ class FleetScreen(Screen[None]):
         self.draw()
         self._tidy()
         self._watch_sessions()
+        self._settle_sessions()
         if self._no_gh or self._github_problem:
             self._sweep_if_due()  # with no word from GitHub, there's still some tidying to do
         # Something may have started running, so the keeper looks now rather than in a while.
@@ -461,6 +646,9 @@ class FleetScreen(Screen[None]):
             for env_id in gone:
                 self.groups.forget(env_id)
             self.groups.save()
+            if gone & self.left.keys():
+                self.left = {k: v for k, v in self.left.items() if k not in gone}
+                store.save_left(self.left)
         for env_id, details in list(self.oo.details.items()):
             if env_id not in here and details not in self.app.screen_stack:
                 details.stop()
@@ -564,6 +752,11 @@ class FleetScreen(Screen[None]):
         if ungrouped:
             self.groups.save()
             self.draw()
+        # The sessions kept for an environment that's gone have nothing to come back in.
+        orphans = (self.left.keys() - here - self._unlisted) if here else set()
+        sessions = sum(len(self.left.pop(env_id).sessions) for env_id in orphans)
+        if orphans:
+            store.save_left(self.left)
         strays: set[str] = set()
         if self.github is not None:
             pulls = ((env, self._pull(env)) for env in self.envs)
@@ -573,16 +766,19 @@ class FleetScreen(Screen[None]):
             self._tries = {k: v for k, v in self._tries.items() if k in watched}
             strays = self.manual - watched
         ids = self.oo.ignored.keys() | self.oo.judged.keys() | self.oo.assumed.keys()
-        self.spawn(partial(self._sweep, set(ids), strays, here, len(ungrouped)))
+        self.spawn(partial(self._sweep, set(ids), strays, here, len(ungrouped), sessions))
 
-    def _sweep(self, ids: set[str], strays: set[str], here: set[str], ungrouped: int) -> None:
+    def _sweep(
+        self, ids: set[str], strays: set[str], here: set[str], ungrouped: int, sessions: int
+    ) -> None:
         """Ask GitHub which review threads, comments and pull requests oo remembers are done
         with, take the environments Ona no longer lists out of the Claude desktop app, and
         clear away what writes that were cut short left behind. Runs off to one side.
 
         Only what GitHub says outright is done with is forgotten. If it won't say, that
-        waits for next time. `here` is every environment Ona lists, and `ungrouped` how
-        many that it doesn't have just left their groups.
+        waits for next time. `here` is every environment Ona lists, `ungrouped` how many
+        that it doesn't have just left their groups, and `sessions` how many sessions
+        were being kept to start again in ones it doesn't.
         """
         connections: list[str] = []
         if here:
@@ -594,10 +790,16 @@ class FleetScreen(Screen[None]):
             done = github.over(ids) if ids else done
             shut = github.closed(strays) if strays else shut
         cleared = store.tidy()
-        self.on_ui(self._forget, done, shut, cleared, ungrouped, len(connections))
+        self.on_ui(self._forget, done, shut, cleared, ungrouped, len(connections), sessions)
 
     def _forget(
-        self, done: set[str], shut: set[str], cleared: int, ungrouped: int, connections: int
+        self,
+        done: set[str],
+        shut: set[str],
+        cleared: int,
+        ungrouped: int,
+        connections: int,
+        sessions: int = 0,
     ) -> None:
         """Drop what the sweep found is done with, and say so if there was any."""
 
@@ -624,6 +826,7 @@ class FleetScreen(Screen[None]):
             count(len(comments), "judged comment"),
             count(len(pulls), "pull request left out of updates"),
             count(ungrouped, "deleted environment") + " in a group" * bool(ungrouped),
+            count(sessions, "session") + " of deleted environments" * bool(sessions),
             count(connections, "Claude app connection"),
             count(cleared, "leftover file"),
         ]
@@ -1211,6 +1414,8 @@ class FleetScreen(Screen[None]):
     def _agents(self, env: Env) -> Text:
         """What Claude Code is up to in `env`: its own sessions there, and oo's agents."""
         details = self.oo.details.get(env.id)
+        if env.id in self._reviving:
+            return Text("resuming sessions", style=render.ACCENT)
         if waiting := self._waiting(env):
             return Text(f"{waiting} waiting", style=render.AMBER)
         agents = details.working if details else 0
@@ -1219,6 +1424,9 @@ class FleetScreen(Screen[None]):
         sessions = self.sessions_in(env)
         if sessions and env.running:
             return Text(f"{sessions} session{'' if sessions == 1 else 's'}", style=render.FAINT)
+        if not env.running and (left := self.left.get(env.id)):
+            # The ones its stopping ended, which come back when it's next running.
+            return Text(f"{len(left.sessions)} to resume", style=render.FAINT)
         if details and any(pane.turns for pane in details.panes):
             return Text("done", style=render.GREEN)
         return Text("")
@@ -1486,17 +1694,15 @@ class FleetScreen(Screen[None]):
             return
         # Stopping it ends what's running in it, which the question says.
         going = self._at_stake(env)
+        caution = f"That ends its {going}." if going else ""
+        if self.sessions_in(env):
+            caution += " Its sessions are resumed when it's next running."
 
         def answered(yes: bool | None) -> None:
             if yes:
                 self.job(partial(ops.stop, env, self.say))
 
-        self.app.push_screen(
-            ConfirmScreen(
-                f"Stop {label}?", f"That ends its {going}." if going else "", yes="Stop it"
-            ),
-            answered,
-        )
+        self.app.push_screen(ConfirmScreen(f"Stop {label}?", caution, yes="Stop it"), answered)
 
     def action_delete(self) -> None:
         if group := self.selected_group:
@@ -1865,6 +2071,11 @@ class FleetScreen(Screen[None]):
             watch.stop()
         self._watches.clear()
         self.oo.found.clear()
+        # Starting up brings these back from its own record of them.
+        self.left = {k: v for k, v in self.left.items() if k not in {env.id for env in going}}
+        store.save_left(self.left)
+        self._missed.clear()
+        self._ended.clear()
         self.run_worker(self._to_sleep(record, going))
 
     async def _to_sleep(self, record: store.Asleep, going: list[Env]) -> None:

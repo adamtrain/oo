@@ -42,9 +42,11 @@ class KeptTab(Vertical):
     class Ended(Message):
         """Claude Code has exited, so the session is over."""
 
-        def __init__(self, tab: KeptTab):
+        def __init__(self, tab: KeptTab, clean: bool = True):
             super().__init__()
             self.tab = tab
+            # Whether Claude Code exited, as opposed to the connection to it being lost.
+            self.clean = clean
 
     def __init__(
         self,
@@ -112,6 +114,11 @@ class KeptTab(Vertical):
         self.border_title = ""
 
     @property
+    def unconnected(self) -> bool:
+        """Whether nothing has connected to its session, or is trying to."""
+        return self.terminal is None and not self._reaching
+
+    @property
     def showing(self) -> bool:
         """Whether this tab is the one you're looking at."""
         return self.screen.is_current and all(node.display for node in self.ancestors_with_self)
@@ -131,7 +138,7 @@ class KeptTab(Vertical):
         if event.code and time.monotonic() - self._began < QUICK:
             self._say(render.error_line(f"It ended with exit code {event.code}. x closes the tab."))
         else:
-            self.post_message(self.Ended(self))
+            self.post_message(self.Ended(self, clean=not event.code))
 
     def _say(self, line) -> None:
         if self.is_attached:

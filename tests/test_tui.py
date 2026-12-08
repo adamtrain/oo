@@ -254,6 +254,7 @@ class World:
         # again in each: every session's name, conversation, arguments and what it was told.
         self.ended_all: list[str] = []
         self.revived: dict[str, list[tuple[str, str, tuple[str, ...], str]]] = {}
+        self.typed: set[str] = set()  # where what they were told was typed, not sent
         self.unreachable: set[str] = set()  # the environments ssh can't get to
         self.forgotten: set[str] = set()  # the conversations Claude Code can no longer find
 
@@ -309,17 +310,21 @@ class World:
         self.ended_all.append(env_id)
         return self.kept.pop(env_id, [])
 
-    def revive(self, env_id, checkout, sessions, timeout=120):
+    def revive(self, env_id, checkout, sessions, timeout=120, typed=False):
         """Each session starts again, and gets on with what it's told, if it's told anything.
-        One whose conversation is forgotten doesn't."""
+        One whose conversation is forgotten doesn't. With `typed`, what one is told is only
+        typed at its prompt, so it waits there. What was already running carries on."""
         if env_id in self.unreachable:
             raise ssh.SshError("Couldn't start the sessions again in the environment.")
         asked = [(kept.name, kept.session, kept.args, told) for kept, told in sessions]
         self.revived.setdefault(env_id, []).extend(asked)
-        self.kept[env_id] = [
-            replace(kept, state="working" if told else "idle")
+        if typed:
+            self.typed.add(env_id)
+        there = list(self.kept.get(env_id, []))
+        self.kept[env_id] = there + [
+            replace(kept, state="working" if told and not typed else "idle")
             for kept, told in sessions
-            if kept.session not in self.forgotten
+            if kept.session not in self.forgotten and kept.name not in {k.name for k in there}
         ]
         return list(self.kept[env_id])
 
@@ -2068,7 +2073,10 @@ def test_stopping_an_environment_with_a_session_going_takes_a_capital_y(world):
         await kept_tab(pilot, screen, "oo-1")
         await pilot.press("ctrl+backslash")
         confirm = await asked(pilot, "s")
-        assert confirm.caution == "That ends its 1 Claude Code session."
+        said = (
+            "That ends its 1 Claude Code session. Its sessions are resumed when it's next running."
+        )
+        assert confirm.caution == said
         await pilot.press("y")
         await settle(pilot)
         assert world.calls == [] and pilot.app.screen is confirm
@@ -4262,6 +4270,209 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
         await open_details(pilot)
         await pilot.pause()
         assert [t.kept for t in screen.kept] == ["oo-3", "oo-5", "oo-6"]
+
+    drive(scenario)
+
+
+def left_behind(tmp_path) -> dict[str, tuple[str, list[tuple[str, str, str]]]]:
+    """What oo is keeping of each environment's sessions: when Ona had last started it, and
+    each session's name, conversation and state."""
+    try:
+        kept = json.loads((tmp_path / "prompts" / "sessions.json").read_text())
+    except FileNotFoundError:
+        return {}
+    return {
+        env_id: (
+            each["started"],
+            [(said["name"], said["session"], said["state"]) for said in each["sessions"]],
+        )
+        for env_id, each in kept.items()
+    }
+
+
+def restarted(world: World, env_id: str, at: str, phase: str = "running") -> None:
+    """Ona says it started an environment at `at`, which whatever was running in it didn't
+    outlive, or that it's in another `phase` now."""
+    index = next(i for i, env in enumerate(world.envs) if env.id == env_id)
+    if phase != "running" or at != world.envs[index].started:
+        world.kept.pop(env_id, None)
+    world.envs[index] = replace(world.envs[index], started=at, phase=phase)
+
+
+YESTERDAY, TODAY = "2026-09-29T08:00:00Z", "2026-09-30T08:00:00Z"
+
+
+def test_sessions_lost_when_their_environment_stopped_are_resumed_once_its_running_again(
+    world, tmp_path
+):
+    restarted(world, "1111-busy", YESTERDAY)
+    world.kept["1111-busy"] = [
+        tmux.Kept("oo-1", "Fix", state="working", session="abc-1", args=("--model", "opus")),
+        tmux.Kept("oo-2", "Notes", state="idle", session="abc-2"),
+        tmux.Kept("oo-3", "An earlier oo's"),  # which conversation is in it, nothing says
+    ]
+
+    async def yesterday(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        # What it has going is kept as it's heard, with nothing asked of you.
+        assert left_behind(tmp_path) == {
+            "1111-busy": (
+                YESTERDAY,
+                [("oo-1", "abc-1", "working"), ("oo-2", "abc-2", "idle"), ("oo-3", "", "")],
+            )
+        }
+        assert world.revived == {}
+
+    drive(yesterday)
+    # oo is closed, and with nothing connected to it Ona stops the environment, which ends
+    # its sessions. By the time oo is next opened it's been started again.
+    restarted(world, "1111-busy", TODAY)
+    assert world.kept == {}
+
+    async def today(pilot: Pilot) -> None:
+        await until(pilot, lambda: "Brought back" in logged(pilot), "them to be back")
+        # Each picks up its conversation, started as it first was. The one that was in the
+        # middle of a turn is told nothing yet: what to tell it is typed for you to send.
+        assert world.revived == {
+            "1111-busy": [
+                ("oo-1", "abc-1", ("--model", "opus"), tmux.STOPPED),
+                ("oo-2", "abc-2", (), ""),
+            ]
+        }
+        assert world.typed == {"1111-busy"} and "\n" not in tmux.STOPPED
+        said = "✓ Brought back 2 sessions in sam/busy Fix was in the middle of a turn: "
+        assert said + "what to tell it is typed at its prompt, for you to send" in logged(pilot)
+        assert "! An earlier oo's didn't come back in sam/busy." in logged(pilot)
+        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        # They have their tabs back, and are kept as of this start: not brought back twice.
+        screen = await open_details(pilot)
+        await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
+        assert tab_names(screen) == ["Overview", "Fix", "Notes"]
+        assert left_behind(tmp_path) == {
+            "1111-busy": (TODAY, [("oo-1", "abc-1", "idle"), ("oo-2", "abc-2", "idle")])
+        }
+        await pilot.press("escape", "r")
+        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
+        assert len(world.revived["1111-busy"]) == 2
+
+    drive(today)
+
+
+def test_sessions_come_back_in_an_environment_stopped_and_started_while_oo_is_open(
+    world, tmp_path, monkeypatch
+):
+    restarted(world, "1111-busy", YESTERDAY)
+    world.kept["1111-busy"] = [tmux.Kept("oo-1", "Fix", state="idle", session="abc-1")]
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 session", "the list to say so")
+        screen = await open_details(pilot)
+        await until(pilot, lambda: len(screen.kept) == 1, "its tab")
+        await pilot.press("escape")
+        # Its sessions go a moment before Ona says it's stopping. They're still kept.
+        world.kept["1111-busy"] = []
+        await until(pilot, lambda: not fleet(pilot).oo.found.get("1111-busy"), "it to be heard")
+        await pilot.press("r")
+        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
+        assert left_behind(tmp_path)["1111-busy"][1] == [("oo-1", "abc-1", "idle")]
+        # Stopped, it says what it has to come back, and stopping it says that they will.
+        restarted(world, "1111-busy", YESTERDAY, phase="stopped")
+        await pilot.press("r")
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 to resume", "the list to say so")
+        assert rows(pilot)[0][1:3] == ["sam/busy", "○ stopped"]
+        assert world.revived == {}
+        # Its tab went with it: going into it would start another session under its name.
+        # A new session there takes a name of its own, and starts the environment.
+        screen = await open_details(pilot)
+        await until(pilot, lambda: not screen.kept, "its tab to go")
+        restarted(world, "1111-busy", TODAY)
+        await open_in(pilot, "o")
+        await kept_tab(pilot, screen, "oo-2")
+        # Started again, it has the one it lost back without your asking, beside the new one.
+        await pilot.press("ctrl+backslash", "escape", "r")
+        await until(pilot, lambda: "Brought back 1 session in sam/busy" in logged(pilot), "it")
+        assert world.revived == {"1111-busy": [("oo-1", "abc-1", (), "")]}
+        await until(pilot, lambda: len(screen.kept) == 2, "its tab to be back")
+        assert [tab.kept for tab in screen.kept] == ["oo-2", "oo-1"]
+
+    drive(scenario)
+
+
+def test_a_session_that_ended_on_purpose_isnt_resumed(world, tmp_path, monkeypatch):
+    restarted(world, "1111-busy", YESTERDAY)
+    world.kept["1111-busy"] = [
+        tmux.Kept("oo-1", "Fix", state="idle", session="abc-1"),
+        tmux.Kept("oo-2", "Notes", state="idle", session="abc-2"),
+        tmux.Kept("oo-3", "Spare", state="idle", session="abc-3"),
+    ]
+
+    async def yesterday(pilot: Pilot) -> None:
+        await until(pilot, lambda: rows(pilot)[0][-2] == "3 sessions", "the list to say so")
+        # One you end is forgotten at once.
+        screen = await open_details(pilot)
+        await until(pilot, lambda: len(screen.kept) == 3, "their tabs")
+        await pilot.press("right_square_bracket")
+        await kept_tab(pilot, screen, "oo-1")
+        await pilot.press("ctrl+backslash", "x")
+        await pilot.pause()
+        await pilot.press("Y")
+        await until(pilot, lambda: world.ended == [("1111-busy", "oo-1")], "it to end there")
+        assert [name for name, _, _ in left_behind(tmp_path)["1111-busy"][1]] == ["oo-2", "oo-3"]
+        world.kept["1111-busy"] = world.kept["1111-busy"][1:]
+        # So is one whose Claude Code you exit.
+        await kept_tab(pilot, screen, "oo-2")
+        await pilot.press("enter", *"/exit", "enter")
+        await until(pilot, lambda: len(screen.kept) == 1, "its tab to go")
+        assert [name for name, _, _ in left_behind(tmp_path)["1111-busy"][1]] == ["oo-3"]
+        world.kept["1111-busy"] = world.kept["1111-busy"][1:]
+        # One that goes with nobody looking is kept until its environment has gone on
+        # running without it for a while, since it may be the environment that's going.
+        await pilot.press("ctrl+backslash", "escape")
+        world.kept["1111-busy"] = []
+        await until(pilot, lambda: not fleet(pilot).oo.found.get("1111-busy"), "it to be heard")
+        await pilot.press("r")
+        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
+        assert [name for name, _, _ in left_behind(tmp_path)["1111-busy"][1]] == ["oo-3"]
+        monkeypatch.setattr(tui, "GONE_AFTER", 0.0)
+        await pilot.press("r")
+        await until(pilot, lambda: left_behind(tmp_path) == {}, "it to be forgotten")
+
+    drive(yesterday)
+    restarted(world, "1111-busy", TODAY)
+
+    async def today(pilot: Pilot) -> None:
+        await until(pilot, lambda: world.watches, "the watches")
+        await pilot.press("r")
+        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
+        assert world.revived == {} and "Brought back" not in logged(pilot)
+
+    drive(today)
+
+
+def test_sessions_that_cant_be_started_again_are_kept_and_r_tries_again(
+    world, tmp_path, monkeypatch
+):
+    monkeypatch.setattr(tui, "REVIVE_IN", 0.0)
+    folder = tmp_path / "prompts"
+    folder.mkdir(exist_ok=True)
+    kept = {"name": "oo-1", "label": "Fix", "state": "idle", "session": "abc-1", "args": []}
+    gone = {"started": YESTERDAY, "sessions": [kept]}
+    was = {"1111-busy": {"started": YESTERDAY, "sessions": [kept]}, "9999-gone": gone}
+    (folder / "sessions.json").write_text(json.dumps(was))
+    restarted(world, "1111-busy", TODAY)
+    world.unreachable.add("1111-busy")
+
+    async def scenario(pilot: Pilot) -> None:
+        said = "! Couldn't bring back the sessions in sam/busy."
+        await until(pilot, lambda: said in logged(pilot), "it to say so")
+        assert left_behind(tmp_path)["1111-busy"] == (YESTERDAY, [("oo-1", "abc-1", "idle")])
+        world.unreachable.clear()
+        await pilot.press("r")
+        await until(pilot, lambda: "Brought back 1 session" in logged(pilot), "it to be back")
+        assert left_behind(tmp_path)["1111-busy"] == (TODAY, [("oo-1", "abc-1", "idle")])
+        # What was kept for an environment that's gone went when oo looked for what's done with.
+        assert "9999-gone" not in left_behind(tmp_path)
+        assert "1 session of deleted environments" in logged(pilot)
 
     drive(scenario)
 
