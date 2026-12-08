@@ -68,7 +68,7 @@ STALE_AFTER = 2 * REFRESH
 GONE_AFTER = 60.0
 # How many times oo tries to start an environment's sessions again, how long it waits
 # between tries, and how long each gets.
-REVIVE_TRIES, REVIVE_IN, REVIVE_WITHIN = 3, 5.0, 240.0
+REVIVE_TRIES, REVIVE_IN = 3, 5.0
 
 # What turns at the end of the strip while something's under way, and how fast.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
@@ -467,9 +467,8 @@ class FleetScreen(Screen[None]):
     def _revive(self, env: Env, lost: list[tmux.Kept]) -> None:
         """Start them again, each where it left off. Runs off to one side.
 
-        One that was in the middle of a turn has what to tell it typed at its prompt, for
-        you to send: the turn may have ended before the environment did, which oo can't know.
-        One with no conversation on record can't be started again.
+        One that was in the middle of a turn is told that it was interrupted, and carries
+        on. One with no conversation on record can't be started again.
         """
         again = [(kept, tmux.STOPPED if kept.cut else "") for kept in lost if kept.session]
         found: list[tmux.Kept] | None = None
@@ -479,9 +478,7 @@ class FleetScreen(Screen[None]):
                     ops.ensure_ssh(env.id)
             for attempt in range(REVIVE_TRIES if again else 0):
                 try:
-                    found = tmux.revive(
-                        env.id, env.checkout, again, timeout=REVIVE_WITHIN, typed=True
-                    )
+                    found = tmux.revive(env.id, env.checkout, again)
                     break
                 except ssh.SshError:
                     # One that's only just started can take a moment to reach.
@@ -515,16 +512,15 @@ class FleetScreen(Screen[None]):
             kept.name for kept in (self.oo.found.get(env.id, []) if found is None else found)
         }
         back = [kept for kept in lost if kept.name in running]
-        typed = [kept.label for kept in back if kept.cut]
+        told = [kept.label for kept in back if kept.cut]
         missing = [kept.label for kept in lost if kept.name not in running]
         where = render.names([env])
         if back:
             count = f"{len(back)} session{'' if len(back) == 1 else 's'}"
-            one = len(typed) == 1
             note = (
-                f"{' and '.join(typed)} {'was' if one else 'were'} in the middle of a turn: what "
-                f"to tell {'it' if one else 'each'} is typed at its prompt, for you to send"
-            ) * bool(typed)
+                f"{' and '.join(told)} {'was' if len(told) == 1 else 'were'} in the middle of "
+                "a turn, and told to carry on"
+            ) * bool(told)
             self.log_line(render.success_line(f"Brought back {count} in {where}", note))
             self.toast(
                 f"Brought back {count} in {where}."

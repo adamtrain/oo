@@ -101,20 +101,14 @@ shells, subagents. Start again whatever you still need.
 Then continue what you were doing. If your last turn was instead interrupted by the user \
 before the shut down, don't continue: say where things stand and wait."""
 
-# What's typed at the prompt of a session that was in the middle of a turn when oo last heard
-# from it, once it's been started again after its environment stopped without oo being told
-# to shut down. It's left for you to send, since the turn may have ended before the
-# environment did, which oo can't know. It's one line: a new one would send it.
+# What a session that was in the middle of a turn when oo last heard from it is told, once
+# it's been started again after its environment stopped without oo having shut down. It's
+# brief, and allows for the turn having ended before the environment did, which oo can't know.
 STOPPED = (
-    "This session ended when its environment stopped, and has been started again now that "
-    "the environment is running. Nothing went wrong. Your last turn may have been cut off "
-    "part-way: if it was, check the actual state (files, git status) instead of assuming the "
-    "last tool call ran, start again anything you had running in the background, and "
-    "continue what you were doing. If you had finished it, say where things stand and wait."
+    "You were interrupted: your environment was stopped and has been started again, so "
+    "anything you had running in the background is gone. Please continue where you left "
+    "off. If you had already finished, just say where things stand."
 )
-# Seconds a session started again gets to reach its prompt before something is typed there,
-# and how long the typing waits once it says it has.
-READY_FOR, READY_PAUSE = 20, 1
 
 # What a watch sends on a line of its own after each listing, and every so often when nothing
 # has changed. The second is how a watch that nobody's reading any more finds out, and stops.
@@ -453,9 +447,7 @@ def restarted(stopped: datetime, now: datetime | None = None) -> str:
     return RESTARTED.format(stopped=at(stopped), now=at(now or datetime.now(UTC)))
 
 
-def reviving_script(
-    checkout: str, sessions: Sequence[tuple[Kept, str]], typed: bool = False
-) -> str:
+def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
     """The shell that starts sessions again in an environment, each where it left off, and
     then lists what's running there.
 
@@ -464,16 +456,13 @@ def reviving_script(
     way it was the first time. One that's already running is left alone, so this can be run
     again. A conversation Claude Code can't find ends its session at once, which is why the
     listing waits a moment: what isn't in it didn't come back.
-
-    With `typed`, what a session is told isn't sent to it: it's typed at its prompt once it
-    has one, and left there for you to send. Only a session this starts is typed in.
     """
     width, height = UNSEEN
     where = f"-c {shlex.quote(checkout)} " if checkout else ""
-    starts, typing = [], []
-    for at, (kept, prompt) in enumerate(sessions):
+    starts = []
+    for kept, prompt in sessions:
         session = shlex.quote(kept.name)
-        runs = _runs(kept.name, "" if typed else prompt, kept.args, resume=kept.session)
+        runs = _runs(kept.name, prompt, kept.args, resume=kept.session)
         there = _tmux(f"has-session -t {shlex.quote('=' + kept.name)}") + " 2>/dev/null"
         start = _tmux(
             "start-server",
@@ -482,51 +471,27 @@ def reviving_script(
             f"set -t {session} @oo_label {shlex.quote(clean(kept.label))}",
             f"set -t {session} {SESSION} {shlex.quote(kept.session)}",
         )
-        if not typed:
-            starts.append(f"{there} || {start}; ")
-            continue
-        # Which of them this started is kept, since only those are typed in.
-        starts.append(f'{there} || {{ {start}; new="$new {at} "; }}; ')
-        if prompt:
-            pane = _pane(kept.name)
-            state = _tmux(f"display-message -p -t {pane} '#{{{STATE}}}'") + " 2>/dev/null"
-            line = re.sub(r"\s+", " ", prompt).strip()  # a new line would send it
-            types = _tmux(f"send-keys -t {pane} -l -- {shlex.quote(line)}")
-            # Its hooks say when Claude Code is up. One without any is typed in regardless.
-            typing.append(
-                f'case "$new" in *" {at} "*) n=0; while [ $n -lt {READY_FOR} ] && {there}; do '
-                f'[ "$({state})" = {IDLE} ] && break; sleep 1; n=$((n + 1)); done; '
-                f"{there} && {{ sleep {READY_PAUSE}; {types} >/dev/null 2>&1; }};; esac; "
-            )
+        starts.append(f"{there} || {start}; ")
     script = (
         (f"cd {shlex.quote(checkout)} 2>/dev/null; " if checkout else "")
         + 'PATH="$HOME/.local/bin:$PATH"; export PATH; '
         + f"command -v claude >/dev/null || {{ echo {shlex.quote(headless.NOT_INSTALLED)} >&2; "
         + "exit 127; }; "
         + f"command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}; "
-        + 'new=""; ' * typed
         + "".join(starts)
-        + "".join(typing)
         + f"sleep {SETTLE}; {_listing()}; true"
     )
     return f"bash -lc {shlex.quote(script)}"
 
 
 def revive(
-    env_id: str,
-    checkout: str,
-    sessions: Sequence[tuple[Kept, str]],
-    timeout: float = 120,
-    typed: bool = False,
+    env_id: str, checkout: str, sessions: Sequence[tuple[Kept, str]], timeout: float = 120
 ) -> list[Kept]:
     """Start sessions again in an environment, each where it left off. Returns the sessions
-    running there once that's done: one that isn't among them didn't come back.
-
-    With `typed`, what each is told is typed at its prompt for you to send, not sent.
-    """
+    running there once that's done: one that isn't among them didn't come back."""
     said = ssh.capture(
         env_id,
-        reviving_script(checkout, sessions, typed),
+        reviving_script(checkout, sessions),
         failed="Couldn't start the sessions again in the environment.",
         timeout=timeout,
     )

@@ -559,12 +559,16 @@ left off and the arguments it was first started with. That goes for an environme
 stopped with `s` too, and the question `s` asks says so.
 
 A session that was back at its prompt waits there as it did. One that was in the middle of
-a turn, or waiting on you, when oo last heard from it is resumed with a message typed at
-its prompt and not sent: the turn may have finished after oo stopped listening, which oo
-can't know, so it's yours to send with `Enter`, change, or clear. It tells Claude the
-environment was stopped, to check the actual state before carrying on if the turn was cut
-off, and to say where things stand if it wasn't. oo says in a notification and in the log
-which sessions came back and which have a message waiting.
+a turn, or waiting on you, when oo last heard from it gets this from oo as its next message,
+and carries on:
+
+> You were interrupted: your environment was stopped and has been started again, so
+> anything you had running in the background is gone. Please continue where you left off.
+> If you had already finished, just say where things stand.
+
+The last sentence is there because the turn may have ended after oo stopped listening and
+before the environment stopped, which oo can't know. oo says in a notification and in the
+log which sessions came back and which were told to carry on.
 
 What doesn't come back is a session you ended with `x`, one whose Claude Code you exited,
 one with no conversation on record, and one whose conversation Claude Code can no longer
@@ -688,8 +692,8 @@ be started, or reached once it has, the rest come back and oo stops there:
 Shutting down isn't the only way sessions come back. An environment that Ona stops by
 itself, or that you stop with `s`, has its sessions
 [started again](#an-environments-details) when oo next finds it running. The difference is
-that starting up starts the environments too, and sends a session that was cut short its
-message instead of leaving it typed for you.
+that starting up starts the environments too, and tells a session that was cut short more
+about what happened.
 
 ### The library
 
@@ -1091,10 +1095,8 @@ back, and the file goes when the last one has.
 What each environment's sessions were when oo last heard goes in `sessions.json`, with the
 `lastStartedAt` Ona gave for the environment then. A running environment whose
 `lastStartedAt` has changed has been stopped and started since, so the sessions kept for it
-that it isn't running are started again the same way, with one difference: a session that
-was cut short isn't given oo's message as its prompt. Once its `@oo_state` says it's at its
-prompt, or 20 seconds have passed, the message is typed there with `tmux send-keys -l`, on
-one line so that nothing sends it. A session that goes missing while `lastStartedAt` stays
+that it isn't running are started again the same way, with a shorter message as the prompt
+of one that was cut short. A session that goes missing while `lastStartedAt` stays
 the same is forgotten only after its environment has run without it for a minute, since a
 session can go a moment before Ona says its environment is stopping.
 

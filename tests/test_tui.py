@@ -254,7 +254,6 @@ class World:
         # again in each: every session's name, conversation, arguments and what it was told.
         self.ended_all: list[str] = []
         self.revived: dict[str, list[tuple[str, str, tuple[str, ...], str]]] = {}
-        self.typed: set[str] = set()  # where what they were told was typed, not sent
         self.unreachable: set[str] = set()  # the environments ssh can't get to
         self.forgotten: set[str] = set()  # the conversations Claude Code can no longer find
 
@@ -310,19 +309,16 @@ class World:
         self.ended_all.append(env_id)
         return self.kept.pop(env_id, [])
 
-    def revive(self, env_id, checkout, sessions, timeout=120, typed=False):
+    def revive(self, env_id, checkout, sessions, timeout=120):
         """Each session starts again, and gets on with what it's told, if it's told anything.
-        One whose conversation is forgotten doesn't. With `typed`, what one is told is only
-        typed at its prompt, so it waits there. What was already running carries on."""
+        One whose conversation is forgotten doesn't. What was already running carries on."""
         if env_id in self.unreachable:
             raise ssh.SshError("Couldn't start the sessions again in the environment.")
         asked = [(kept.name, kept.session, kept.args, told) for kept, told in sessions]
         self.revived.setdefault(env_id, []).extend(asked)
-        if typed:
-            self.typed.add(env_id)
         there = list(self.kept.get(env_id, []))
         self.kept[env_id] = there + [
-            replace(kept, state="working" if told and not typed else "idle")
+            replace(kept, state="working" if told else "idle")
             for kept, told in sessions
             if kept.session not in self.forgotten and kept.name not in {k.name for k in there}
         ]
@@ -4332,24 +4328,24 @@ def test_sessions_lost_when_their_environment_stopped_are_resumed_once_its_runni
     async def today(pilot: Pilot) -> None:
         await until(pilot, lambda: "Brought back" in logged(pilot), "them to be back")
         # Each picks up its conversation, started as it first was. The one that was in the
-        # middle of a turn is told nothing yet: what to tell it is typed for you to send.
+        # middle of a turn is told it was interrupted, in a line, and carries on.
         assert world.revived == {
             "1111-busy": [
                 ("oo-1", "abc-1", ("--model", "opus"), tmux.STOPPED),
                 ("oo-2", "abc-2", (), ""),
             ]
         }
-        assert world.typed == {"1111-busy"} and "\n" not in tmux.STOPPED
-        said = "✓ Brought back 2 sessions in sam/busy Fix was in the middle of a turn: "
-        assert said + "what to tell it is typed at its prompt, for you to send" in logged(pilot)
+        assert tmux.STOPPED.startswith("You were interrupted: ") and len(tmux.STOPPED) < 250
+        said = "✓ Brought back 2 sessions in sam/busy Fix was in the middle of a turn, "
+        assert said + "and told to carry on" in logged(pilot)
         assert "! An earlier oo's didn't come back in sam/busy." in logged(pilot)
-        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
         # They have their tabs back, and are kept as of this start: not brought back twice.
         screen = await open_details(pilot)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
-        assert tab_names(screen) == ["Overview", "Fix", "Notes"]
+        assert tab_names(screen) == ["Overview", "» Fix", "Notes"]  # and one is at work
         assert left_behind(tmp_path) == {
-            "1111-busy": (TODAY, [("oo-1", "abc-1", "idle"), ("oo-2", "abc-2", "idle")])
+            "1111-busy": (TODAY, [("oo-1", "abc-1", "working"), ("oo-2", "abc-2", "idle")])
         }
         await pilot.press("escape", "r")
         await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
