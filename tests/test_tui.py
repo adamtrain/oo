@@ -2037,7 +2037,7 @@ async def asked(pilot: Pilot, key: str) -> ConfirmScreen:
     return confirm
 
 
-def test_s_stops_a_running_environment_and_starts_a_stopped_one_once_youve_said_yes(world):
+def test_s_stops_a_running_environment_once_youve_said_yes_and_starts_a_stopped_one_at_once(world):
     async def scenario(pilot: Pilot) -> None:
         confirm = await asked(pilot, "s")
         assert (confirm.question, confirm.caution, confirm.yes) == ("Stop sam/busy?", "", "Stop it")
@@ -2048,14 +2048,9 @@ def test_s_stops_a_running_environment_and_starts_a_stopped_one_once_youve_said_
         await pilot.press("y")
         await settle(pilot)
         await pilot.press("down", "down")
-        confirm = await asked(pilot, "s")
-        assert (confirm.question, confirm.yes) == ("Start sam/work?", "Start it")
-        await pilot.press("escape")
+        await pilot.press("s")  # starting loses nothing, so there's nothing to ask
         await settle(pilot)
-        assert len(world.calls) == 1
-        await asked(pilot, "s")
-        await pilot.press("y")
-        await settle(pilot)
+        assert isinstance(pilot.app.screen, FleetScreen)
         assert world.calls == [
             ("environment", "stop", "1111-busy", "--dont-wait"),
             ("environment", "start", "3333-work", "--dont-wait"),

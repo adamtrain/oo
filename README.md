@@ -220,10 +220,11 @@ has done since it opened, where most lines end with the command that does the sa
 Anything oo shows that has an address opens it when clicked: a pull request's number or
 link, a check's name, a ticket, and links in what people wrote.
 
-**oo asks before anything is lost.** Starting, stopping and deleting an environment, ending
+**oo asks before anything is lost.** Stopping and deleting an environment, ending
 a session, shutting down and quitting while agents are at work all ask first, and say what would go, like
 the Claude Code sessions that stopping an environment ends. Where something would, the
-answer is a capital `Y`, so that a `y` typed out of habit does nothing.
+answer is a capital `Y`, so that a `y` typed out of habit does nothing. Starting a stopped
+environment loses nothing, so `s` starts it at once.
 
 #### Opening an environment
 

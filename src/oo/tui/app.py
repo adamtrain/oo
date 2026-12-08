@@ -1476,24 +1476,24 @@ class FleetScreen(Screen[None]):
             self.start_stop(env)
 
     def start_stop(self, env: Env) -> None:
-        """Start `env` if it's stopped, or stop it if it's running, once you've said yes."""
+        """Start `env` if it's stopped, or stop it if it's running once you've said yes."""
         label = render.names([env])
-        stopped = env.phase == "stopped"
-        if not stopped and env.phase not in ACTIVE:
+        if env.phase == "stopped":
+            self.job(partial(ops.start, env, self.say))  # nothing is lost by starting it
+            return
+        if env.phase not in ACTIVE:
             self.toast(f"{label} is {env.phase}. Give it a moment.", "warning")
             return
         # Stopping it ends what's running in it, which the question says.
-        going = "" if stopped else self._at_stake(env)
+        going = self._at_stake(env)
 
         def answered(yes: bool | None) -> None:
             if yes:
-                self.job(partial(ops.start if stopped else ops.stop, env, self.say))
+                self.job(partial(ops.stop, env, self.say))
 
         self.app.push_screen(
             ConfirmScreen(
-                f"{'Start' if stopped else 'Stop'} {label}?",
-                f"That ends its {going}." if going else "",
-                yes="Start it" if stopped else "Stop it",
+                f"Stop {label}?", f"That ends its {going}." if going else "", yes="Stop it"
             ),
             answered,
         )
