@@ -6,12 +6,13 @@ import pytest
 from conftest import raw_env
 from typer.testing import CliRunner
 
-from oo import buildkite, claude, cli, github, ona, ssh
+from oo import buildkite, claude, cli, github, ona, ssh, store, tmux, transcript
 from oo.buildkite import BuildkiteError, Login
 from oo.envs import Env
 from oo.github import BranchStatus, GitHubError, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
+from oo.tmux import Kept
 
 RAW = [
     raw_env("11111111-aaaa", "sam/feat-10", "running", created="2026-09-20T00:00:00Z"),
@@ -1171,3 +1172,244 @@ def test_rm_wait_still_fails_on_real_errors(calls, monkeypatch):
     result = oo("rm", "feat-10", "--wait")
     assert result.exit_code == 1
     assert "permission denied" in result.output
+
+
+# Driving sessions from outside oo ui: listing them, starting one, telling one, reading one.
+
+
+class Box:
+    """The sessions in each environment, standing in for tmux there, and what was asked of it."""
+
+    def __init__(self):
+        self.sessions = {
+            "11111111-aaaa": [
+                Kept("oo-1", "Claude 1", state="working", session="abc-1"),
+                Kept("oo-2", "Self-review", state="idle", session="abc-2"),
+            ]
+        }
+        self.started: list[tuple] = []
+        self.told: list[tuple] = []
+        self.starts = True  # whether Claude Code stays up once it's started
+        self.comes = tmux.SENT  # what telling a session comes to
+
+
+@pytest.fixture
+def box(monkeypatch, tmp_path, calls):
+    monkeypatch.setenv("OO_PROMPTS", str(tmp_path / "oo"))
+    box = Box()
+
+    def start(env_id, checkout, name, label, prompt="", args=()):
+        box.started.append((env_id, checkout, name, label, prompt, tuple(args)))
+        if box.starts:
+            box.sessions.setdefault(env_id, []).append(Kept(name, label, state="working"))
+        return list(box.sessions.get(env_id, []))
+
+    def tell(env_id, name, said, wait=0, whatever=False):
+        box.told.append((env_id, name, said, wait, whatever))
+        return box.comes
+
+    monkeypatch.setattr(github, "lookup", lambda envs, **how: {})
+    monkeypatch.setattr(tmux, "sessions", lambda env_id: list(box.sessions.get(env_id, [])))
+    monkeypatch.setattr(tmux, "start", start)
+    monkeypatch.setattr(tmux, "tell", tell)
+    monkeypatch.setattr(transcript, "said", lambda env_id, session: f"What {session} said.")
+    return box
+
+
+def library(tmp_path, name: str, text: str) -> None:
+    path = tmp_path / "oo" / f"{name}.md"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_the_list_as_json_has_each_environment_with_its_pull_request_and_group(box, monkeypatch):
+    pr = PullRequest(number=42, state="approved", url="https://github.com/acme/widgets/pull/42")
+    asked = {}
+
+    def lookup(envs, **how):
+        asked.update(how)
+        return {"11111111-aaaa": BranchStatus(pr=pr, pushed=True)}
+
+    monkeypatch.setattr(github, "lookup", lookup)
+    groups = store.Groups.load()
+    groups.assign("11111111-aaaa", "Billing")
+    groups.save()
+    result = oo("ls", "--json")
+    assert result.exit_code == 0
+    listed = json.loads(result.stdout)
+    assert [e["branch"] for e in listed] == ["sam/feat-10", "sam/feat-10-2", "sam/docs"]
+    first, second, _ = listed
+    assert (first["group"], first["pushed"], first["pull_request"]["number"]) == (
+        "Billing",
+        True,
+        42,
+    )
+    assert (second["group"], second["pushed"], second["uncommitted"]) == (None, None, 1)
+    # Asked as oo ui asks, for how each pull request's checks and reviews stand.
+    assert asked["more"] is True and asked["blocking"] == store.BLOCKING
+
+
+def test_the_list_as_json_is_empty_with_no_environments(box, envs):
+    envs.clear()
+    result = oo("ls", "--json")
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == []
+
+
+def test_sessions_lists_what_every_running_environment_has_going(box):
+    result = oo("sessions")
+    assert result.exit_code == 0
+    assert "feat-10" in result.stdout
+    assert "oo-1   working         Claude 1" in result.stdout
+    assert "oo-2   at its prompt   Self-review" in result.stdout
+
+
+def test_sessions_as_json_says_what_each_is_doing(box):
+    result = oo("sessions", "--json")
+    assert [(s["session"], s["state"], s["branch"]) for s in json.loads(result.stdout)] == [
+        ("oo-1", "working", "sam/feat-10"),
+        ("oo-2", "idle", "sam/feat-10"),
+    ]
+
+
+def test_sessions_in_a_stopped_environment_are_none(box):
+    result = oo("sessions", "docs", "--json")
+    assert result.exit_code == 0
+    assert json.loads(result.stdout) == []
+
+
+def test_run_starts_a_session_on_what_its_asked_and_prints_its_name(box):
+    result = oo("run", "feat-10", "Fix the build.")
+    assert result.exit_code == 0
+    assert result.stdout == "oo-3\n"
+    assert "Started Claude 3 in sam/feat-10" in result.output
+    where = ("11111111-aaaa", "/workspaces/widgets")
+    assert box.started == [(*where, "oo-3", "Claude 3", "Fix the build.", ())]
+
+
+def test_run_starts_a_stopped_environment_first(box, calls):
+    result = oo("run", "docs", "-", "--label", "Docs pass", "--json", input="Tidy the docs.\n")
+    assert result.exit_code == 0
+    assert calls == [("environment", "start", "33333333-cccc")]
+    assert box.started[0][2:5] == ("oo-1", "Docs pass", "Tidy the docs.")
+    assert json.loads(result.stdout)["session"] == "oo-1"
+
+
+def test_run_takes_a_name_no_session_waiting_to_come_back_has(box):
+    left = store.Left("", [Kept("oo-7", "Claude 7", session="abc-7")])
+    store.save_left({"11111111-aaaa": left})
+    assert oo("run", "feat-10").stdout == "oo-8\n"
+    assert box.started[0][2:5] == ("oo-8", "Claude 8", "")
+
+
+def test_run_asks_a_prompt_from_the_library_with_its_blanks_filled_in(box, tmp_path):
+    store.Settings(claude_args="--permission-mode acceptEdits").save()
+    library(
+        tmp_path,
+        "work/ticket",
+        "---\ntitle: Work a ticket\nmodel: sonnet\n---\n"
+        "On {{branch}} in {{repo}}: {{task}}\n\nStyle: {{style=plain}}.",
+    )
+    result = oo("run", "feat-10", "-p", "work/ticket", "-s", "task=-", input="Add the\nexport.\n")
+    assert result.exit_code == 0
+    [(_, _, name, label, asked, args)] = box.started
+    assert (name, label) == ("oo-3", "Work a ticket")
+    assert asked == "On sam/feat-10 in widgets: Add the\nexport.\n\nStyle: plain."
+    # Your settings' arguments, and then the prompt's own model and effort.
+    assert args == ("--permission-mode", "acceptEdits", "--model", "sonnet", "--effort", "high")
+
+
+def test_run_goes_by_a_prompts_title_too(box, tmp_path):
+    library(tmp_path, "work/ticket", "---\ntitle: Work a ticket\n---\nDo {{task}}.")
+    assert oo("run", "feat-10", "-p", "work a ticket", "-s", "task=it").exit_code == 0
+    assert box.started[0][4] == "Do it."
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (["-p", "work/ticket"], "blanks with nothing to fill them in: task"),
+        (["-p", "work/ticket", "-s", "task=it", "-s", "tsak=x"], "no blank called tsak"),
+        (["-p", "work/tickets", "-s", "task=it"], 'nothing called "work/tickets"'),
+        (["-p", "work/ticket", "-s", "task"], "--set takes name=value"),
+        (["-p", "work/ticket", "Do it."], "--prompt or something to ask, not both"),
+        (["-s", "task=it", "Do it."], "needs --prompt"),
+    ],
+)
+def test_run_starts_nothing_it_cant_ask_properly(box, tmp_path, args, says):
+    library(tmp_path, "work/ticket", "Do {{task}} on {{branch}}.")
+    result = oo("run", "feat-10", *args)
+    assert result.exit_code == 1
+    assert says in " ".join(result.output.split())
+    assert box.started == []
+
+
+def test_run_says_so_when_claude_code_ends_as_soon_as_it_starts(box):
+    box.starts = False
+    result = oo("run", "feat-10", "Fix the build.")
+    assert result.exit_code == 1
+    assert "Claude Code ended as soon as it started" in result.output
+    assert result.stdout == ""
+
+
+def test_tell_types_at_a_sessions_prompt(box):
+    result = oo("tell", "feat-10", "self-review", "-", "--wait", "90", input="Carry on.\n")
+    assert result.exit_code == 0
+    assert "Told Self-review in sam/feat-10" in result.output
+    assert box.told == [("11111111-aaaa", "oo-2", "Carry on.", 90, False)]
+
+
+@pytest.mark.parametrize(
+    ("comes", "says"),
+    [
+        ("working", "is in the middle of a turn, so nothing was sent"),
+        ("waiting", "is waiting on you, so nothing was sent"),
+        ("unknown", "has no hooks to say what it's doing, so nothing was sent"),
+        ("gone", "ended before it could be told"),
+    ],
+)
+def test_tell_fails_when_the_session_wasnt_told(box, comes, says):
+    box.comes = comes
+    result = oo("tell", "feat-10", "1", "Carry on.")
+    assert result.exit_code == 1
+    assert says in " ".join(result.output.split())
+
+
+def test_tell_names_the_sessions_there_are_when_it_cant_find_one(box):
+    result = oo("tell", "feat-10", "review", "Carry on.")
+    assert result.exit_code == 1
+    assert 'No session in sam/feat-10 is called "review"' in result.output
+    assert "oo-1 (Claude 1), oo-2 (Self-review)" in result.output
+    assert box.told == []
+
+
+def test_tell_has_nothing_to_tell_in_a_stopped_environment(box):
+    result = oo("tell", "docs", "1", "Carry on.")
+    assert result.exit_code == 1
+    assert "sam/docs is stopped, so nothing is running in it" in result.output
+
+
+def test_said_prints_what_claude_last_said(box):
+    result = oo("said", "feat-10", "oo-2")
+    assert result.exit_code == 0
+    assert result.stdout == "What abc-2 said.\n"
+
+
+def test_said_as_json_comes_with_what_the_session_is_doing(box):
+    said = json.loads(oo("said", "feat-10", "2", "--json").stdout)
+    assert (said["session"], said["state"], said["said"]) == ("oo-2", "idle", "What abc-2 said.")
+
+
+def test_said_needs_to_know_which_conversation_a_session_is_in(box):
+    box.sessions["11111111-aaaa"].append(Kept("oo-3", "Old one"))
+    result = oo("said", "feat-10", "3")
+    assert result.exit_code == 1
+    assert "doesn't know which conversation Old one" in result.output
+
+
+def test_new_puts_it_in_a_group_and_prints_its_id(box):
+    result = oo("new", "-t", "none", "--group", "Billing")
+    assert result.exit_code == 0
+    assert result.stdout == "99999999-new\n"
+    assert "Put it in Billing" in result.output
+    assert store.Groups.load().of == {"99999999-new": "Billing"}

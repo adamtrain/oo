@@ -127,6 +127,33 @@ def test_groups_are_kept_by_environment_id(folder):
     }
 
 
+def test_groups_written_by_something_else_are_read_again_before_theyre_changed(folder):
+    """`oo new --group` writes the file while `oo ui` has it open."""
+    ours = Groups.load()
+    ours.assign("id-a", "Billing")
+    ours.save()
+    assert not ours.refresh()  # its own writing isn't something else's
+
+    theirs = Groups.load()
+    theirs.assign("id-b", "Inventory")
+    theirs.save()
+    stamp = (folder / "groups.json").stat().st_mtime_ns
+    os.utime(folder / "groups.json", ns=(stamp + 1_000_000, stamp + 1_000_000))
+
+    # A change of ours is made to the groups as they are now, and keeps theirs.
+    ours.assign("id-c", "Billing")
+    ours.save()
+    assert Groups.load().of == {"id-a": "Billing", "id-b": "Inventory", "id-c": "Billing"}
+
+    theirs.remove("Billing")
+    theirs.save()
+    stamp = (folder / "groups.json").stat().st_mtime_ns
+    os.utime(folder / "groups.json", ns=(stamp + 1_000_000, stamp + 1_000_000))
+    assert ours.refresh()
+    assert (ours.names, ours.of) == (["Inventory"], {"id-b": "Inventory"})
+    assert not ours.refresh()
+
+
 def test_an_environment_moves_between_groups_and_out_of_them():
     groups = Groups()
     groups.assign("id-a", "One")

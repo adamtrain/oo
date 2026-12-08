@@ -122,16 +122,18 @@ def feed(env_id: str, command: str, data: bytes, *, failed: str, timeout: float 
         raise SshError(failed, hint=done.stderr.decode(errors="replace").strip() or None)
 
 
-def capture(env_id: str, command: str, *, failed: str, timeout: float = 60) -> str:
+def capture(
+    env_id: str, command: str, *, failed: str, timeout: float = 60, data: bytes | None = None
+) -> str:
     """Run `command` in the environment's shell, and return what it printed.
 
-    Raises SshError saying `failed`, with what the command printed to stderr, if it doesn't exit
-    cleanly.
+    With `data`, that's on its stdin. Raises SshError saying `failed`, with what the command
+    printed to stderr, if it doesn't exit cleanly.
     """
     try:
         done = subprocess.run(
             [binary("ssh"), "-o", "BatchMode=yes", host(env_id), command],
-            stdin=subprocess.DEVNULL,
+            **({"stdin": subprocess.DEVNULL} if data is None else {"input": data}),
             capture_output=True,
             timeout=timeout,
         )

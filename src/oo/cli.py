@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import difflib
+import json
 import shlex
 import sys
 import time
@@ -15,7 +16,20 @@ import typer
 from rich.console import Console
 from rich.prompt import Confirm, IntPrompt
 
-from . import __version__, buildkite, claude, github, ona, render, ssh
+from . import (
+    __version__,
+    buildkite,
+    claude,
+    github,
+    ona,
+    prompts,
+    render,
+    report,
+    ssh,
+    store,
+    tmux,
+    transcript,
+)
 from .buildkite import BuildkiteError
 from .envs import PREFIX_VAR, Ambiguous, Env, NoMatch, branch_prefix, pick, sort_envs
 from .github import BranchStatus, GitHubError, NoGh
@@ -218,6 +232,15 @@ Editor = Annotated[
         show_default=False,
     ),
 ]
+Json = Annotated[bool, typer.Option("--json", help="Print it as JSON, for a script to read.")]
+Session = Annotated[
+    str,
+    typer.Argument(
+        help="The session: its name, like [bold]oo-2[/], its number, or what it's called in "
+        "[bold]oo ui[/].",
+        show_default=False,
+    ),
+]
 MAX_NAME = 80  # the longest name Ona takes for an environment
 
 # What oo new can do once the environment is ready, in the order it does them. ssh comes
@@ -271,6 +294,10 @@ EPILOG = (
     "  [cyan]oo new -b pr-9[/]               …check out branch pr-9 first\n"
     "  [cyan]oo new -t open,ssh[/]           …open it in your editor, then connect\n"
     "  [cyan]oo stop --all[/]                stop everything that's running\n"
+    "  [cyan]oo sessions[/]                  list the Claude Code sessions in every running one\n"
+    "  [cyan]oo run login 'Fix the build'[/] start one on adam/login-fix, and leave it running\n"
+    "  [cyan]oo tell login 2 'Rebase'[/]     tell its session oo-2 something\n"
+    "  [cyan]oo said login 2[/]              print what Claude last said in it\n"
     "  [cyan]ona env logs $(oo id login)[/]  hand an ID to any other ona command\n\n"
     "[bold]Branch prefix[/]\n\n"
     "If you always start your branch names the same way, like [dim]adam/[/]login-fix, tell oo "
@@ -298,10 +325,41 @@ def root(
         ls()
 
 
+def _print_json(data: object) -> None:
+    """Print `data` as JSON on stdout, where nothing else of oo's goes."""
+    print(json.dumps(data, indent=2))
+
+
+def _environments(envs: list[Env]) -> list[dict[str, object]]:
+    """Each environment as `oo ui` lists it, for JSON: with its pull request's checks and
+    reviews, your group for it, and what it wants of you."""
+    settings = store.Settings.load()
+    statuses: dict[str, BranchStatus] = {}
+    try:
+        with err.status(render.working("Asking GitHub…"), spinner_style=render.ACCENT):
+            statuses = github.lookup(
+                envs, more=True, ignored=store.load_ignored(), blocking=settings.blocking
+            )
+    except NoGh:
+        pass
+    except GitHubError as e:
+        render.warning(err, "Couldn't get pull requests from GitHub.", detail=str(e))
+    except KeyboardInterrupt:
+        _cancelled()
+    groups = store.Groups.load()
+    return [
+        report.environment(env, statuses.get(env.id), groups.of.get(env.id), settings.threads)
+        for env in envs
+    ]
+
+
 @app.command("ls")
-def ls() -> None:
+def ls(as_json: Json = False) -> None:
     """List your environments, running ones first, with their pull requests."""
     envs = _load()
+    if as_json:
+        _print_json(_environments(envs))
+        return
     if not envs:
         render.error(err, "You don't have any environments yet.", hint=NO_ENVS_HINT)
         return
@@ -813,9 +871,22 @@ def new(
             help="Install pesterchum in it with [bold]uv tool install[/], once it's set up.",
         ),
     ] = False,
+    group: Annotated[
+        str | None,
+        typer.Option(
+            "--group",
+            "-g",
+            help="The group of yours to put it in, in [bold]oo ui[/]. A new name makes the group.",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
-    """Create an environment, then connect to it or open it (see [bold]--then[/])."""
+    """Create an environment, then connect to it or open it (see [bold]--then[/]).
+
+    With [bold]--then none[/], its ID is printed once it's set up, for a script to go on with.
+    """
     name = (name or "").strip()
+    group = (group or "").strip()
     if len(name) > MAX_NAME:
         _fail(f"Ona takes names of up to {MAX_NAME} characters.", hint=f"That one has {len(name)}.")
     if branch is not None and not safe_branch(branch):
@@ -870,6 +941,8 @@ def new(
             "Ona created it, but I can't tell which environment is yours to connect.",
             hint="Run [bold]oo[/] to look.",
         )
+    if group:
+        _put_in_group(created, group)
     if gh_hosts:
         _copy_gh_hosts_to_new(created)
     if bk_token:
@@ -888,6 +961,7 @@ def new(
         render.warning(err, f"Left it on the default branch rather than checking out {branch}.")
     if steps == ["none"]:
         render.success(err, f"Created {render.names([created])}", note)
+        print(created.id)
         return
     if "open" in steps:
         _open_in_editor(created, editor, note)
@@ -901,6 +975,15 @@ def new(
     if "ssh" in steps:
         render.heading(err, "Connecting to", created, branch_prefix(), note)
         ona.replace_with("environment", "ssh", created.id)
+
+
+def _put_in_group(env: Env, group: str) -> None:
+    """Put `env` in a group of yours, as `G` does in oo ui, which shows it there next time
+    it asks Ona what you have."""
+    groups = store.Groups.load()
+    groups.assign(env.id, group)
+    groups.save()
+    render.success(err, f"Put it in {group}", "a group of yours in oo ui")
 
 
 def _open_in_editor(env: Env, editor: str | None, note: str = "") -> None:
@@ -1157,6 +1240,378 @@ def remove(branches: Branches, wait: Wait = False) -> None:
         render.success(err, f"Deleting {label} in the background.")
     deleted = {e.id for e in targets}
     _forget_in_claude(lambda env_id: env_id in deleted, quiet=True)
+
+
+# Driving Claude Code sessions from outside `oo ui`: listing them, starting one, telling one
+# something and reading what it said. It's what a person does in `oo ui` with keys, for a
+# script to do, or a Claude Code session that looks after others.
+
+# What a session's state is called when it's said to a person.
+DOING = {
+    tmux.IDLE: "at its prompt",
+    tmux.WORKING: "working",
+    tmux.WAITING: "waiting on you",
+    "": "no state",
+}
+
+
+def _sessions_in(envs: list[Env]) -> dict[str, list[tmux.Kept]]:
+    """The sessions running in each of `envs`, by its ID, asked all at once.
+
+    One that can't be asked gets a warning, and is left out.
+    """
+    if not envs:
+        return {}
+    _set_up_ssh(envs[0])
+
+    def ask(env: Env) -> list[tmux.Kept] | ssh.SshError:
+        try:
+            return tmux.sessions(env.id)
+        except ssh.SshError as e:
+            return e
+
+    try:
+        with (
+            err.status(render.working("Asking each environment…"), spinner_style=render.ACCENT),
+            ThreadPoolExecutor() as pool,
+        ):
+            answers = list(pool.map(ask, envs))
+    except KeyboardInterrupt:
+        _cancelled()
+    found = {}
+    for env, answer in zip(envs, answers, strict=True):
+        if isinstance(answer, ssh.SshError):
+            render.warning(err, f"Couldn't ask {render.names([env])}. {answer}", answer.hint)
+        else:
+            found[env.id] = answer
+    return found
+
+
+@app.command("sessions")
+def sessions_(branches: MaybeBranches = None, as_json: Json = False) -> None:
+    """List the Claude Code sessions in your environments, and what each is doing.
+
+    With no branch, that's every running environment. A session is [bold]idle[/] at its
+    prompt, [bold]working[/] in the middle of a turn, or [bold]waiting[/] on something only
+    you can answer. A stopped environment has none running.
+    """
+    envs = _load()
+    targets = _find_all(envs, branches) if branches else [e for e in envs if e.running]
+    found = _sessions_in([e for e in targets if e.running])
+    if as_json:
+        _print_json([report.session(e, kept) for e in targets for kept in found.get(e.id, [])])
+        return
+    prefix = branch_prefix()
+    for env in targets:
+        if not env.running:
+            render.heading(err, "Skipping", env, prefix)
+    if not any(found.values()):
+        render.success(err, "No sessions are running.")
+        return
+    for env in targets:
+        for i, kept in enumerate(found.get(env.id, [])):
+            if i == 0:
+                out.print(render.branch(env, prefix))
+            out.print(f"  {kept.name:<6} {DOING[kept.state]:<15} {kept.label}", markup=False)
+
+
+def _session_called(env: Env, query: str) -> tmux.Kept:
+    """The session in `env` that `query` names: by its name, its number, or what it's called."""
+    label = render.names([env])
+    if not env.running:
+        _fail(f"{label} is {env.phase}, so nothing is running in it.")
+    _set_up_ssh(env)
+    try:
+        with err.status(render.working(f"Asking {label}…"), spinner_style=render.ACCENT):
+            running = tmux.sessions(env.id)
+    except ssh.SshError as e:
+        _fail(str(e), hint=e.hint)
+    except KeyboardInterrupt:
+        _cancelled()
+    wanted = query.strip().lower()
+    found = [
+        kept
+        for kept in running
+        if kept.name == wanted or (wanted.isdigit() and tmux.number(kept.name) == int(wanted))
+    ] or [kept for kept in running if kept.label.lower() == wanted]
+    if len(found) == 1:
+        return found[0]
+    if not running:
+        _fail(f"No sessions are running in {label}.")
+    has = ", ".join(f"[bold]{kept.name}[/] ({kept.label})" for kept in running)
+    if found:
+        _fail(f'{len(found)} sessions in {label} are called "{query}".', hint=f"It has {has}.")
+    _fail(f'No session in {label} is called "{query}".', hint=f"It has {has}.")
+
+
+def _from_library(name: str) -> prompts.Prompt:
+    """The prompt or swarm in your library that `name` names: its file's, or else its title."""
+    library = prompts.library()
+    wanted = name.strip().lower()
+    for suffix in prompts.SUFFIXES:
+        wanted = wanted.removesuffix(suffix)
+    found = [p for p in library if p.name.lower() == wanted] or [
+        p for p in library if p.title.lower() == wanted
+    ]
+    if len(found) == 1:
+        return found[0]
+    close = difflib.get_close_matches(wanted, [p.name for p in library], n=3)
+    hint = f"Your library is in {prompts.folder()}."
+    if close:
+        hint = "Did you mean " + " or ".join(f"[bold]{each}[/]" for each in close) + "?"
+    _fail(f'Your library has nothing called "{name}".', hint=hint)
+
+
+def _values(pairs: list[str] | None) -> dict[str, str]:
+    """What `--set` gave, by the blank's name. A value of `-` is read from stdin."""
+    found: dict[str, str] = {}
+    piped = False
+    for pair in pairs or []:
+        name, equals, value = pair.partition("=")
+        if not equals or not name.strip():
+            _fail(f"--set takes name=value, not {pair!r}.")
+        if value == "-":
+            if piped:
+                _fail("Only one --set can read its value from stdin.")
+            piped, value = True, sys.stdin.read().strip()
+        found[name.strip()] = value
+    return found
+
+
+def _asked(
+    env: Env, text: str | None, prompt: str | None, values: list[str] | None
+) -> tuple[str, tuple[str, ...], str]:
+    """What a new session is asked, what its Claude Code is given, and what to call it.
+
+    That's `text` as it is, or a prompt from your library with its blanks filled in: by what
+    oo knows of the environment, and then by `values`. Nobody's there to ask, so a blank
+    with nothing to fill it in fails, and so does a value for a blank it hasn't got.
+    """
+    settings = store.Settings.load()
+    if prompt is None:
+        if values:
+            _fail("--set fills in a prompt's blanks, so it needs --prompt.")
+        asked = sys.stdin.read() if text == "-" else text or ""
+        return asked.strip(), settings.args, ""
+    if text is not None:
+        _fail(
+            "Give --prompt or something to ask, not both.",
+            hint="Put what varies in a blank of the prompt's, and fill it in with --set.",
+        )
+    found = _from_library(prompt)
+    given = _values(values)
+    blanks = {blank.name: blank.default for blank in found.blanks}
+    if unknown := sorted(given.keys() - blanks.keys()):
+        has = ", ".join(blanks) or "none"
+        _fail(
+            f"{found.name} has no blank called {', '.join(unknown)}.",
+            hint=f"Its blanks: {has}.",
+        )
+    status = None
+    if blanks.keys() & {"pr", "pr_url"}:
+        status = (_github([env]) or {}).get(env.id)
+    filled = {**prompts.about(env, status, tickets=settings.ticket_url), **given}
+    missing = [
+        name
+        for name, default in blanks.items()
+        if not default and not filled.get(name) and name not in prompts.KNOWN
+    ]
+    if missing:
+        _fail(
+            f"{found.name} has blanks with nothing to fill them in: {', '.join(missing)}.",
+            hint="Fill each in with [bold]--set name=value[/].",
+        )
+    try:
+        run = found.run(filled)
+    except prompts.Unusable as e:
+        _fail(str(e))
+    return run.orchestration, (*settings.args, *run.args), run.title
+
+
+@app.command("run")
+def run_(
+    branch: Branch,
+    text: Annotated[
+        str | None,
+        typer.Argument(
+            help="What to ask it, or [bold]-[/] to read that from stdin. Leave it out with "
+            "[bold]--prompt[/], or to start a session that's asked nothing.",
+            show_default=False,
+        ),
+    ] = None,
+    prompt: Annotated[
+        str | None,
+        typer.Option(
+            "--prompt",
+            "-p",
+            help="A prompt or swarm from your library to ask it, by its file's name, like "
+            "[bold]review/pr[/].",
+            show_default=False,
+        ),
+    ] = None,
+    values: Annotated[
+        list[str] | None,
+        typer.Option(
+            "--set",
+            "-s",
+            help="Fill in a blank of the prompt's, as [bold]name=value[/]. [bold]name=-[/] "
+            "reads the value from stdin. Repeatable.",
+            show_default=False,
+        ),
+    ] = None,
+    label: Annotated[
+        str | None,
+        typer.Option(
+            "--label", "-l", help="What to call the session in [bold]oo ui[/].", show_default=False
+        ),
+    ] = None,
+    as_json: Json = False,
+) -> None:
+    """Start a Claude Code session in an environment, and leave it running.
+
+    It's the session [bold]o[/] [bold]o[/] opens in [bold]oo ui[/], with nobody looking: it
+    has a tab there, carries on after this returns, and says what it's doing as any other
+    does. A stopped environment is started first. Prints the session's name, like
+    [bold]oo-2[/], to give [bold]oo tell[/] and [bold]oo said[/].
+
+    A prompt from your library is asked as [bold]oo ui[/] would ask it, on its model and at
+    its effort. Its blanks for the environment, like its branch and its ticket, are filled
+    in for you, and the rest are yours to fill in with [bold]--set[/].
+    """
+    env = _find(_load(), branch)
+    asked, args, title = _asked(env, text, prompt, values)
+    note = _start_if_stopped(env)
+    _set_up_ssh(env)
+    names = render.names([env])
+    try:
+        with err.status(render.working(f"Starting Claude Code in {names}…")):
+            left = store.load_left().get(env.id)
+            taken = {kept.name for kept in tmux.sessions(env.id)}
+            taken |= {kept.name for kept in left.sessions} if left else set()
+            name = tmux.next_name(taken)
+            called = (label or "").strip() or title or f"Claude {tmux.number(name)}"
+            now = tmux.start(env.id, env.checkout, name, called, asked, args)
+    except ssh.SshError as e:
+        _fail(str(e), hint=e.hint)
+    except KeyboardInterrupt:
+        _cancelled()
+    started = next((kept for kept in now if kept.name == name), None)
+    if started is None:
+        _fail(
+            f"Claude Code ended as soon as it started in {names}.",
+            hint="Open a session there from [bold]oo ui[/] to see why: it may want /login.",
+        )
+    render.success(err, f"Started {started.label} in {names}", note or name)
+    if as_json:
+        _print_json(report.session(env, started))
+    else:
+        print(name)
+
+
+# What `oo tell` says when a session isn't back at its prompt, by the state it's in instead,
+# and what to do about it.
+NOT_TOLD = {
+    tmux.WORKING: (
+        "is in the middle of a turn",
+        "Wait for it with [bold]--wait[/] and a number of seconds.",
+    ),
+    tmux.WAITING: (
+        "is waiting on you",
+        "What's typed there now would answer what it's asking. Answer it in [bold]oo ui[/].",
+    ),
+    tmux.UNKNOWN: (
+        "has no hooks to say what it's doing",
+        "It wasn't started by this oo. [bold]--now[/] types it regardless.",
+    ),
+}
+
+
+@app.command("tell")
+def tell(
+    branch: Branch,
+    session: Session,
+    text: Annotated[
+        str,
+        typer.Argument(
+            help="What to tell it, or [bold]-[/] to read that from stdin.", show_default=False
+        ),
+    ],
+    wait: Annotated[
+        int,
+        typer.Option(
+            "--wait",
+            "-w",
+            help="Seconds to wait for it to be back at its prompt, if it isn't.",
+        ),
+    ] = 0,
+    now: Annotated[
+        bool,
+        typer.Option(
+            "--now",
+            help="Type it whatever the session is doing. If it's waiting on you, what's typed "
+            "answers what it's asking.",
+        ),
+    ] = False,
+) -> None:
+    """Tell a Claude Code session something: type it at its prompt, and send it.
+
+    Only a session that's back at its prompt is told. One in the middle of a turn can stop
+    for your say-so at any moment, and what was typed would answer that instead, so nothing
+    is sent and this fails, saying what the session is doing. [bold]--wait[/] gives it time
+    to finish first.
+    """
+    env = _find(_load(), branch)
+    kept = _session_called(env, session)
+    said = sys.stdin.read() if text == "-" else text
+    if not said.strip():
+        _fail("There's nothing to tell it.")
+    names = render.names([env])
+    doing = f"Waiting for {kept.label} to be back at its prompt…" if wait else "Telling it…"
+    try:
+        with err.status(render.working(doing), spinner_style=render.ACCENT):
+            came = tmux.tell(env.id, kept.name, said.strip(), wait, now)
+    except ssh.SshError as e:
+        _fail(str(e), hint=e.hint)
+    except KeyboardInterrupt:
+        _cancelled()
+    if came == tmux.SENT:
+        render.success(err, f"Told {kept.label} in {names}", kept.name)
+    elif came == tmux.GONE:
+        _fail(f"{kept.label} in {names} ended before it could be told.")
+    else:
+        why, hint = NOT_TOLD.get(came, NOT_TOLD[tmux.UNKNOWN])
+        _fail(f"{kept.label} in {names} {why}, so nothing was sent.", hint=hint)
+
+
+@app.command("said")
+def said_(branch: Branch, session: Session, as_json: Json = False) -> None:
+    """Print what Claude last said in a session.
+
+    It's read from the conversation Claude Code keeps in the environment, so it's all of
+    what was said, not what fits on the session's screen. With [bold]--json[/], it comes
+    with what the session is doing.
+    """
+    env = _find(_load(), branch)
+    kept = _session_called(env, session)
+    names = render.names([env])
+    if not kept.session:
+        _fail(
+            f"oo doesn't know which conversation {kept.label} in {names} is in.",
+            hint="It wasn't started by this oo, or its Claude Code hasn't got going yet.",
+        )
+    try:
+        with err.status(render.working("Reading its conversation…"), spinner_style=render.ACCENT):
+            said = transcript.said(env.id, kept.session)
+    except (ssh.SshError, ValueError) as e:
+        _fail(str(e), hint=getattr(e, "hint", None))
+    except KeyboardInterrupt:
+        _cancelled()
+    if as_json:
+        _print_json({**report.session(env, kept), "said": said})
+    elif said:
+        print(said)
+    else:
+        render.warning(err, f"{kept.label} in {names} hasn't said anything yet.")
 
 
 @app.command("ui")

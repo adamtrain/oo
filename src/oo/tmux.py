@@ -83,8 +83,15 @@ ID_IN_FILE = r's/.*"sessionId"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
 RUNNING = "$HOME/.claude/sessions"
 # The size a session is started at with nobody looking. It takes the size of whoever looks.
 UNSEEN = (200, 50)
-# Seconds a session started again gets to show that it couldn't be, by ending.
+# Seconds a session started with nobody looking gets to show that it couldn't be, by ending.
 SETTLE = 3
+# What telling a session something comes to: it was typed at its prompt and sent, or there's
+# no such session. Anything else is the state it was in instead of back at its prompt, with
+# nothing sent.
+SENT, GONE, UNKNOWN = "sent", "gone", "unknown"
+# Seconds between typing something at a session's prompt and sending it, so that Claude Code
+# has taken all of it in first.
+TYPED = 0.5
 
 # What a session that was in the middle of a turn is told, once it's been started again.
 RESTARTED = """\
@@ -447,6 +454,140 @@ def restarted(stopped: datetime, now: datetime | None = None) -> str:
     return RESTARTED.format(stopped=at(stopped), now=at(now or datetime.now(UTC)))
 
 
+def _unseen(checkout: str, starts: str) -> str:
+    """The shell that starts sessions in an environment with nobody looking, as `starts`
+    does, and then lists what's running there.
+
+    It needs Claude Code and tmux both, and says so on stderr if either is missing. A session
+    whose Claude Code can't start ends at once, which is why the listing waits a moment: what
+    isn't in it didn't start.
+    """
+    script = (
+        (f"cd {shlex.quote(checkout)} 2>/dev/null; " if checkout else "")
+        + 'PATH="$HOME/.local/bin:$PATH"; export PATH; '
+        + f"command -v claude >/dev/null || {{ echo {shlex.quote(headless.NOT_INSTALLED)} >&2; "
+        + "exit 127; }; "
+        + f"command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}; "
+        + starts
+        + f"sleep {SETTLE}; {_listing()}; true"
+    )
+    return f"bash -lc {shlex.quote(script)}"
+
+
+def starting_script(
+    checkout: str, name: str, label: str, prompt: str = "", args: Iterable[str] = ()
+) -> str:
+    """The shell that starts a new session called `name` with nobody looking, and then lists
+    what's running there.
+
+    It's what `attach` starts, without the looking: Claude Code in the repo, on `prompt` if
+    there is one, with whatever $OO_CLAUDE_ARGS adds and then `args`, and with the hooks that
+    say what it's doing. A name that's taken starts nothing, and fails.
+    """
+    width, height = UNSEEN
+    where = f"-c {shlex.quote(checkout)} " if checkout else ""
+    session = shlex.quote(name)
+    start = _tmux(
+        "start-server",
+        *SETTINGS,
+        f"new-session -d -s {session} -x {width} -y {height} {where}"
+        f"{shlex.quote(_runs(name, prompt, args))}",
+        f"set -t {session} @oo_label {shlex.quote(clean(label))}",
+    )
+    return _unseen(checkout, f"{start} || exit 1; ")
+
+
+def start(
+    env_id: str,
+    checkout: str,
+    name: str,
+    label: str,
+    prompt: str = "",
+    args: Iterable[str] = (),
+    timeout: float = 120,
+) -> list[Kept]:
+    """Start a new session in an environment with nobody looking. Returns the sessions
+    running there once that's done: if it isn't among them, its Claude Code ended at once."""
+    said = ssh.capture(
+        env_id,
+        starting_script(checkout, name, label, prompt, args),
+        failed="Couldn't start a session in the environment.",
+        timeout=timeout,
+    )
+    return parse(said)
+
+
+def sessions(env_id: str, timeout: float = 30) -> list[Kept]:
+    """The sessions running in an environment right now."""
+    said = ssh.capture(
+        env_id,
+        listing_script(),
+        failed="Couldn't ask the environment what it has running.",
+        timeout=timeout,
+    )
+    return parse(said)
+
+
+def telling_script(name: str, wait: int = 0, whatever: bool = False) -> str:
+    """The shell that types what's on its stdin at the prompt of the session `name`, and
+    sends it, once the session is back at its prompt.
+
+    It only types at a session whose hooks say it's at its prompt. One in the middle of a
+    turn may stop for your say-so at any moment, and what was typed would then answer that
+    instead. So it looks every second for up to `wait` seconds, and types the moment the
+    session is back. It prints SENT once it has. Otherwise it types nothing, and prints GONE
+    if there's no such session, or else the state the session was still in: UNKNOWN for one
+    with no hooks to say. With `whatever`, it types whatever the session is doing.
+
+    It's pasted, as text from a clipboard is, so that its new lines don't send it early.
+    """
+    pane = _pane(name)
+    there = _tmux(f"has-session -t {shlex.quote('=' + name)}") + " 2>/dev/null"
+    state = _tmux(f"show-options -t {pane} -qv {STATE}") + " 2>/dev/null"
+    buffer = shlex.quote(f"oo-tell-{name}")
+    typed = " && ".join(
+        (
+            _tmux(f"load-buffer -b {buffer} -"),
+            _tmux(f"paste-buffer -p -d -b {buffer} -t {pane}"),
+            f"sleep {TYPED}",
+            _tmux(f"send-keys -t {pane} Enter"),
+            f"echo {SENT}",
+        )
+    )
+    waits = (
+        ""
+        if whatever
+        else f"left={max(wait, 0)}; while :; do "
+        f"{there} || {{ echo {GONE}; exit 0; }}; "
+        f"state=$({state}); "
+        f'[ "$state" = {IDLE} ] && break; '
+        f'[ "$left" -le 0 ] && {{ echo "${{state:-{UNKNOWN}}}"; exit 0; }}; '
+        "left=$((left - 1)); sleep 1; done; "
+    )
+    script = (
+        "said=$(cat); "
+        f"command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}; "
+        f"{there} || {{ echo {GONE}; exit 0; }}; "
+        f'{waits}printf %s "$said" | {typed}'
+    )
+    return f"bash -lc {shlex.quote(script)}"
+
+
+def tell(
+    env_id: str, name: str, said: str, wait: int = 0, whatever: bool = False, timeout: float = 60
+) -> str:
+    """Type `said` at the prompt of a session in an environment, and send it, once the
+    session is back at its prompt. Returns SENT, GONE, or the state it was in instead after
+    `wait` seconds, with nothing typed."""
+    return ssh.capture(
+        env_id,
+        telling_script(name, wait, whatever),
+        data=said.encode(),
+        failed="Couldn't tell the session in the environment.",
+        timeout=timeout + max(wait, 0),
+    ).strip()
+
+
 def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
     """The shell that starts sessions again in an environment, each where it left off, and
     then lists what's running there.
@@ -472,16 +613,7 @@ def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:
             f"set -t {session} {SESSION} {shlex.quote(kept.session)}",
         )
         starts.append(f"{there} || {start}; ")
-    script = (
-        (f"cd {shlex.quote(checkout)} 2>/dev/null; " if checkout else "")
-        + 'PATH="$HOME/.local/bin:$PATH"; export PATH; '
-        + f"command -v claude >/dev/null || {{ echo {shlex.quote(headless.NOT_INSTALLED)} >&2; "
-        + "exit 127; }; "
-        + f"command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}; "
-        + "".join(starts)
-        + f"sleep {SETTLE}; {_listing()}; true"
-    )
-    return f"bash -lc {shlex.quote(script)}"
+    return _unseen(checkout, "".join(starts))
 
 
 def revive(

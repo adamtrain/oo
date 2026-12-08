@@ -95,7 +95,14 @@ oo new -n login-fix           # …named login-fix, so oo c login-fix finds it
 oo new -b adam/fde-123        # …switch to that branch, starting it if GitHub has none
 oo new -t open,ssh            # …open it in your editor, then SSH into it
 oo new -t claude              # …open it in the Claude desktop app instead
-oo new -t none                # …just create it
+oo new -t none                # …just create it, and print its ID
+oo new -t none -g Billing     # …in a group of yours in oo ui
+oo ls --json                  # the list as JSON, with each pull request's checks and reviews
+oo sessions                   # the Claude Code sessions in every running one, and what each is doing
+oo run login "Fix the build"  # start a Claude Code session on adam/login-fix, and leave it running
+oo run login -p work/ticket -s task="Add the export"  # …on a prompt from your library
+oo tell login 2 "Rebase onto main"  # tell its session oo-2 something, once it's at its prompt
+oo said login 2               # what Claude last said in it
 oo gh-hosts login             # sign gh in on it, with your GitHub CLI logins from this machine
 oo gh-hosts --all             # …on every running one
 oo bk-token login             # sign bk in on it, with your Buildkite CLI token from this machine
@@ -427,6 +434,8 @@ environments on that project. Ona knows nothing about them.
 - With any groups, the list has a heading for each, A to Z, and "No group" for the rest.
   The environments in a group are set in under its heading, each joined to it by a line.
 - `G` on a group's heading renames it, and `d` deletes it. Its environments stay as they are.
+- `oo new --group Billing` puts the environment it creates in that group, making the group if
+  it's new. An `oo ui` that's open shows it there the next time it asks Ona what you have.
 - The form for a new environment has a drop-down of your groups, and "No group". It starts on
   the group whose heading the cursor is on, or the one the environment under the cursor is in.
   The new environment is under its group's heading from when Ona first lists it, while it's
@@ -930,6 +939,71 @@ What comes before the first heading is the job, `x2` after a name runs that many
 agent, and what follows `## then` is what to make of their answers. A `model` or an `effort`
 line straight under an agent's heading is that agent's own, in place of the swarm's.
 
+### Sessions from the command line
+
+Everything `oo ui` does with a Claude Code session has a command too, for a script to use,
+or for a Claude Code session on your machine that looks after the ones in your environments.
+They're the same sessions: one started here has its tab in `oo ui`, and one started there
+can be told something from here.
+
+```sh
+oo sessions                         # every running environment's sessions
+oo sessions login --json            # one environment's, as JSON
+oo run login "Fix the failing test" # start one, and print its name: oo-2
+oo run login -p work/ticket -s task="Add the export" --label Export
+oo tell login 2 "Rebase onto main first"
+oo said login 2
+```
+
+A session is named by what `oo run` printed, like `oo-2`, by its number, or by what it's
+called in `oo ui`.
+
+**`oo sessions`** lists them with what each is doing, as its
+[hooks](#an-environments-details) last said: at its prompt, working, or waiting on you. With
+`--json` those are `idle`, `working` and `waiting`, and `null` for a session an earlier oo
+started, which has no hooks to say. With no branch it asks every running environment. A
+stopped one has nothing running, and isn't started to find that out.
+
+**`oo run`** starts a session and leaves it running, as `o` `o` does with nobody looking. It
+starts a stopped environment first, and prints the session's name once Claude Code is up. If
+Claude Code ended as soon as it started, say because it isn't logged in there, it fails and
+says so. What the session is asked is one of:
+
+- **Something you type**, as `oo run login "Fix the build"`. `-` reads it from stdin, for
+  anything long. With nothing, the session starts at its prompt.
+- **A prompt or swarm from [your library](#the-library)**, with `--prompt` and its file's
+  name, like `review/pr`, or its title. It's asked as `oo ui` would ask it sent to a Claude
+  Code session: on its model, at its effort, with its arguments after the ones in your
+  [settings](#settings). The blanks oo knows are filled in from the environment: its branch,
+  repository, pull request and ticket. Each of the rest is yours, as `--set name=value`, and
+  `--set name=-` reads the value from stdin. Nobody is there to ask, so a blank with nothing
+  to fill it in fails before anything starts, and so does a `--set` for a blank the prompt
+  hasn't got. `{{threads}}` and `{{checks}}` stay empty here: only an environment's details
+  read those.
+
+`--label` is what the session is called in `oo ui`: without one, a prompt's title, or
+`Claude 3`.
+
+**`oo tell`** types something at a session's prompt and sends it, as you would. `-` reads it
+from stdin. It only types at a session that's back at its prompt. One in the middle of a turn
+can stop for your say-so at any moment, and what was typed would answer that instead of
+reaching Claude. So when the session is working, waiting on you, or has no hooks to say,
+nothing is sent, and `oo tell` fails and says which. `--wait 600` gives it that many seconds
+to finish first, and types the moment it's back. `--now` types whatever the session is doing,
+which is yours to answer for. What's told is pasted, so its new lines don't send it early.
+
+**`oo said`** prints what Claude last said in a session. It's read from the conversation
+Claude Code keeps in the environment, so it's all of what was said, however long, and not
+what's left on the session's screen. `--json` adds what the session is doing.
+
+**`oo ls --json`** is the list, as `oo ui` knows it: each environment's ID, branch, phase,
+ticket and [group](#groups), its uncommitted files, whether its latest commit is on GitHub,
+what it wants of you, and its pull request with how its checks and reviews stand. The names
+in it stay put, where a table's columns wouldn't.
+
+What each of these has to say to a person goes to stderr. Only the answer goes to stdout:
+the JSON, a session's name, or what Claude said.
+
 ### Creating environments
 
 `oo new` needs a project to create from and an environment class (a machine in a region) to run
@@ -944,6 +1018,7 @@ time. To choose, use the options or set them in your shell profile:
 | **GitHub CLI logins** | `--gh-hosts` | `OO_GH_HOSTS` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **pesterchum** | `--pesterchum` | `OO_PESTERCHUM` | Nothing as an option, `1` as a variable. Off unless you ask |
+| **Group** | `-g, --group` | | A [group](#groups) of yours in `oo ui`, by name. A new name makes the group |
 
 | **Branch** | `-b, --branch` | | A branch on GitHub, or a new one to start, like `adam/fde-123` |
 
@@ -954,6 +1029,9 @@ from the latest `main`. It does this for every new environment, with nothing to 
 says whether it worked and how long it took. If the pull fails, oo shows what went wrong and
 carries on, so you still get connected. Anything else the repo needs after a pull, like
 `just pp`, is yours to run once you're in.
+
+With `-t none`, oo prints the new environment's ID once it's set up, and nothing else on
+stdout, so a script can go on with it: `id=$(oo new -t none)`.
 
 With `-b`, oo then switches to that branch. If GitHub has the branch, you get it, tracking
 GitHub's. If not, oo starts a new branch of that name from the `main` it just pulled, and tells
@@ -1166,6 +1244,8 @@ src/oo/
 ├── ssh.py       # copies files over ssh and scp, for `oo cp`, `oo new`, `oo gh-hosts` and `oo bk-token`
 ├── claude.py    # hands an environment to the Claude desktop app, for `oo claude`
 ├── tmux.py      # Claude Code sessions kept running in an environment, to come back to
+├── transcript.py # what Claude last said in one, read from the conversation Claude Code keeps
+├── report.py    # how things stand as JSON, for `oo ls --json` and its like
 ├── headless.py  # runs Claude Code in an environment a turn at a time, for what's in the background
 ├── attention.py # which environments want a look, and why
 ├── changes.py   # what an environment has changed since main, asked of git there

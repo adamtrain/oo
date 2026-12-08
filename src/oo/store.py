@@ -58,6 +58,15 @@ def _write(name: str, data: dict[str, Any]) -> None:
     temp.replace(folder / name)
 
 
+def _stamp(name: str) -> int:
+    """When a file in oo's folder was last written, to tell whether it has been since. A
+    file that isn't there has never been."""
+    try:
+        return (prompts.folder() / name).stat().st_mtime_ns
+    except OSError:
+        return 0
+
+
 def _remove(name: str) -> None:
     """Take a file out of oo's folder. One that isn't there is none the worse."""
     # One that can't be removed is rewritten or removed the next time there's cause to.
@@ -336,10 +345,13 @@ class Groups:
 
     names: list[str] = field(default_factory=list)  # every group, in the order they were made
     of: dict[str, str] = field(default_factory=dict)  # each grouped environment's group, by ID
+    # When the file was last written, as it stood when these were read from it or kept in
+    # it. Something else can write it meanwhile: `oo new --group` does, with `oo ui` open.
+    stamp: int = field(default=0, compare=False)
 
     @classmethod
     def load(cls) -> Groups:
-        groups = cls()
+        groups = cls(stamp=_stamp(GROUPS))
         for group in _read(GROUPS).get("groups") or []:
             name = group.get("name") if isinstance(group, dict) else None
             if isinstance(name, str) and name.strip() and name.strip() not in groups.names:
@@ -355,9 +367,23 @@ class Groups:
             for name in self.names
         ]
         _write(GROUPS, {"groups": listed})
+        self.stamp = _stamp(GROUPS)
+
+    def refresh(self) -> bool:
+        """Read them again if something else has written the file since. Says whether it had.
+
+        Every change starts with this, so that it's made to the groups as they are now, and
+        keeping it doesn't undo what the other wrote.
+        """
+        if _stamp(GROUPS) == self.stamp:
+            return False
+        fresh = Groups.load()
+        self.names, self.of, self.stamp = fresh.names, fresh.of, fresh.stamp
+        return True
 
     def assign(self, env_id: str, name: str | None) -> None:
         """Put an environment in a group, making the group if it's new, or in none."""
+        self.refresh()
         name = (name or "").strip()
         if not name:
             self.of.pop(env_id, None)
@@ -368,6 +394,7 @@ class Groups:
 
     def rename(self, old: str, new: str) -> bool:
         """Call a group something else. False if that's nothing, or another group's name."""
+        self.refresh()
         new = new.strip()
         if old not in self.names or not new or (new != old and new in self.names):
             return False
@@ -377,12 +404,14 @@ class Groups:
 
     def remove(self, name: str) -> None:
         """Forget a group. What was in it is in no group."""
+        self.refresh()
         if name in self.names:
             self.names.remove(name)
         self.of = {env_id: group for env_id, group in self.of.items() if group != name}
 
     def forget(self, env_id: str) -> None:
         """An environment is gone for good."""
+        self.refresh()
         self.of.pop(env_id, None)
 
     def sections(self, envs: list[Env]) -> list[tuple[str | None, list[Env]]]:

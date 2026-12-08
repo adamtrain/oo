@@ -428,3 +428,138 @@ def test_the_real_tmux_ends_sessions_and_starts_them_again_where_they_left_off(
 
     finally:
         run(f"tmux -L {server} kill-server")
+
+
+def test_starting_starts_a_new_session_unseen_and_then_lists_whats_there(monkeypatch):
+    monkeypatch.setenv("OO_CLAUDE_ARGS", "--verbose")
+    asked = []
+
+    def capture(env_id, command, **_):
+        asked.append((env_id, script_of(command)))
+        return "oo-1|1|idle|abc-1|[]|Claude 1\noo-3|2|||[]|Fix / it\n"
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    there = tmux.start(
+        "env-1", "/workspaces/my repo", "oo-3", "Fix | it", "Fix it", ("--model", "opus")
+    )
+    assert [kept.name for kept in there] == ["oo-1", "oo-3"]
+    [(env_id, script)] = asked
+    assert env_id == "env-1"
+    assert script.startswith("cd '/workspaces/my repo' 2>/dev/null; ")
+    assert "command -v claude" in script and "command -v tmux" in script
+    words = shlex.split(script[script.index("tmux -L oo -f /dev/null start-server") :])
+    at = words.index("new-session")
+    # -d starts it with nobody looking, and without -A a name that's taken fails.
+    assert words[at : at + 10] == [
+        *("new-session", "-d", "-s", "oo-3", "-x", "200", "-y", "50"),
+        *("-c", "/workspaces/my repo"),
+    ]
+    runs = words[at + 10]
+    assert runs.endswith("--verbose --model opus 'Fix it'")
+    assert "exec claude --settings " in runs
+    assert "@oo_label 'Fix / it' || exit 1; sleep 3; " in script
+    # Which conversation it's in is its hooks' to say, once Claude Code has started one.
+    assert f"set -t oo-3 {tmux.SESSION}" not in script
+
+
+def test_listing_the_sessions_in_an_environment(monkeypatch):
+    monkeypatch.setattr(
+        ssh, "capture", lambda env_id, command, **_: "oo-2|5|working|abc|[]|Self-review\n"
+    )
+    [kept] = tmux.sessions("env-1")
+    assert (kept.name, kept.label, kept.state, kept.session) == (
+        *("oo-2", "Self-review"),
+        *("working", "abc"),
+    )
+
+
+def test_telling_types_only_at_a_session_thats_back_at_its_prompt():
+    script = script_of(tmux.telling_script("oo-2", wait=30))
+    # What's to be said is taken off stdin before anything else can read it.
+    assert script.startswith("said=$(cat); ")
+    assert "has-session -t =oo-2 2>/dev/null || { echo gone; exit 0; }" in script
+    assert "state=$(tmux -L oo -f /dev/null show-options -t '=oo-2:' -qv @oo_state" in script
+    assert "left=30; while :; do " in script
+    assert '[ "$state" = idle ] && break; ' in script
+    assert '[ "$left" -le 0 ] && { echo "${state:-unknown}"; exit 0; }; ' in script
+    typed = script[script.index('printf %s "$said"') :]
+    # Pasted as from a clipboard, so that a new line in it doesn't send it early.
+    assert typed == (
+        'printf %s "$said" | tmux -L oo -f /dev/null load-buffer -b oo-tell-oo-2 - && '
+        "tmux -L oo -f /dev/null paste-buffer -p -d -b oo-tell-oo-2 -t '=oo-2:' && "
+        "sleep 0.5 && tmux -L oo -f /dev/null send-keys -t '=oo-2:' Enter && echo sent"
+    )
+
+
+def test_telling_a_session_whatever_its_doing_doesnt_wait():
+    script = script_of(tmux.telling_script("oo-2", wait=30, whatever=True))
+    assert "while" not in script and "@oo_state" not in script
+    assert "has-session -t =oo-2 2>/dev/null || { echo gone; exit 0; }" in script
+    assert script.endswith("&& echo sent")
+
+
+def test_telling_gives_what_to_say_on_stdin_and_time_to_wait(monkeypatch):
+    asked = []
+
+    def capture(env_id, command, **given):
+        asked.append((env_id, given["data"], given["timeout"]))
+        return "working\n"
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    assert tmux.tell("env-1", "oo-2", "Carry on.\nPlease.", wait=40) == tmux.WORKING
+    assert asked == [("env-1", b"Carry on.\nPlease.", 100)]
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_the_real_tmux_starts_a_session_unseen_and_types_at_its_prompt(monkeypatch, tmp_path):
+    """Starting a session and telling it something, as far as tmux goes, with a stand-in
+    claude that asks for pastes to be marked and keeps what's typed at it."""
+    server = f"oo-test-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(tmux, "SERVER", server)
+    monkeypatch.setattr(tmux, "SETTLE", 1)
+    monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text(
+        f"#!/bin/sh\nprintf '\\033[?2004h'\ncat > {shlex.quote(str(tmp_path / 'typed'))}\n"
+    )
+    (bin_dir / "claude").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+    env.pop("TMUX", None)
+
+    def run(command: str, said: str | None = None) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, shell=True, capture_output=True, text=True, env=env, timeout=30, input=said
+        )
+
+    def state(to: str) -> None:
+        run(f"tmux -L {server} set -t '=oo-1:' {tmux.STATE} {to}")
+
+    try:
+        started = run(tmux.starting_script(str(tmp_path), "oo-1", "Fix | it", "Fix it"))
+        [kept] = tmux.parse(started.stdout)
+        assert (kept.name, kept.label, kept.state) == ("oo-1", "Fix / it", "")
+        # The name's taken now, so another of it starts nothing.
+        again = run(tmux.starting_script(str(tmp_path), "oo-1", "Another"))
+        assert again.returncode == 1 and "duplicate session" in again.stderr
+        assert len(tmux.parse(run(tmux.listing_script()).stdout)) == 1
+
+        # Nothing is typed at one that isn't known to be at its prompt, or that isn't there.
+        assert run(tmux.telling_script("oo-1"), "Too soon").stdout == "unknown\n"
+        state(tmux.WAITING)
+        assert run(tmux.telling_script("oo-1", wait=1), "Too soon").stdout == "waiting\n"
+        assert run(tmux.telling_script("oo-9"), "Nobody home").stdout == "gone\n"
+        state(tmux.IDLE)
+        said = "Carry on.\nIt's $HOME's \"turn\" — ünïcode and all.\n"
+        assert run(tmux.telling_script("oo-1"), said).stdout == "sent\n"
+        run(f"tmux -L {server} send-keys -t '=oo-1:' C-d")
+        typed = ""
+        for _ in range(50):  # the stand-in takes a moment to put it away
+            typed = (tmp_path / "typed").read_text()
+            if typed:
+                break
+            time.sleep(0.1)
+        # All of it, as one paste, and then sent.
+        assert typed == ("\x1b[200~Carry on.\nIt's $HOME's \"turn\" — ünïcode and all.\x1b[201~\n")
+    finally:
+        run(f"tmux -L {server} kill-server")

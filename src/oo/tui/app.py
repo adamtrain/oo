@@ -636,6 +636,11 @@ class FleetScreen(Screen[None]):
             self.log_line(render.success_line("Ona is answering again"))
         self.draw()
         self._tidy()
+        # `oo new --group` puts what it makes in a group from outside, while this is open. It
+        # comes after the tidying, which takes out of its group what Ona doesn't list: by
+        # the next time round, Ona has had a while to list a new one.
+        if self.groups.refresh():
+            self.draw()
         self._watch_sessions()
         self._settle_sessions()
         if self._no_gh or self._github_problem:
