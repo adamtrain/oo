@@ -11,7 +11,7 @@ import pytest
 from conftest import raw_env
 from typer.testing import CliRunner
 
-from oo import agents, buildkite, claude, cli, github, ona, ssh, store, tmux, transcript
+from oo import agents, buildkite, claude, cli, github, ona, ssh, store, tmux, transcript, zippy
 from oo.buildkite import BuildkiteError, Login
 from oo.envs import Env, split_title
 from oo.github import BranchStatus, GitHubError, PullRequest
@@ -1603,6 +1603,32 @@ def test_the_list_as_json_has_each_environment_with_its_pull_request_and_group(b
     assert (second["group"], second["pushed"], second["uncommitted"]) == (None, None, 1)
     # Asked as oo ui asks, for how each pull request's checks and reviews stand.
     assert asked["more"] is True and asked["blocking"] == store.BLOCKING
+
+
+def test_the_list_as_json_asks_zippy_where_a_queued_pull_request_is(box, monkeypatch):
+    url = "https://github.com/acme/widgets/pull/42"
+    site = "https://zippy.example.com"
+    queued = PullRequest(42, "approved", url, box="IC_1", ticked=True, stage="queued", site=site)
+    found = {"11111111-aaaa": BranchStatus(pr=queued, pushed=True)}
+    monkeypatch.setattr(github, "lookup", lambda envs, **how: found)
+    asked = []
+
+    def ask(env_id, repo, where):
+        asked.append((env_id, repo, where))
+        return zippy.Line({7: 1, 9: 2, 42: 3})
+
+    monkeypatch.setattr(zippy, "ask", ask)
+    result = oo("ls", "--json")
+    assert result.exit_code == 0
+    assert json.loads(result.stdout)[0]["pull_request"]["queued"] == 3
+    assert asked == [("11111111-aaaa", ("acme", "widgets"), site)]
+    # Where the settings say Zippy is, that's where, whatever the queue's comment says.
+    store.Settings(zippy="https://yours.example.com").save()
+    assert oo("ls", "--json").exit_code == 0
+    assert asked[-1][2] == "https://yours.example.com"
+    # With no answer, it's what GitHub said.
+    monkeypatch.setattr(zippy, "ask", lambda env_id, repo, where: None)
+    assert json.loads(oo("ls", "--json").stdout)[0]["pull_request"]["queued"] is None
 
 
 def test_the_list_as_json_is_empty_with_no_environments(box, envs):

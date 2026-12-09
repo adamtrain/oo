@@ -115,6 +115,10 @@ class Settings:
     # Where your tickets live on the web, with {} where a ticket's name goes, for opening
     # the one a branch is named for. Empty, $OO_TICKET_URL says where, if it's set.
     ticket_url: str = ""
+    # Where Zippy's site is, for asking it where your pull requests are in the merge queue
+    # and how long that is: see `zippy`. Empty, oo goes by the link in the queue's comment
+    # under a pull request, which is only there while it's in the queue.
+    zippy: str = ""
     # Whether the messages agents send each other show under oo ui's list. m turns it.
     messages: bool = True
 
@@ -126,6 +130,7 @@ class Settings:
         most = kept.get("max_updates")
         threads = kept.get("threads")
         tickets = kept.get("ticket_url")
+        zippy = kept.get("zippy")
         if threads not in attention.THREADS:
             # What was kept before there were three to choose from: whether they hold it up.
             threads = attention.BLOCK if kept.get("threads_block") is True else attention.NEW
@@ -142,6 +147,7 @@ class Settings:
             # True is a whole number to Python, and isn't one here.
             max_updates=most if type(most) is int and most >= 0 else UPDATES,
             ticket_url=tickets.strip() if isinstance(tickets, str) else "",
+            zippy=zippy.strip().rstrip("/") if isinstance(zippy, str) else "",
             messages=kept.get("messages") is not False,
         )
 
@@ -152,6 +158,7 @@ class Settings:
         updates["max_updates"] = self.max_updates
         rest = {"claude_args": self.claude_args, "ticket_url": self.ticket_url}
         rest["messages"] = self.messages
+        rest["zippy"] = self.zippy
         _write(SETTINGS, {**kept, **checks, **rest, **updates})
 
     @property

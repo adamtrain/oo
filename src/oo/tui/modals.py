@@ -16,7 +16,7 @@ from textual.widgets import Button, Checkbox, Input, Label, OptionList, Select, 
 from textual.widgets.option_list import Option
 
 from .. import attention, prompts, render
-from ..github import MERGE, REBASE, Remark
+from ..github import MERGE, REBASE, SITE, Remark
 from ..store import Settings
 from . import footer
 from .oocp import MessageLine, Said
@@ -378,6 +378,22 @@ class SettingsScreen(ModalScreen[Settings | None]):
                     classes="hint",
                     markup=False,
                 )
+                yield Label("Where Zippy is")
+                yield Input(
+                    self.settings.zippy,
+                    placeholder="Like https://zippy.example.com",
+                    id="zippy",
+                    compact=True,
+                )
+                yield Static(
+                    "The address of Zippy's site, for a merge queue that's Zippy's and not "
+                    "GitHub's: oo asks it where your pull requests are in the queue, and how "
+                    "long that is, from inside a running environment. Left empty, oo goes by "
+                    "the link in Zippy's comment under a pull request, which is only there "
+                    "while it's in the queue.",
+                    classes="hint",
+                    markup=False,
+                )
                 yield Label("Arguments for Claude Code")
                 yield Input(
                     self.settings.claude_args,
@@ -419,6 +435,13 @@ class SettingsScreen(ModalScreen[Settings | None]):
             said = "Where your tickets live wants an address that starts with https://."
             self.query_one("#problem", Static).update(said)
             return
+        where = self.query_one("#zippy", Input).value.strip().rstrip("/")
+        if where and not SITE.fullmatch(where):
+            said = (
+                "Where Zippy is wants the address of a site alone, like https://zippy.example.com."
+            )
+            self.query_one("#problem", Static).update(said)
+            return
         self.dismiss(
             Settings(
                 keep_bk=self.query_one("#keep-bk", Checkbox).value,
@@ -430,6 +453,7 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 update_method=REBASE if self.query_one("#rebase", Checkbox).value else MERGE,
                 max_updates=int(most),
                 ticket_url=tickets,
+                zippy=where,
                 messages=self.settings.messages,  # m's to turn, in the list
             )
         )

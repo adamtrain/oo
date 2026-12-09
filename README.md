@@ -445,10 +445,17 @@ There's nothing to set up. Where the site is comes from the queue's comment, whi
 to the pull request's page there while it's in the queue: oo takes the address from that
 link, where it's a plain `https` one on the line that says where the pull request has got
 to, and ends in the pull request's own number. It keeps the address while it runs, so the
-corner goes on saying how long the line is once your pull request is out of it. The
-environment tells that site who it is, which goes from `ona` to `curl` inside the
+corner goes on saying how long the line is once your pull request is out of it.
+
+That link is only there while a pull request is in the queue. To have oo know where Zippy
+is from the start, and say how long the line is with nothing of yours in it, give the
+address in the [settings](#settings), as **Where Zippy is**: it's what oo goes by when
+it's there. It's asked only where a pull request has the queue's box under it.
+
+The environment tells the site who it is, which goes from `ona` to `curl` inside the
 environment and doesn't come back to your machine. With no environment running to ask
-from, or no answer, the list has the queue's word alone.
+from, or no answer, the list has the queue's word alone. `oo ls --json` asks Zippy the
+same way, for each pull request's place in the queue.
 
 ##### Updating a branch
 
@@ -574,6 +581,11 @@ dropped: that's likelier you signed in somewhere else than every environment gon
   where its name goes, like `https://example.atlassian.net/browse/{}`. It's what `o` then
   `j` opens for the ticket a branch is named for. Left empty, `OO_TICKET_URL` says where,
   if it's set.
+- **Where Zippy is.** Empty to begin with. The address of [Zippy](#zippy)'s site, like
+  `https://zippy.example.com`, for a merge queue that's Zippy's and not GitHub's: oo asks
+  it where your pull requests are in the queue, and how long that is. Left empty, oo goes
+  by the link in Zippy's comment under a pull request, which is only there while it's in
+  the queue.
 - **Arguments for Claude Code.** None to begin with. Whatever you'd add to `claude`, like
   `--permission-mode acceptEdits`: every Claude Code that `oo ui` runs in an environment is
   given them, after any in `OO_CLAUDE_ARGS`. A prompt or swarm can [add its

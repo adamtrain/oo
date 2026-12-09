@@ -5,11 +5,12 @@ On GitHub, Zippy says only that a pull request is queued, in its comment there. 
 in the line is on Zippy's own site, which lets an Ona environment in as itself and nobody
 from outside. So the site is asked from inside one, over SSH.
 
-Where the site is comes from Zippy's comment, which links to the pull request's page there
-while it's in the queue. That's the comment whose box oo ticks, so it's trusted as far as
-that goes, and the environment tells the site who it is: only a plain https address is
-taken, only from the line that says where the pull request has got to, and only from a
-link that ends in the pull request's own number.
+Where the site is is yours to say, in `oo ui`'s settings. Until you have, it comes from
+Zippy's comment, which links to the pull request's page there while it's in the queue.
+That's the comment whose box oo ticks, so it's trusted as far as that goes, and the
+environment tells the site who it is: only a plain https address is taken, only from the
+line that says where the pull request has got to, and only from a link that ends in the
+pull request's own number.
 """
 
 from __future__ import annotations
@@ -98,11 +99,12 @@ def _boxed(status: BranchStatus | None) -> PullRequest | None:
 
 
 def _repos(
-    envs: list[Env], statuses: Mapping[str, BranchStatus]
-) -> dict[tuple[str, str], list[Env]]:
-    """The repositories to ask Zippy about, each with its environments that have a pull
-    request with the queue's box: those whose queue's site is known, from one of those
-    pull requests now or from one seen earlier."""
+    envs: list[Env], statuses: Mapping[str, BranchStatus], site: str
+) -> dict[tuple[str, str], tuple[str, list[Env]]]:
+    """The repositories to ask Zippy about, each with where to ask and its environments
+    that have a pull request with the queue's box. Where to ask is `site`, if you've said.
+    Otherwise it's where one of those pull requests' comments says the queue is, now or
+    when one was seen earlier, and a repository whose queue hasn't said is left out."""
     found: dict[tuple[str, str], list[Env]] = {}
     for env in envs:
         pull = _boxed(statuses.get(env.id))
@@ -110,30 +112,38 @@ def _repos(
             found.setdefault((match[1], match[2]), []).append(env)
             if pull.site:
                 KNOWN[match[1], match[2]] = pull.site
-    return {repo: boxed for repo, boxed in found.items() if repo in KNOWN}
+    return {
+        repo: (where, boxed)
+        for repo, boxed in found.items()
+        if (where := site.strip().rstrip("/") or KNOWN.get(repo, ""))
+    }
 
 
-def wanted(envs: list[Env], statuses: Mapping[str, BranchStatus]) -> bool:
+def wanted(envs: list[Env], statuses: Mapping[str, BranchStatus], site: str = "") -> bool:
     """Whether there's anything to ask Zippy: a pull request among `statuses` has a merge
-    queue's box, and where that queue's site is is known."""
-    return bool(_repos(envs, statuses))
+    queue's box, and where that queue's site is is known. `site` is where you've said it
+    is, if you have."""
+    return bool(_repos(envs, statuses, site))
 
 
-def placed(envs: list[Env], statuses: Mapping[str, BranchStatus]) -> dict[str, BranchStatus]:
+def placed(
+    envs: list[Env], statuses: Mapping[str, BranchStatus], site: str = ""
+) -> dict[str, BranchStatus]:
     """`statuses`, as GitHub gave them for `envs`, with what Zippy says of its line added:
-    each pull request's place in it, and how long it is.
+    each pull request's place in it, and how long it is. `site` is where you've said
+    Zippy's site is, if you have.
 
     Each repository with a pull request that has the queue's box is asked about, from
     inside one of its environments that's running: one whose pull request is in the queue
     for choice. What can't be asked is done without.
     """
     found = dict(statuses)
-    for repo, boxed in _repos(envs, statuses).items():
+    for repo, (where, boxed) in _repos(envs, statuses, site).items():
         waiting = lambda env: bool((pull := found[env.id].pr) and pull.in_queue)  # noqa: E731
         running = sorted((env for env in boxed if env.running), key=lambda env: not waiting(env))
         line = None
         for env in running[:TRIES]:
-            if (line := ask(env.id, repo, KNOWN[repo])) is not None:
+            if (line := ask(env.id, repo, where)) is not None:
                 break
         if line is None:
             continue

@@ -34,6 +34,7 @@ from . import (
     store,
     tmux,
     transcript,
+    zippy,
 )
 from . import envs as envs_
 from .buildkite import BuildkiteError
@@ -375,6 +376,14 @@ def _environments(envs: list[Env]) -> list[dict[str, object]]:
         render.warning(err, "Couldn't get pull requests from GitHub.", detail=str(e))
     except KeyboardInterrupt:
         _cancelled()
+    if zippy.wanted(envs, statuses, settings.zippy):
+        # A merge queue that isn't GitHub's says where each pull request is in its line
+        # only on its own site.
+        try:
+            with err.status(render.working(f"Asking {zippy.NAME}…"), spinner_style=render.ACCENT):
+                statuses = zippy.placed(envs, statuses, settings.zippy)
+        except KeyboardInterrupt:
+            _cancelled()
     return [
         report.environment(env, statuses.get(env.id), env.group or None, settings.threads)
         for env in envs

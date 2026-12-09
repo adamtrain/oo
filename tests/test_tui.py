@@ -2571,6 +2571,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "claude_args": "",
             "ticket_url": "",
             "messages": True,
+            "zippy": "",
             "auto_update": False,
             "update_method": "merge",
             "max_updates": 5,
@@ -5667,6 +5668,55 @@ def test_zippy_is_asked_after_github_for_the_place_and_how_long_the_line_is(worl
         confirm = pilot.app.screen
         assert isinstance(confirm, ConfirmScreen)
         assert confirm.caution == "It loses its place there, 3 of 78."
+
+    drive(scenario, size=(140, 40))
+
+
+def test_the_settings_say_where_zippy_is_for_when_its_comment_doesnt(world, tmp_path, monkeypatch):
+    passed = github.Checks("passing", passed=3)
+    # Not in the queue, so the queue's comment has no link to say where its site is.
+    waiting = PullRequest(
+        7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", stage="not queued"
+    )
+    world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+    asked: list[str] = []
+
+    def ask(env_id, repo, site):
+        asked.append(site)
+        return zippy.Line({n: n for n in range(1, 41)})
+
+    monkeypatch.setattr(zippy, "ask", ask)
+
+    async def scenario(pilot: Pilot) -> None:
+        corner = lambda: str(fleet(pilot).query_one("#detail", Static).border_title)  # noqa: E731
+        await settle(pilot)
+        assert asked == [] and corner() == ""
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        where = settings.query_one("#zippy", Input)
+        assert where.value == ""
+        # Only the address of a site: it's told who the environment is.
+        for odd in (
+            "zippy.example.com",
+            "http://zippy.example.com",
+            "https://zippy.example.com/api",
+        ):
+            where.value = odd
+            settings.query_one("#save", Button).press()
+            await pilot.pause()
+            assert pilot.app.screen is settings
+            assert "the address of a site alone" in shown(settings.query_one("#problem", Static))
+        where.value = "https://zippy.example.com/"
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
+        assert kept["zippy"] == "https://zippy.example.com"
+        await pilot.press("r")
+        await until(pilot, lambda: corner() == "mq length 40", "Zippy's answer")
+        assert asked[-1] == "https://zippy.example.com"
+        assert rows(pilot)[0][5] == "✓"  # it isn't in the queue, so it's its checks as ever
 
     drive(scenario, size=(140, 40))
 

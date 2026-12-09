@@ -119,6 +119,25 @@ def test_nothing_is_asked_until_the_queues_comment_has_said_where_its_site_is(as
     assert not zippy.wanted([other], {"e2": BranchStatus(pr=boxed(7, stage="not queued"))})
 
 
+def test_where_youve_said_zippy_is_is_where_its_asked(asked):
+    calls, answers = asked
+    answers[""] = said(41, 7)
+    env = Env.from_json(raw_env("e1", "sam/in", "running"))
+    unqueued = boxed(7, stage="not queued")
+    statuses = {"e1": BranchStatus(pr=unqueued)}
+    yours = "https://yours.example.com"
+    # Whether or not the queue's comment has said, and in place of what it says.
+    assert not zippy.wanted([env], statuses) and zippy.wanted([env], statuses, yours)
+    assert zippy.placed([env], statuses, f" {yours}/ ")["e1"].queue == 2
+    assert zippy.placed([env], {"e1": BranchStatus(pr=boxed(7))}, yours)["e1"].pr.place == 2
+    assert [command.rsplit(" ", 1)[1] for _, command in calls] == [f"{yours}/api/queue"] * 2
+    # Still only for a pull request with a merge queue's box under it.
+    plain = PullRequest(7, "approved", f"{URL}7", queued=3, queue=22)
+    assert not zippy.wanted([env], {"e1": BranchStatus(pr=plain)}, yours)
+    # And what isn't the address of a site is asked nowhere.
+    assert zippy.placed([env], statuses, "yours.example.com") == statuses and len(calls) == 2
+
+
 def test_each_pull_request_gets_its_place_and_the_repository_how_long_the_line_is(asked):
     calls, answers = asked
     answers[""] = said(41, 7, 12)
