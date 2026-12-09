@@ -967,10 +967,28 @@ called in `oo ui`.
 started, which has no hooks to say. With no branch it asks every running environment. A
 stopped one has nothing running, and isn't started to find that out.
 
+A session's hooks first speak as its conversation starts, and Claude Code can stop before
+that, at a screen of its own that only a person gets it past. `oo sessions` reads the screen
+of a session that has yet to begin, and says which it's at: **needs signing in**, **needs
+setting up**, which is the first-run screens that lead to signing in, or **asks about
+trust**, which is whether the folder is one to trust. With `--json` that's `needs`, as
+`sign-in`, `setup` or `trust`. [`oo new --trust`](#creating-environments) answers the last
+ahead of time. A Claude Code that's signed in by a token in the environment stops at none
+of them.
+
 **`oo run`** starts a session and leaves it running, as `o` `o` does with nobody looking. It
 starts a stopped environment first, and prints the session's name once Claude Code is up. If
-Claude Code ended as soon as it started, say because it isn't logged in there, it fails and
-says so. What the session is asked is one of:
+Claude Code ended as soon as it started, it fails and says so. If the session is up but
+hasn't begun within a few seconds, `oo run` says what it's stopped at, the same way
+`oo sessions` does, so that whoever started it knows it's waiting on a person.
+
+An environment is for one session: one piece of work, which you can follow. So `oo run`
+won't give an environment that has a session a second one. It says which session is there
+and how to send it the work with [`oo send`](#sessions-that-work-together). `--another`
+starts a second one beside it all the same. `oo ui` is as it was: `o` opens as many as you
+like.
+
+What the session is asked is one of:
 
 - **Something you type**, as `oo run login "Fix the build"`. `-` reads it from stdin, for
   anything long. With nothing, the session starts at its prompt.

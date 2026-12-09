@@ -1280,6 +1280,8 @@ class Box:
         self.told: list[tuple] = []
         self.posted: list[tuple] = []
         self.starts = True  # whether Claude Code stays up once it's started
+        self.begins = True  # whether it then gets as far as starting its conversation
+        self.screens: dict[str, str] = {}  # what's on a session's screen, by its name
         self.comes = tmux.SENT  # what telling a session comes to
 
 
@@ -1291,7 +1293,8 @@ def box(monkeypatch, tmp_path, calls):
     def start(env_id, checkout, name, label, prompt="", args=()):
         box.started.append((env_id, checkout, name, label, prompt, tuple(args)))
         if box.starts:
-            box.sessions.setdefault(env_id, []).append(Kept(name, label, state="working"))
+            state = "working" if box.begins else ""
+            box.sessions.setdefault(env_id, []).append(Kept(name, label, state=state))
         return list(box.sessions.get(env_id, []))
 
     def tell(env_id, name, said, wait=0, whatever=False):
@@ -1301,6 +1304,12 @@ def box(monkeypatch, tmp_path, calls):
     monkeypatch.setattr(github, "lookup", lambda envs, **how: {})
     monkeypatch.setattr(tmux, "sessions", lambda env_id: list(box.sessions.get(env_id, [])))
     monkeypatch.setattr(tmux, "start", start)
+    monkeypatch.setattr(
+        tmux,
+        "screens",
+        lambda env_id, names, timeout=30: {name: box.screens.get(name, "") for name in names},
+    )
+    monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
 
     def post(env_id, said, *, only="", skip=""):
         box.posted.append((env_id, said, only, skip))
@@ -1422,7 +1431,7 @@ def test_send_fails_when_nobody_got_it(box):
     result = oo("send", "feat-10", "Hello.")
     assert result.exit_code == 1
     said = " ".join(result.output.split())
-    assert "feat-10 oo-1 (An earlier oo's): not reached: oo can't tell what it's doing" in said
+    assert "feat-10 oo-1 (An earlier oo's): not reached: it hasn't begun, or oo can't tell" in said
     assert "Nobody got it." in said
     box.sessions["11111111-aaaa"] = []
     assert "There's no session there to get it." in oo("send", "feat-10", "Hello.").output
@@ -1540,8 +1549,24 @@ def test_sessions_lists_what_every_running_environment_has_going(box):
     result = oo("sessions")
     assert result.exit_code == 0
     assert "feat-10" in result.stdout
-    assert "oo-1   working         Claude 1" in result.stdout
-    assert "oo-2   at its prompt   Self-review" in result.stdout
+    assert "oo-1   working           Claude 1" in result.stdout
+    assert "oo-2   at its prompt     Self-review" in result.stdout
+
+
+def test_sessions_says_what_one_that_hasnt_begun_is_stopped_at(box):
+    # Claude Code in a new environment asks to be signed in to before anything else.
+    box.sessions["11111111-aaaa"] += [Kept("oo-3", "New work"), Kept("oo-4", "Old one")]
+    box.screens = {"oo-3": " Select login method:\n > 1. Claude account with subscription"}
+    result = oo("sessions")
+    assert "oo-3   needs signing in  New work" in result.stdout
+    assert "oo-4   no state          Old one" in result.stdout
+    listed = json.loads(oo("sessions", "--json").stdout)
+    assert [(s["session"], s["state"], s["needs"]) for s in listed] == [
+        ("oo-1", "working", None),
+        ("oo-2", "idle", None),
+        ("oo-3", None, "sign-in"),
+        ("oo-4", None, None),
+    ]
 
 
 def test_sessions_as_json_says_what_each_is_doing(box):
@@ -1559,12 +1584,24 @@ def test_sessions_in_a_stopped_environment_are_none(box):
 
 
 def test_run_starts_a_session_on_what_its_asked_and_prints_its_name(box):
-    result = oo("run", "feat-10", "Fix the build.")
+    result = oo("run", "feat-10", "Fix the build.", "--another")
     assert result.exit_code == 0
     assert result.stdout == "oo-3\n"
     assert "Started Claude 3 in sam/feat-10" in result.output
     where = ("11111111-aaaa", "/workspaces/widgets")
     assert box.started == [(*where, "oo-3", "Claude 3", "Fix the build.", ())]
+
+
+def test_run_gives_an_environment_that_has_a_session_no_second_one_unasked(box):
+    # One session to an environment, so that a person can follow what's done there.
+    result = oo("run", "feat-10", "Fix the build.")
+    assert result.exit_code == 1
+    said = " ".join(result.output.split())
+    assert "sam/feat-10 already has a session: oo-1 (Claude 1), working, and 1 more." in said
+    assert 'oo send feat-10 -s oo-1 "…"' in said
+    assert "--another" in said
+    assert box.started == []
+    assert result.stdout == ""
 
 
 def test_run_starts_a_stopped_environment_first(box, calls):
@@ -1578,7 +1615,7 @@ def test_run_starts_a_stopped_environment_first(box, calls):
 def test_run_takes_a_name_no_session_waiting_to_come_back_has(box):
     left = store.Left("", [Kept("oo-7", "Claude 7", session="abc-7")])
     store.save_left({"11111111-aaaa": left})
-    assert oo("run", "feat-10").stdout == "oo-8\n"
+    assert oo("run", "feat-10", "--another").stdout == "oo-8\n"
     assert box.started[0][2:5] == ("oo-8", "Claude 8", "")
 
 
@@ -1590,7 +1627,16 @@ def test_run_asks_a_prompt_from_the_library_with_its_blanks_filled_in(box, tmp_p
         "---\ntitle: Work a ticket\nmodel: sonnet\n---\n"
         "On {{branch}} in {{repo}}: {{task}}\n\nStyle: {{style=plain}}.",
     )
-    result = oo("run", "feat-10", "-p", "work/ticket", "-s", "task=-", input="Add the\nexport.\n")
+    result = oo(
+        "run",
+        "feat-10",
+        "--another",
+        "-p",
+        "work/ticket",
+        "-s",
+        "task=-",
+        input="Add the\nexport.\n",
+    )
     assert result.exit_code == 0
     [(_, _, name, label, asked, args)] = box.started
     assert (name, label) == ("oo-3", "Work a ticket")
@@ -1601,7 +1647,7 @@ def test_run_asks_a_prompt_from_the_library_with_its_blanks_filled_in(box, tmp_p
 
 def test_run_goes_by_a_prompts_title_too(box, tmp_path):
     library(tmp_path, "work/ticket", "---\ntitle: Work a ticket\n---\nDo {{task}}.")
-    assert oo("run", "feat-10", "-p", "work a ticket", "-s", "task=it").exit_code == 0
+    assert oo("run", "feat-10", "--another", "-p", "work a ticket", "-s", "task=it").exit_code == 0
     assert box.started[0][4] == "Do it."
 
 
@@ -1624,9 +1670,28 @@ def test_run_starts_nothing_it_cant_ask_properly(box, tmp_path, args, says):
     assert box.started == []
 
 
+def test_run_says_what_a_session_that_hasnt_begun_is_stopped_at(box):
+    box.begins = False
+    box.screens = {"oo-1": " Let's get started.\n Choose the text style that looks best"}
+    result = oo("run", "docs", "Tidy the docs.", "--json")
+    assert result.exit_code == 0
+    said = " ".join(result.output.split())
+    assert "Claude 1 hasn't begun on it. Claude Code there is at its first-run screens" in said
+    assert "That's for a person to answer, in the session itself" in said
+    started = json.loads(result.stdout)
+    assert (started["session"], started["state"], started["needs"]) == ("oo-1", None, "setup")
+
+
+def test_run_says_so_of_one_stopped_at_a_screen_it_doesnt_know_too(box):
+    box.begins = False
+    result = oo("run", "docs", "Tidy the docs.")
+    assert result.exit_code == 0 and result.stdout == "oo-1\n"
+    assert "It's at a screen of Claude Code's own." in " ".join(result.output.split())
+
+
 def test_run_says_so_when_claude_code_ends_as_soon_as_it_starts(box):
     box.starts = False
-    result = oo("run", "feat-10", "Fix the build.")
+    result = oo("run", "feat-10", "Fix the build.", "--another")
     assert result.exit_code == 1
     assert "Claude Code ended as soon as it started" in result.output
     assert result.stdout == ""

@@ -74,8 +74,9 @@ def environment(
     }
 
 
-def session(env: Env, kept: tmux.Kept) -> dict[str, Any]:
-    """A Claude Code session running in an environment, and what it's doing."""
+def session(env: Env, kept: tmux.Kept, needs: str = "") -> dict[str, Any]:
+    """A Claude Code session running in an environment, and what it's doing. `needs` is
+    what one that has yet to begin is stopped at, if that's known."""
     return {
         "environment": env.id,
         "branch": env.branch,
@@ -84,6 +85,9 @@ def session(env: Env, kept: tmux.Kept) -> dict[str, Any]:
         # idle is back at its prompt, working is in the middle of a turn, and waiting is
         # stopped at something only a person can answer. None is one with no hooks to say.
         "state": kept.state or None,
+        # What a person has to do in it before it begins anything: sign-in, setup, which is
+        # Claude Code's first-run screens, or trust, for whether the folder is trusted.
+        "needs": needs or None,
         "conversation": kept.session or None,
         "started": _when(kept.created),
     }

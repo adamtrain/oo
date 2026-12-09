@@ -152,7 +152,9 @@ NAMES
   oo me                 which environment and session you are
   oo ls --json          every environment: branch, name, phase, pull request, what's wrong
   oo sessions --json    every agent, where it is, and what it's doing: idle (at its
-                        prompt), working, or waiting (on something only a person can answer)
+                        prompt), working, or waiting (on something only a person can answer).
+                        One with no state yet and a "needs" of sign-in, setup or trust is
+                        stopped at a screen of Claude Code's own, before it has begun
 
 MESSAGES
   oo send fde-121 "…"                  to every agent in that environment
@@ -191,6 +193,8 @@ STARTING MORE WORK
   One agent to an environment, started with `oo run`. That's a real Claude Code session,
   which your person can open from their own machine to watch, interrupt or answer. Don't
   get work done elsewhere by running `claude -p`, or any other Claude nobody can see.
+  `oo run` won't start a second agent in an environment that has one: send that one the
+  work, or create another environment for it.
 
   oo new -b adam/fde-122 --name "FDE-122 exports" --oo --trust -t none
                                   create an environment on a new branch. It takes a few
@@ -208,8 +212,10 @@ STARTING MORE WORK
   Say who you are in the task you give an agent, and how to report back: `oo me` gives you
   both. For instance, end it with: "When you're done, or stuck, run:
   oo send <your environment> -s <your session> '…'".
-  Claude Code in a brand-new environment may want your person to sign in before it does
-  anything. If `oo sessions` shows your new agent with no state after a minute, ask them to.
+  Claude Code in a new environment may stop before it begins, to be signed in to, set up,
+  or told the folder is trusted. `oo run` says so when it does, and `oo sessions` shows
+  what the agent needs. Only your person can do that, in the session itself: tell them
+  which environment, and get on with what doesn't depend on it.
 
 GOOD TO KNOW
   What's meant for a person goes to stderr. stdout has only the answer: JSON, a session's

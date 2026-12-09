@@ -71,8 +71,11 @@ def test_a_session_says_what_its_doing_and_which_conversation_its_in():
         "session": "oo-2",
         "label": "Self-review",
         "state": "waiting",
+        "needs": None,
         "conversation": "abc-2",
         "started": "2026-12-08T09:00:00+00:00",
     }
     bare = report.session(env, Kept("oo-3", "Claude 3"))
     assert (bare["state"], bare["conversation"], bare["started"]) == (None, None, None)
+    # One that has yet to begin says what a person has to do in it first, where that's known.
+    assert report.session(env, Kept("oo-3", "Claude 3"), "sign-in")["needs"] == "sign-in"

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import difflib
 import json
 import os
@@ -1354,6 +1355,36 @@ DOING = {
     tmux.WAITING: "waiting on you",
     "": "no state",
 }
+# What a session that has yet to begin is called, by the screen of Claude Code's own that
+# it's stopped at, and what that takes: something only a person can do, in the session.
+NEEDS = {
+    tmux.SIGN_IN: "needs signing in",
+    tmux.SET_UP: "needs setting up",
+    tmux.TRUST: "asks about trust",
+}
+NEEDED = {
+    tmux.SIGN_IN: "Claude Code there isn't signed in, and is asking how to be.",
+    tmux.SET_UP: "Claude Code there is at its first-run screens: a theme, then signing in.",
+    tmux.TRUST: "Claude Code there is asking whether the folder is one to trust.",
+}
+FOR_A_PERSON = (
+    "That's for a person to answer, in the session itself: from oo ui, or over oo c. "
+    "If you're an agent, tell yours, and don't wait on this session."
+)
+
+
+def _doing(kept: tmux.Kept, needs: dict[str, str]) -> str:
+    """What a session is doing, as it's said to a person."""
+    return NEEDS.get(needs.get(kept.name, ""), DOING[kept.state])
+
+
+def _needs(env: Env, sessions: list[tmux.Kept]) -> dict[str, str]:
+    """What each of `sessions` that has yet to begin is stopped at, by its name. Not being
+    able to look is no reason to fail whatever wanted to know."""
+    try:
+        return tmux.stops(env.id, sessions)
+    except ssh.SshError:
+        return {}
 
 
 def _sessions_in(envs: list[Env]) -> dict[str, list[tmux.Kept]]:
@@ -1399,8 +1430,15 @@ def sessions_(branches: MaybeBranches = None, as_json: Json = False) -> None:
     envs = _load()
     targets = _find_all(envs, branches) if branches else [e for e in envs if e.running]
     found = _sessions_in([e for e in targets if e.running])
+    needs = {e.id: _needs(e, found.get(e.id, [])) for e in targets}
     if as_json:
-        _print_json([report.session(e, kept) for e in targets for kept in found.get(e.id, [])])
+        _print_json(
+            [
+                report.session(e, kept, needs[e.id].get(kept.name, ""))
+                for e in targets
+                for kept in found.get(e.id, [])
+            ]
+        )
         return
     prefix = branch_prefix()
     for env in targets:
@@ -1413,7 +1451,8 @@ def sessions_(branches: MaybeBranches = None, as_json: Json = False) -> None:
         for i, kept in enumerate(found.get(env.id, [])):
             if i == 0:
                 out.print(render.branch(env, prefix))
-            out.print(f"  {kept.name:<6} {DOING[kept.state]:<15} {kept.label}", markup=False)
+            doing = _doing(kept, needs[env.id])
+            out.print(f"  {kept.name:<6} {doing:<17} {kept.label}", markup=False)
 
 
 def _session_called(env: Env, query: str) -> tmux.Kept:
@@ -1566,6 +1605,13 @@ def run_(
             "--label", "-l", help="What to call the session in [bold]oo ui[/].", show_default=False
         ),
     ] = None,
+    another: Annotated[
+        bool,
+        typer.Option(
+            "--another",
+            help="Start it even though the environment already has a session, beside that one.",
+        ),
+    ] = False,
     as_json: Json = False,
 ) -> None:
     """Start a Claude Code session in an environment, and leave it running.
@@ -1578,8 +1624,13 @@ def run_(
     A prompt from your library is asked as [bold]oo ui[/] would ask it, on its model and at
     its effort. Its blanks for the environment, like its branch and its ticket, are filled
     in for you, and the rest are yours to fill in with [bold]--set[/].
+
+    An environment is for one session: one piece of work, that a person can follow. So one
+    that already has a session isn't given a second unless you say [bold]--another[/].
+    Send the one it has what you want done, with [bold]oo send[/].
     """
-    env = _find(_load(), branch)
+    envs = _load()
+    env = _find(envs, branch)
     asked, args, title = _asked(env, text, prompt, values)
     note = _start_if_stopped(env)
     _set_up_ssh(env)
@@ -1587,15 +1638,21 @@ def run_(
     try:
         with err.status(render.working(f"Starting Claude Code in {names}…")):
             left = store.load_left().get(env.id)
-            taken = {kept.name for kept in tmux.sessions(env.id)}
-            taken |= {kept.name for kept in left.sessions} if left else set()
-            name = tmux.next_name(taken)
-            called = (label or "").strip() or title or f"Claude {tmux.number(name)}"
-            now = tmux.start(env.id, env.checkout, name, called, asked, args)
+            there = tmux.sessions(env.id)
+            if there and not another:
+                now = None
+            else:
+                taken = {kept.name for kept in there}
+                taken |= {kept.name for kept in left.sessions} if left else set()
+                name = tmux.next_name(taken)
+                called = (label or "").strip() or title or f"Claude {tmux.number(name)}"
+                now = tmux.start(env.id, env.checkout, name, called, asked, args)
     except ssh.SshError as e:
         _fail(str(e), hint=e.hint)
     except KeyboardInterrupt:
         _cancelled()
+    if now is None:
+        _has_one_already(env, envs, there)
     started = next((kept for kept in now if kept.name == name), None)
     if started is None:
         _fail(
@@ -1603,10 +1660,58 @@ def run_(
             hint="Open a session there from [bold]oo ui[/] to see why: it may want /login.",
         )
     render.success(err, f"Started {started.label} in {names}", note or name)
+    started = _once_begun(env, started)
+    needs = "" if started.begun else _needs(env, [started]).get(name, "")
+    if not started.begun:
+        # Nobody's looking at it, so nobody would see why it's sitting there.
+        render.warning(
+            err,
+            f"{started.label} hasn't begun on it. "
+            + NEEDED.get(needs, "It's at a screen of Claude Code's own."),
+            detail=FOR_A_PERSON,
+        )
     if as_json:
-        _print_json(report.session(env, started))
+        _print_json(report.session(env, started, needs))
     else:
         print(name)
+
+
+# How long a session that's just been started is given to begin its conversation, in
+# seconds. It does within a few, unless Claude Code has stopped at a screen of its own first.
+BEGUN_WITHIN = 12
+
+
+def _once_begun(env: Env, started: tmux.Kept) -> tmux.Kept:
+    """A session that's just been started, as it is once it's begun its conversation, or
+    as it is when it's had long enough to and hasn't. One that can't be asked is taken to
+    have begun, and one that's gone is left as it was."""
+    try:
+        for _ in range(BEGUN_WITHIN):
+            if started.begun:
+                break
+            time.sleep(1)
+            now = next((k for k in tmux.sessions(env.id) if k.name == started.name), None)
+            if now is None:
+                break
+            started = now
+    except ssh.SshError:
+        return dataclasses.replace(started, state=started.state or tmux.IDLE)
+    return started
+
+
+def _has_one_already(env: Env, envs: list[Env], there: list[tmux.Kept]) -> NoReturn:
+    """Say that `env` has a session, so `oo run` hasn't started another, and what to do
+    in place of that: send the one it has the work, or ask for a second outright."""
+    names = render.names([env])
+    address = shlex.quote(agents.address(env, envs, branch_prefix()))
+    first = there[0]
+    more = f", and {len(there) - 1} more" if len(there) > 1 else ""
+    _fail(
+        f"{names} already has a session: {first.name} ({first.label}), {DOING[first.state]}{more}.",
+        detail="An environment is for one session, so that a person can follow its work.",
+        hint=f'Send it what you want done: [bold]oo send {address} -s {first.name} "…"[/]. '
+        "To start a second beside it all the same, add [bold]--another[/].",
+    )
 
 
 # What `oo tell` says when a session isn't back at its prompt, by the state it's in instead,
@@ -1757,7 +1862,8 @@ HOW = {
     tmux.TYPED_IN: "typed at its prompt",
     tmux.QUEUED: "queued: it'll have it within a step or two",
     tmux.BUSY: "not reached: it's in the middle of a turn, and its session predates oo's mail",
-    tmux.UNKNOWN: "not reached: oo can't tell what it's doing",
+    tmux.UNKNOWN: "not reached: it hasn't begun, or oo can't tell what it's doing. "
+    "`oo sessions` says which",
 }
 
 

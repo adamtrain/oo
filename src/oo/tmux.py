@@ -100,6 +100,18 @@ MAY = ("guide", "me", "ls", "sessions", "said", "inbox", "send")
 # middle of one and has no such hooks; or not left, as it has no hooks to say what it's
 # doing at all.
 TYPED_IN, QUEUED, BUSY = "typed", "queued", "busy"
+# What a session that has yet to begin can be stopped at: a screen of Claude Code's own that
+# comes before any conversation, and that only a person gets it past. Signing in, the
+# first-run screens that lead to signing in, and whether the folder is to be trusted. Each
+# goes by words its screen has, as Claude Code 2.1 shows it.
+SIGN_IN, SET_UP, TRUST = "sign-in", "setup", "trust"
+STOPS = (
+    (SIGN_IN, ("Select login method",)),
+    (SET_UP, ("Choose the text style",)),
+    (TRUST, ("a project you created or one you trust", "Do you trust the files")),
+)
+# What sets one session's screen apart from the next, where several are read at once.
+SCREEN = "\x1e"
 # What finds a conversation's ID in what Claude Code hands a hook, and in the file it keeps on
 # each of its running processes. Either way it's JSON, and the ID has nothing in it to escape.
 ID_IN_HOOK = r's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
@@ -181,6 +193,12 @@ class Kept:
     def cut(self) -> bool:
         """Whether ending it now would cut a turn short: it's at work, or waiting on you."""
         return self.state in (WORKING, WAITING)
+
+    @property
+    def begun(self) -> bool:
+        """Whether its hooks have said anything yet. They first do as its conversation
+        starts, so one oo started that hasn't begun is at a screen that comes before that."""
+        return bool(self.state)
 
 
 def _tmux(*commands: str) -> str:
@@ -579,6 +597,53 @@ def sessions(env_id: str, timeout: float = 30) -> list[Kept]:
         timeout=timeout,
     )
     return parse(said)
+
+
+def stopped_at(screen: str) -> str:
+    """Which of Claude Code's own screens `screen` is, of the ones a session can be stopped
+    at before it begins: SIGN_IN, SET_UP or TRUST. Nothing if it's none of them."""
+    words = " ".join(screen.split())
+    for stop, phrases in STOPS:
+        if any(phrase in words for phrase in phrases):
+            return stop
+    return ""
+
+
+def screens_script(names: Sequence[str]) -> str:
+    """The shell that prints what's on the screen of each session in `names`, each after a
+    line of SCREEN and its name. One that's gone has nothing on it."""
+    shows = "; ".join(
+        f"printf '{SCREEN}%s\\n' {shlex.quote(name)}; "
+        + _tmux(f"capture-pane -p -t {_pane(name)}")
+        + " 2>/dev/null"
+        for name in names
+    )
+    return f"bash -lc {shlex.quote(f'command -v tmux >/dev/null || exit 0; {shows}; true')}"
+
+
+def screens(env_id: str, names: Sequence[str], timeout: float = 30) -> dict[str, str]:
+    """What's on the screen of each of the sessions `names` in an environment, by name."""
+    if not names:
+        return {}
+    said = ssh.capture(
+        env_id,
+        screens_script(names),
+        failed="Couldn't look at the sessions in the environment.",
+        timeout=timeout,
+    )
+    found = {}
+    for part in said.split(SCREEN)[1:]:
+        name, _, screen = part.partition("\n")
+        found[name.strip()] = screen
+    return found
+
+
+def stops(env_id: str, sessions: Iterable[Kept], timeout: float = 30) -> dict[str, str]:
+    """What each session in `sessions` that has yet to begin is stopped at, by its name:
+    SIGN_IN, SET_UP or TRUST. One that's begun, or is at none of those, isn't in it."""
+    waiting = [kept.name for kept in sessions if not kept.begun]
+    found = {name: stopped_at(screen) for name, screen in screens(env_id, waiting, timeout).items()}
+    return {name: stop for name, stop in found.items() if stop}
 
 
 def telling_script(name: str, wait: int = 0, whatever: bool = False) -> str:

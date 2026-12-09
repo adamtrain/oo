@@ -399,6 +399,105 @@ def test_a_watch_is_one_ssh_connection_that_hears_when_its_gone_quiet(monkeypatc
     assert list(watch.listings()) == [] and len(started) == 1
 
 
+SIGN_IN_SCREEN = """\
+ Claude Code can be used with your Claude subscription or billed based on API usage through
+ your Console account.
+
+ Select login method:
+
+ > 1. Claude account with subscription · Individual, Team, or Enterprise
+   2. Anthropic Console account · API usage billing
+"""
+FIRST_RUN_SCREEN = """\
+ Let's get started.
+
+ Choose the text style that looks best with your terminal
+ To change this later, run /theme
+"""
+# As a narrow screen breaks it: in the middle of what it's known by.
+TRUST_SCREEN = """\
+ Accessing workspace:
+
+ /workspaces/widgets
+
+ Quick safety check: Is this a project you created or one
+ you trust? (Like your own code, a well-known open source project, or work from your team).
+"""
+
+
+@pytest.mark.parametrize(
+    ("screen", "stop"),
+    [
+        (SIGN_IN_SCREEN, tmux.SIGN_IN),
+        (FIRST_RUN_SCREEN, tmux.SET_UP),
+        (TRUST_SCREEN, tmux.TRUST),
+        ("> \n  ⏵⏵ auto mode on (shift+tab to cycle)\n", ""),
+        ("", ""),
+    ],
+)
+def test_a_screen_of_claude_codes_own_is_known_by_what_it_says(screen, stop):
+    assert tmux.stopped_at(screen) == stop
+
+
+def test_stops_looks_only_at_the_sessions_that_have_yet_to_begin(monkeypatch):
+    asked = []
+
+    def capture(env_id, command, **how):
+        asked.append((env_id, command))
+        return f"\x1eoo-2\n{SIGN_IN_SCREEN}\x1eoo-3\n> \n\x1eoo-4\n"
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    kept = [Kept("oo-1", "One", state="idle"), Kept("oo-2", "Two"), Kept("oo-3", "Three")]
+    # One at Claude Code's prompt with no state is one an earlier oo started: it's stopped
+    # at nothing.
+    assert tmux.stops("env-1", [*kept, Kept("oo-4", "Four")]) == {"oo-2": tmux.SIGN_IN}
+    assert asked == [("env-1", tmux.screens_script(["oo-2", "oo-3", "oo-4"]))]
+    # With every one of them begun, there's nothing to ask.
+    assert tmux.stops("env-1", kept[:1]) == {} and len(asked) == 1
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_the_real_tmux_shows_what_a_session_is_stopped_at(monkeypatch, tmp_path):
+    server = f"oo-test-{uuid.uuid4().hex[:8]}"
+    monkeypatch.setattr(tmux, "SERVER", server)
+    monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    # It asks how to sign in when it's asked to, and otherwise just sits at a prompt.
+    (bin_dir / "claude").write_text(
+        '#!/bin/sh\ncase "$*" in *"sign in"*) echo " Select login method:";; '
+        '*) echo "ready";; esac\nsleep 60\n'
+    )
+    (bin_dir / "claude").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+
+    def run(command: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, shell=True, capture_output=True, text=True, env=env, timeout=20
+        )
+
+    def capture(env_id, command, **how):
+        return run(command).stdout
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    try:
+        for name, asked in (("oo-1", "sign in"), ("oo-2", "work")):
+            started = tmux.attach(str(tmp_path), name, name, asked)
+            run(started.replace("new-session -A", "new-session -d"))
+        found: dict[str, str] = {}
+        for _ in range(50):  # the stand-ins take a moment to say their piece
+            found = tmux.screens("env-1", ["oo-1", "oo-2", "oo-9"])
+            if "Select login method" in found["oo-1"] and "ready" in found["oo-2"]:
+                break
+            time.sleep(0.1)
+        assert list(found) == ["oo-1", "oo-2", "oo-9"] and found["oo-9"].strip() == ""
+        kept = tmux.parse(run(tmux.listing_script()).stdout)
+        assert [k.begun for k in kept] == [False, False]
+        assert tmux.stops("env-1", kept) == {"oo-1": tmux.SIGN_IN}
+    finally:
+        run(f"tmux -L {server} kill-server")
+
+
 @pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
 def test_the_real_tmux_keeps_lists_and_ends_sessions(monkeypatch, tmp_path):
     """The shell oo sends, run here against a tmux server of its own, with a stand-in claude."""
