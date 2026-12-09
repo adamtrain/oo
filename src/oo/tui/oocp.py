@@ -160,6 +160,14 @@ class Heard:
         self.said: list[Said] = []
         self._told: set[tuple[str, str, str]] = set()
         self._wide: dict[str, Said] = {}
+        self._since = datetime.min.replace(tzinfo=UTC)  # what was sent before this is cleared
+
+    def clear(self, since: datetime) -> None:
+        """Forget the messages told of so far, and have any sent before `since` that a watch
+        tells of later stay forgotten with them."""
+        self.said.clear()
+        self._wide.clear()
+        self._since = since
 
     def take(self, env_id: str, where: str, mailed: tmux.Mailed) -> Said | None:
         """Take in a message a session in the environment at `where` was sent. Returns it if
@@ -171,6 +179,8 @@ class Heard:
             return None
         self._told.add(key)
         when = mailed.when or datetime.now(UTC)
+        if when < self._since:
+            return None
         if mailed.session == tmux.FOR_PERSON:
             said = Said(when, read.by, "you", read.body, for_you=True)
             insort(self.said, said, key=lambda each: each.when)
@@ -354,6 +364,13 @@ class Messages(Vertical):
         scroll.mount(MessageLine(said), before=following)
         if at_end:
             scroll.scroll_end(animate=False)
+
+    def clear(self) -> None:
+        """Take every message away, leaving what's shown while there are none."""
+        scroll = self.query_one("#said", VerticalScroll)
+        scroll.query(MessageLine).remove()
+        if not scroll.query("#none-yet"):
+            scroll.mount(Static(NONE_YET, id="none-yet", markup=False))
 
     @property
     def writing(self) -> bool:

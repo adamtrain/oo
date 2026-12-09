@@ -100,6 +100,7 @@ class DetailsScreen(Screen[None]):
         Binding("v", f"hand_on('{TICKET}')", show=False),
         Binding("b", "results", show=False),
         Binding("L", "log", show=False),
+        Binding("C", "clear", show=False),
         Binding("comma", "settings", show=False),
         Binding("S", "shut_down", show=False),
         Binding("q", "leave", show=False),
@@ -1155,6 +1156,9 @@ class DetailsScreen(Screen[None]):
 
     def action_log(self) -> None:
         self.fleet.action_log()
+
+    def action_clear(self) -> None:
+        self.fleet.action_clear()
 
     def action_settings(self) -> None:
         self.fleet.action_settings()

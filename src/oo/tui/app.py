@@ -171,6 +171,7 @@ class FleetScreen(Screen[None]):
         Binding("comma", "settings", show=False),
         Binding("question_mark", "help", show=False),
         Binding("L", "log", show=False),
+        Binding("C", "clear", show=False),
         Binding("m", "write", show=False),
         Binding("M", "messages", show=False),
         Binding("r", "reload", show=False),
@@ -1831,6 +1832,14 @@ class FleetScreen(Screen[None]):
 
     def action_log(self) -> None:
         self.app.push_screen(LogScreen(self.history))
+
+    def action_clear(self) -> None:
+        """Empty the log and the messages under the list. A message sent before now that's
+        only heard of later stays out of both."""
+        self.history.clear()
+        self.heard.clear(datetime.now(UTC) - RECENT)
+        self.query_one(Messages).clear()
+        self.toast("Cleared the log and the messages.")
 
     def toast(self, message: str, severity: SeverityLevel = "information", title: str = "") -> None:
         self.app.notify(message, title=title, severity=severity, markup=False)

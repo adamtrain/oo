@@ -4507,3 +4507,24 @@ def test_messages_sent_while_oo_is_open_are_in_the_log_and_open_on_a_click(world
         assert pilot.app.screen is fleet(pilot)
 
     drive(scenario)
+
+
+def test_c_clears_the_log_and_the_messages_and_what_was_sent_before_stays_out(world):
+    async def scenario(pilot: Pilot) -> None:
+        panel = fleet(pilot).query_one(Messages)
+        before = datetime.now(UTC) - timedelta(hours=1)
+        sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, "Checks are red."))
+        await until(pilot, lambda: "Checks are red." in logged(pilot), "the message")
+
+        await pilot.press("C")
+        await pilot.pause()
+        assert fleet(pilot).history == [] and lines_of(pilot) == []
+        assert str(panel.query_one("#none-yet").render()) == "No messages yet."
+        # One sent before it was cleared, only heard of now, stays out; a new one comes in.
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "From before."), before)
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Checks are green."))
+        await until(pilot, lambda: "Checks are green." in logged(pilot), "the new message")
+        assert [line.said.body for line in lines_of(pilot)] == ["Checks are green."]
+        assert not panel.query("#none-yet") and "From before." not in logged(pilot)
+
+    drive(scenario)
