@@ -58,10 +58,10 @@ def test_a_message_says_who_its_from_who_else_got_it_and_how_to_answer():
         "The API changed.\n\n"
         "[To answer: oo send 'FDE-120 planning' -s oo-1 \"…\"   `oo guide` explains oo.]"
     )
-    # One from outside any environment has nobody to answer.
+    # One from outside any environment is the person's, and is answered to them.
     outside = agents.envelope(None, "you", "Hello.")
     assert outside.startswith("[oo message] From: oo on your person's own machine")
-    assert "It can't be answered with oo." in outside
+    assert outside.endswith('[To answer: oo send --person "…"   `oo guide` explains oo.]')
     # A branch needs no quotes to be one word of a command.
     assert agents.Sender("feat-10", "oo-2").answer == 'oo send feat-10 -s oo-2 "…"'
 
@@ -81,6 +81,9 @@ def test_a_message_can_be_taken_back_apart_into_who_its_from_who_its_to_and_what
     read = agents.read(agents.envelope(None, agents.EVERYONE, "Stop for the day."))
     assert (read.sender, read.by, read.to) == ("", "you", "every agent in every environment")
     assert read.body == "Stop for the day."
+    # One a session wrote to its person.
+    read = agents.read(agents.envelope(agents.Sender("feat-10", "oo-2"), agents.TO_PERSON, "Hi."))
+    assert (read.by, read.to, read.body) == ("feat-10 oo-2", "your person", "Hi.")
     # What isn't a message isn't read as one.
     assert agents.read("Hello.") is None and agents.read("[oo message] From: nobody") is None
 
@@ -105,3 +108,15 @@ def test_an_inbox_is_what_a_session_has_had_and_then_whats_waiting_which_it_then
     assert [(m.text, m.waiting) for m in again] == [("waiting", False)]
     assert [path.name for path in (box / "new").iterdir()] == [".20261209T090001-3-3"]
     assert agents.inbox("oo-9", home=tmp_path) == []
+
+
+def test_a_message_for_the_person_is_left_whole_beside_the_environments_other_mail(tmp_path):
+    left = agents.leave_for_person("Done: the migration is in.", home=tmp_path)
+    assert left.parent == tmp_path / ".oo" / "mail" / "person" / "seen"
+    assert left.suffix == ".msg" and left.read_text() == "Done: the migration is in."
+    assert [path.name for path in left.parent.iterdir()] == [left.name]  # nothing half-written
+    # Its name says when, as a session's mail does, so a watch tells of it in its turn.
+    told = tmux.mailed(f"MAIL|person|{left.stem}|RG9uZS4=")
+    assert told == tmux.Mailed("person", left.stem, "Done.") and told.when is not None
+    # And another, in the same second, is another.
+    assert agents.leave_for_person("Again.", home=tmp_path) != left

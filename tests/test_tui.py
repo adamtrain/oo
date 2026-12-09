@@ -4452,6 +4452,34 @@ def test_a_message_nobody_can_be_given_says_so(world, agents_at_work):
     drive(scenario)
 
 
+def test_what_a_session_writes_to_you_shows_as_to_you_and_comes_up_as_a_notification(world):
+    async def scenario(pilot: Pilot) -> None:
+        def told() -> list[tuple[str, str]]:
+            return [(n.title, n.message) for n in pilot.app._notifications]
+
+        # One from before oo opened is among the messages, and nothing comes up about it.
+        earlier = datetime.now(UTC) - timedelta(hours=1)
+        was = from_agent(agents.TO_PERSON, "Started on the exports.", "idle", "oo-2", "Notes")
+        sent(world, "2222-idle", tmux.FOR_PERSON, was, earlier)
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        assert told() == [] and "Started on" not in logged(pilot)
+
+        answer = from_agent(agents.TO_PERSON, "I'm well.\nThe build is green.")
+        sent(world, "1111-busy", tmux.FOR_PERSON, answer)
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "the answer")
+        await pilot.pause()
+        line = lines_of(pilot)[1]
+        assert line.said.for_you and line.said.reached == []
+        assert reads(line).endswith("busy oo-1 → you  I'm well. The build is green.")
+        assert told() == [("busy oo-1 to you", "I'm well. The build is green.")]
+        assert "✉ busy oo-1 → you: I'm well. The build is green." in logged(pilot)
+        # The same words again are another message, not the first one's copy.
+        sent(world, "1111-busy", tmux.FOR_PERSON, answer)
+        await until(pilot, lambda: len(lines_of(pilot)) == 3, "it again")
+
+    drive(scenario)
+
+
 def test_messages_sent_while_oo_is_open_are_in_the_log_and_open_on_a_click(world):
     long = "Checks are red on the exports branch. " * 10 + "\n\nLast line."
 

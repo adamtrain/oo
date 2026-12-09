@@ -2352,21 +2352,29 @@ def send(
     everyone: Annotated[
         bool, typer.Option("--all", "-a", help="Every session in every environment.")
     ] = False,
+    person: Annotated[
+        bool,
+        typer.Option(
+            "--person",
+            help="From a session in an environment, the person it works for: it shows "
+            "among the messages in their [bold]oo ui[/].",
+        ),
+    ] = False,
     as_json: Json = False,
 ) -> None:
     """Send a message to the Claude Code sessions in an environment, on a branch, in a
-    group, or everywhere.
+    group, or everywhere, or from one of them to you.
 
     Each gets it with who it's from and how to answer. One at its prompt gets it as its
     next prompt. One in the middle of a turn gets it after its next tool call, or as its
     turn ends, without being interrupted. The session that sends it isn't sent it.
     [bold]oo guide[/] says what's expected of whoever gets one.
     """
-    ways = sum((everyone, branch is not None, group is not None))
+    ways = sum((everyone, branch is not None, group is not None, person))
     wide = ways > 0
     if wide and (len(words) != 1 or session or ways > 1):
         _fail(
-            "--branch, --group and --all each take just the message, and not each other.",
+            "--branch, --group, --all and --person each take just the message, and not each other.",
             hint='Like [bold]oo send --all "main is broken"[/].',
         )
     if not wide and len(words) != 2:
@@ -2387,6 +2395,17 @@ def send(
     prefix = branch_prefix()
     sender, mine = _me(envs), agents.here(envs)
     only = ""
+    if person:
+        if sender is None:
+            _fail(
+                "--person is how a session in an environment writes to you, and this isn't one.",
+                hint="[bold]oo send[/] with an environment, or [bold]--all[/], writes to them.",
+            )
+        agents.leave_for_person(agents.envelope(sender, agents.TO_PERSON, said))
+        render.success(err, "Left for your person", "it shows in oo ui on their machine")
+        if as_json:
+            _print_json([{"to": "person", "delivery": "left"}])
+        return
     if everyone:
         targets, to = envs, agents.EVERYONE
     elif branch is not None:

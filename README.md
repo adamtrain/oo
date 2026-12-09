@@ -251,7 +251,8 @@ from, who it's to, and how it starts:
 
 Click a message to read all of it, and again to fold it away. The wheel scrolls. A message
 that went to several agents shows once, to "everyone", a branch, a group or an environment,
-and says who was given it when it's open. One you sent is from "you".
+and says who was given it when it's open. One you sent is from "you", and one a session
+wrote you with `oo send --person` is to "you", and comes up as a notification too.
 
 The line under them is where you write one, as in a chat. `m` puts you on it, or a click
 does. What's in the angle brackets is who it's going to, `<all>` to begin with: every
@@ -1150,6 +1151,7 @@ oo send fde-121 "The export API is v2 now"        # every session in that enviro
 oo send fde-121 -s oo-2 "Is the migration in?"    # one session in it
 oo send --branch adam/fde-121 "Rebase, please"    # every session in every environment on a branch
 oo send --all "main is broken, don't rebase yet"  # every session, everywhere
+oo send --person "The migration is in"            # from a session, to you
 oo send fde-121 -                      # …with the message read from stdin
 oo inbox                               # the messages this session has been sent
 ```
@@ -1205,9 +1207,16 @@ within a step or two, without interrupting it. Several that are waiting are hand
 together, oldest first. Claude Code takes about 10,000 characters from a hook at a time, so
 when more than that is waiting, the rest follow at the next tool call, and none is lost.
 `oo send` says which happened for each session, and with `--json` prints it. The session that sends is never sent its own message.
-A message can be 8,000 characters. One sent from your machine says so, and can't be
-answered. A session that an oo from before any of this started has no such hooks, so it's
-only reached at its prompt.
+A message can be 8,000 characters. A session that an oo from before any of this started
+has no such hooks, so it's only reached at its prompt.
+
+One sent from your machine, with `oo send` or from [`oo ui`](#messages-under-the-list),
+says it's from you, and a session answers it with **`oo send --person "…"`**. That's how
+a session tells you anything without your opening it. It goes nowhere: it's left in the
+session's own environment, under `~/.oo/mail/person`, where the `oo ui` on your machine
+finds it over the connection it keeps there. It shows among the messages as to "you", and
+comes up as a notification if `oo ui` was open when it was sent. With `oo ui` closed, it's
+there the next time you open it.
 
 **`oo me`** prints the environment and session it's run in, which is what a session tells
 another to answer it by. **`oo inbox`** prints the messages a session has had, and hands it

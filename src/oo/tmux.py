@@ -80,6 +80,9 @@ HOOK_TIMEOUT = 5
 # in a folder of its name: `new` for the ones its hooks have yet to hand its Claude, and
 # `seen` for the ones it's had.
 MAIL = ".oo/mail"
+# The folder there, beside the sessions' own, for what a session writes to you. Nothing in
+# the environment reads it: a watch tells whoever is looking of what's left in it.
+FOR_PERSON = "person"
 # Set on a session whose hooks hand it its mail, so that whoever writes to it knows a
 # message left for it in the middle of a turn will reach it.
 MAILED = "@oo_mail"
@@ -473,7 +476,7 @@ def parse(output: str) -> list[Kept]:
 class Mailed:
     """A message a session in an environment was sent, as a watch on it tells of it."""
 
-    session: str  # the name of the session it was for
+    session: str  # the name of the session it was for, or FOR_PERSON if it was for you
     id: str  # the message's own name there, which starts with when it was sent
     text: str  # all of it, as the session reads it
 
@@ -491,7 +494,8 @@ def mailed(line: str) -> Mailed | None:
     kind, _, rest = line.partition(DIVIDER)
     session, _, rest = rest.partition(DIVIDER)
     name, _, packed = rest.partition(DIVIDER)
-    if kind != MAIL_LINE or not session.startswith(PREFIX) or not name:
+    known = session == FOR_PERSON or session.startswith(PREFIX)
+    if kind != MAIL_LINE or not known or not name:
         return None
     try:
         text = base64.b64decode(packed, validate=True).decode(errors="replace")

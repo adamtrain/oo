@@ -110,6 +110,7 @@ class Said:
     body: str
     # Every agent known to have been given it, by its environment and its session.
     reached: list[str] = field(default_factory=list)
+    for_you: bool = False  # a session wrote it to you
 
     def _stamp(self, now: datetime | None = None) -> str:
         when, now = self.when.astimezone(), (now or datetime.now(UTC)).astimezone()
@@ -170,6 +171,11 @@ class Heard:
             return None
         self._told.add(key)
         when = mailed.when or datetime.now(UTC)
+        if mailed.session == tmux.FOR_PERSON:
+            said = Said(when, read.by, "you", read.body, for_you=True)
+            insort(self.said, said, key=lambda each: each.when)
+            del self.said[:-KEPT]
+            return said if said in self.said else None
         who = f"{where} {mailed.session}"
         wide = read.to != agents.YOU
         same = self._wide.get(mailed.text) if wide else None

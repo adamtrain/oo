@@ -78,6 +78,8 @@ HISTORY = 2000
 # How long before oo opened a message can have been sent and still count as sent while it
 # was open, for the clocks of two machines never quite agree.
 RECENT = timedelta(seconds=30)
+# How much of what a session writes to you comes up as a notification, in characters.
+TOLD = 240
 # Seconds between the keeper's own looks at whether bk needs signing in anywhere, and how old
 # the list on screen can get before it asks Ona what's running for itself.
 KEEP_EVERY = REFRESH
@@ -395,6 +397,8 @@ class FleetScreen(Screen[None]):
         if said.when >= self._opened - RECENT:
             self.history.append(said)
             del self.history[:-HISTORY]
+            if said.for_you:
+                self.toast(" ".join(said.body.split())[:TOLD], title=f"{said.by} to you")
 
     def action_messages(self) -> None:
         """Put the messages under the list away, or bring them back. It's remembered."""

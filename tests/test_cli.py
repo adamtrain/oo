@@ -1439,19 +1439,46 @@ def test_a_session_that_sends_says_who_it_is_and_isnt_sent_its_own_message(box, 
     assert "oo-1" not in result.stderr and "oo-2" in result.stderr
 
 
+def test_a_session_writes_to_its_person_with_person_and_its_left_for_their_oo_ui(
+    box, monkeypatch, tmp_path
+):
+    monkeypatch.setenv("ONA_ID", "11111111-aaaa")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setattr(agents, "session_here", lambda: ("oo-1", "Claude 1"))
+    result = oo("send", "--person", "I'm well. The build is green.", "--json")
+    assert result.exit_code == 0, result.output
+    assert json.loads(result.stdout) == [{"to": "person", "delivery": "left"}]
+    assert "Left for your person" in result.stderr
+    # Nothing is sent anywhere: it's left in this environment, where their oo ui looks.
+    assert box.posted == []
+    [left] = (tmp_path / ".oo" / "mail" / "person" / "seen").iterdir()
+    assert left.read_text() == (
+        "[oo message] From: feat-10, session oo-1 (Claude 1). To: your person.\n\n"
+        "I'm well. The build is green.\n\n"
+        '[To answer: oo send feat-10 -s oo-1 "…"   `oo guide` explains oo.]'
+    )
+
+
+def test_person_is_for_a_session_in_an_environment_and_nobody_else(box, monkeypatch, tmp_path):
+    monkeypatch.delenv("ONA_ID", raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    result = oo("send", "--person", "Hello.")
+    assert result.exit_code == 1
+    assert "--person is how a session in an environment writes to you" in result.output
+    assert not (tmp_path / ".oo").exists()
+
+
+TAKES_JUST_THE_MESSAGE = "--branch, --group, --all and --person each take just the message"
+
+
 @pytest.mark.parametrize(
     ("args", "says"),
     [
         (["feat-10"], "Say who it's for, and then the message."),
-        (["--all", "feat-10", "Hello."], "--branch, --group and --all each take just the message"),
-        (
-            ["--all", "-s", "oo-1", "Hello."],
-            "--branch, --group and --all each take just the message",
-        ),
-        (
-            ["--all", "--branch", "main", "Hello."],
-            "--branch, --group and --all each take just the message",
-        ),
+        (["--all", "feat-10", "Hello."], TAKES_JUST_THE_MESSAGE),
+        (["--all", "-s", "oo-1", "Hello."], TAKES_JUST_THE_MESSAGE),
+        (["--all", "--branch", "main", "Hello."], TAKES_JUST_THE_MESSAGE),
+        (["--all", "--person", "Hello."], TAKES_JUST_THE_MESSAGE),
         (["feat-10", "  "], "There's nothing to send."),
         (["feat-10", "x" * 8001], "That's 8,001 characters, and a message can be 8,000."),
         (["docs", "Hello."], "Nothing it's for is running"),
