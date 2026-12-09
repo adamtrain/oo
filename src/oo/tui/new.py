@@ -17,7 +17,7 @@ from textual.screen import ModalScreen
 from textual.widgets import Button, Checkbox, Input, Label, Select, Static
 
 from .. import ona
-from ..cli import GH_HOSTS_VAR, MAX_NAME, PESTERCHUM_VAR, safe_branch
+from ..cli import GH_HOSTS_VAR, MAX_NAME, PESTERCHUM_VAR, TRUST_VAR, safe_branch
 from ..envs import Env, branch_prefix
 from ..ona import OnaError
 from ..projects import (
@@ -91,6 +91,12 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                 "Install pesterchum in it",
                 value=ops.flag_set(PESTERCHUM_VAR),
                 id="pesterchum",
+                compact=True,
+            )
+            yield Checkbox(
+                "Have Claude Code trust the repo in it",
+                value=ops.flag_set(TRUST_VAR),
+                id="trust",
                 compact=True,
             )
             yield Static("", id="problem")
@@ -183,6 +189,7 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                 branch=branch,
                 gh_hosts=self.query_one("#gh-hosts", Checkbox).value,
                 pesterchum=self.query_one("#pesterchum", Checkbox).value,
+                trust=self.query_one("#trust", Checkbox).value,
                 group=next((str(s.value) for s in self.query("#group").results(Select)), ""),
             )
         )

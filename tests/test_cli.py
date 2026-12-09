@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import os
+import subprocess
 
 import pytest
 from conftest import raw_env
@@ -34,6 +36,7 @@ CREATE = ("environment", "create", "p-1", "--class-id", "c-fr")
 PULL = in_the_new_one("git pull origin main", "600")
 CHECK_OUT = in_the_new_one(cli.check_out_script("pr-123-branch"), "600")
 INSTALL = in_the_new_one("cd && uv tool install git+https://github.com/adamtrain/pesterchum", "600")
+TRUST = in_the_new_one(cli.TRUST, "120")
 CONNECT = ("environment", "ssh", "99999999-new")
 
 
@@ -906,6 +909,55 @@ def test_new_installs_pesterchum_even_when_the_pull_fails(calls, monkeypatch):
     result = oo("new", "--pesterchum")
     assert "✓ Installed pesterchum" in result.output
     assert calls == [CREATE, PULL, INSTALL, CONNECT]
+
+
+def test_new_leaves_whether_claude_code_trusts_the_repo_to_you_unless_asked(calls):
+    result = oo("new")
+    assert "trust" not in result.output
+    assert calls == [CREATE, PULL, CONNECT]
+
+
+def test_new_has_claude_code_trust_the_repo_before_checking_out_a_branch(calls):
+    result = oo("new", "--pesterchum", "--trust", "-b", "pr-123-branch")
+    assert "✓ Had Claude Code trust the repo" in result.output
+    assert calls == [CREATE, PULL, INSTALL, TRUST, CHECK_OUT, CONNECT]
+
+
+def test_new_has_claude_code_trust_the_repo_every_time_once_the_variable_is_set(calls, monkeypatch):
+    monkeypatch.setenv("OO_TRUST", "1")
+    oo("new")
+    assert calls == [CREATE, PULL, TRUST, CONNECT]
+
+
+def test_new_can_leave_it_to_you_for_once(calls, monkeypatch):
+    monkeypatch.setenv("OO_TRUST", "1")
+    oo("new", "--no-trust")
+    assert calls == [CREATE, PULL, CONNECT]
+
+
+def test_new_connects_anyway_when_claude_code_cant_be_had_to_trust_the_repo(calls, monkeypatch):
+    failing(calls, monkeypatch, cli.TRUST, "sh: 1: jq: not found")
+    result = oo("new", "--trust")
+    assert isinstance(result.exception, Called)
+    assert "Couldn't have Claude Code trust the repo in the environment" in result.output
+    assert "jq: not found" in result.output
+    assert "Had Claude Code trust" not in result.output
+    assert calls == [CREATE, PULL, TRUST, CONNECT]
+
+
+def test_what_has_claude_code_trust_a_repo_is_its_own_note_of_it_and_nothing_else(tmp_path):
+    home, repo = tmp_path / "home", tmp_path / "repo"
+    home.mkdir()
+    repo.mkdir()
+    (home / ".claude.json").write_text('{"userID": "u", "projects": {"/other": {"a": 1}}}')
+    for _ in range(2):
+        subprocess.run(
+            ["sh", "-c", cli.TRUST], cwd=repo, env={**os.environ, "HOME": str(home)}, check=True
+        )
+    assert json.loads((home / ".claude.json").read_text()) == {
+        "userID": "u",
+        "projects": {"/other": {"a": 1}, str(repo.resolve()): {"hasTrustDialogAccepted": True}},
+    }
 
 
 def test_new_installs_pesterchum_before_checking_out_a_branch(calls):

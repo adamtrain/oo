@@ -50,6 +50,7 @@ GH_HOSTS_VAR = "OO_GH_HOSTS"
 GH_HOSTS = ".config/gh/hosts.yml"  # where the GitHub CLI keeps its logins, under home
 BK_TOKEN_VAR = "OO_BK_TOKEN"
 PESTERCHUM_VAR = "OO_PESTERCHUM"
+TRUST_VAR = "OO_TRUST"
 
 
 def _fail(message: str, *, detail: str | None = None, hint: str | None = None) -> NoReturn:
@@ -871,6 +872,15 @@ def new(
             help="Install pesterchum in it with [bold]uv tool install[/], once it's set up.",
         ),
     ] = False,
+    trust: Annotated[
+        bool,
+        typer.Option(
+            "--trust/--no-trust",
+            envvar=TRUST_VAR,
+            help="Have Claude Code in it trust the repo, as you'd tell its first session there, "
+            "so that sessions start without asking.",
+        ),
+    ] = False,
     group: Annotated[
         str | None,
         typer.Option(
@@ -955,6 +965,8 @@ def new(
     on_latest = _pull(created)
     if pesterchum:
         _install_pesterchum(created)
+    if trust:
+        _trust(created)
     if branch and on_latest:
         _check_out(created, branch)
     elif branch:
@@ -1075,6 +1087,33 @@ def _install_pesterchum(env: Env) -> None:
     )
     if done:
         render.success(err, "Installed pesterchum", f"in {render.duration(done[0])}")
+
+
+# The shell that has Claude Code take the repo it's run in for a folder you trust, which is
+# what its first session there stops to ask, and nobody's looking at a session oo starts.
+# It's Claude Code's own note of your answer, in its own file, under the repo's folder.
+TRUST = """set -e
+f="$HOME/.claude.json"
+[ -s "$f" ] || echo "{}" > "$f"
+tmp=$(mktemp)
+jq --arg at "$(pwd -P)" '.projects[$at].hasTrustDialogAccepted = true' "$f" > "$tmp"
+cat "$tmp" > "$f"
+rm -f "$tmp"
+"""
+TRUST_TIMEOUT = 120
+
+
+def _trust(env: Env) -> None:
+    """Have Claude Code in `env` trust its repo, and carry on. Only warns if it can't."""
+    done = _run_in(
+        env,
+        "Having Claude Code trust the repo…",
+        TRUST,
+        timeout=TRUST_TIMEOUT,
+        failed="Couldn't have Claude Code trust the repo in the environment.",
+    )
+    if done:
+        render.success(err, "Had Claude Code trust the repo")
 
 
 # What the checkout prints when it had to start the branch, for want of one on GitHub.

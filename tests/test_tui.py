@@ -2579,6 +2579,7 @@ def test_the_form_starts_with_what_oo_new_would_pick(world, monkeypatch):
         assert form.query_one("#class", Select).value == "c-fr"
         assert form.query_one("#pesterchum", Checkbox).value is True
         assert form.query_one("#gh-hosts", Checkbox).value is False
+        assert form.query_one("#trust", Checkbox).value is False
         assert pilot.app.focused is form.query_one("#name", Input)
         # Another project offers its own classes.
         form.query_one("#project", Select).value = "p-2"
@@ -2866,6 +2867,13 @@ def test_create_leaves_the_branch_alone_when_the_pull_fails(world):
         "ok: Installed pesterchum",
         "warn: Left it on the default branch rather than checking out sam/fde-9.",
     ]
+
+
+def test_create_has_claude_code_trust_the_repo_when_asked(world):
+    say = Lines()
+    ops.create(ops.NewRequest(project=WIDGETS, trust=True), say)
+    assert [call[-1] for call in world.calls[1:]] == [cli.PULL, cli.TRUST]
+    assert say.said[-1] == "ok: Had Claude Code trust the repo"
 
 
 def test_create_says_when_it_started_the_branch_itself(world, monkeypatch):

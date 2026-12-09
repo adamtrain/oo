@@ -24,6 +24,8 @@ from ..cli import (
     NEW_BRANCH,
     PULL,
     PULL_TIMEOUT,
+    TRUST,
+    TRUST_TIMEOUT,
     check_out_script,
 )
 from ..envs import Env, branch_prefix, sort_envs
@@ -213,6 +215,7 @@ class NewRequest:
     branch: str = ""
     gh_hosts: bool = False
     pesterchum: bool = False
+    trust: bool = False  # have Claude Code there trust the repo, so sessions start unasked
     group: str = ""  # the group of yours it goes in, if any. Ona hears nothing of it.
 
 
@@ -291,6 +294,17 @@ def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = 
         )
         if installed:
             say.ok("Installed pesterchum", f"in {render.duration(installed[0])}")
+    if request.trust:
+        trusted = _exec(
+            created,
+            say,
+            "Having Claude Code trust the repo…",
+            TRUST,
+            timeout=TRUST_TIMEOUT,
+            failed="Couldn't have Claude Code trust the repo in the environment.",
+        )
+        if trusted:
+            say.ok("Had Claude Code trust the repo")
     # A new branch starts from wherever the environment is, so it waits on the pull.
     if request.branch and pulled:
         switched = _exec(
