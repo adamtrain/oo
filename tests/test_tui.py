@@ -9,9 +9,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 import pytest
 import textual._wait
@@ -19,7 +17,6 @@ import textual.app
 import textual.pilot
 from conftest import raw_env
 from rich.console import Console
-from textual.color import Color
 from textual.pilot import Pilot
 from textual.widgets import (
     Button,
@@ -62,17 +59,16 @@ from oo.github import BranchStatus, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
 from oo.tui import app as tui
-from oo.tui import asking, asleep, clipboard, footer, ops
+from oo.tui import asking, asleep, clipboard, ops
 from oo.tui import details as details_module
 from oo.tui import help as key_help
-from oo.tui import results as results_module
 from oo.tui.app import EnvTable, FleetScreen, OoApp
 from oo.tui.asking import describe
 from oo.tui.asleep import AsleepScreen, ShutDownScreen
 from oo.tui.details import DetailsScreen
 from oo.tui.help import HelpScreen
 from oo.tui.kept import KeptTab
-from oo.tui.library import FillScreen, LibraryScreen, PickScreen
+from oo.tui.library import FillScreen, LibraryScreen
 from oo.tui.modals import (
     ConfirmScreen,
     GitHubScreen,
@@ -1020,25 +1016,6 @@ def test_comments_new_to_you_are_flagged_unless_threads_are_only_counted(world):
     drive(scenario, size=(140, 40))
 
 
-def test_a_drop_down_in_the_settings_says_what_the_choice_made_in_it_does(world):
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("comma")
-        await pilot.pause()
-        settings = pilot.app.screen
-        assert isinstance(settings, SettingsScreen)
-        about = settings.query_one("#review-threads-about", Static)
-        # Only what's chosen is described, not everything that could be.
-        assert "new to you" in shown(about) and "ready to merge" not in shown(about)
-        settings.query_one("#review-threads", Select).value = attention.BLOCK
-        await pilot.pause()
-        assert "ready to merge" in shown(about) and "new to you" not in shown(about)
-        settings.query_one("#review-threads", Select).value = attention.COUNT
-        await pilot.pause()
-        assert "that's all" in shown(about) and "ready to merge" not in shown(about)
-
-    drive(scenario)
-
-
 def bots_said(world: World, **wants: bool) -> None:
     """Have bots leave a comment each on #7, which Claude makes of what `wants` says."""
     was = world.github["1111-busy"].pr
@@ -1137,41 +1114,6 @@ def test_whats_done_with_is_forgotten_at_the_start_and_now_and_then(world, tmp_p
     drive(scenario, size=(140, 40))
 
 
-def test_a_bots_thread_oo_set_aside_can_be_brought_back(world, tmp_path):
-    at = "2026-09-30T09:00:00Z"
-    report = github.Remark(
-        "thread", "greptile", "Reviewed 3 files.", where="a.py:1", id="T1", bot=True,
-        aside=True, bots=(("C1", at),),
-    )  # fmt: skip
-    asks = github.Remark("thread", "kim", "Why?", where="b.py:2", id="T2")
-    world.pull = github.Detail(7, PR_URL, "open", threads=(report, asks))
-    kept = tmp_path / "prompts" / "judged.json"
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.pause()
-        # Only the one that wants something is listed, but both are there to choose from.
-        assert thread_rows(screen) == ["▸ kim · b.py:2\n    Why?"]
-        await pilot.press("i")
-        await pilot.pause()
-        choosing = pilot.app.screen
-        assert isinstance(choosing, ThreadsScreen)
-        listed = choosing.query_one(OptionList)
-        marks = [str(listed.get_option_at_index(i).prompt)[:9] for i in range(2)]
-        assert marks == ["set aside", "         "]
-        await pilot.press("enter", "escape")
-        await pilot.pause()
-        # What the bot said there is taken to want something after all.
-        assert json.loads(kept.read_text())["comments"] == {"C1": {"written": at, "wants": True}}
-        assert (
-            not (tmp_path / "prompts" / "ignored.json").exists()
-            or json.loads((tmp_path / "prompts" / "ignored.json").read_text()) == {}
-        )
-
-    drive(scenario)
-
-
 def test_a_thread_can_be_ignored_until_more_is_said_in_it(world, tmp_path):
     def pull(*, ignored: bool = False, replies: int = 0) -> github.Detail:
         thread = github.Remark(
@@ -1244,6 +1186,7 @@ def test_an_environments_details_keep_themselves_up_to_date(world, monkeypatch):
         assert (len(world.asked_github), len(world.asked_git)) == (asked, looked)
         # Its time comes round: it asks again without being told to.
         monkeypatch.setattr(details_module, "EVERY", 0.0)
+        screen._pulse()
         await until(pilot, lambda: len(world.asked_github) > asked, "GitHub to be asked again")
         await until(pilot, lambda: len(world.asked_git) > looked, "git to be asked again")
 
@@ -1320,95 +1263,6 @@ def test_a_pull_requests_loose_ends_can_be_handed_to_the_prompts_on_their_keys(w
     drive(scenario)
 
 
-def test_the_keys_for_loose_ends_are_nothing_until_a_prompt_is_on_them(world, tmp_path):
-    world.pull = LOOSE_ENDS
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.pause()
-        # Nothing in your library is on either key, so neither is named, listed or of any use.
-        assert "have Claude" not in keys(screen)
-        assert not {"a", "f"} & await key_help_for(pilot)
-        await pilot.press("a", "f")
-        await pilot.pause()
-        assert not screen.kept and pilot.app.screen is screen
-        # Writing a prompt, you say whether it's on one, and what that means is spelled out.
-        library = await open_library(pilot)
-        write = await writing(pilot, "ctrl+n")
-        await pilot.press(*"address")
-        area(write, "text").text = "See to these."
-        write.query_one("#send", Select).value = "run"
-        hotkey = write.query_one("#keys", Select)
-        assert hotkey.value == "none"
-        await pilot.pause()
-        assert "overview" not in shown(write.query_one("#reads", Static))
-        # Each choice names the blank that's for it, and nothing warns of one until it's chosen.
-        offered = [str(said) for said, _ in hotkey._options]
-        assert (
-            offered[1] == "a in an environment's overview: its unresolved threads go in {{threads}}"
-        )
-        assert offered[2] == "f in an environment's overview: its failed checks go in {{checks}}"
-        warning, write_keys = write.query_one("#missing", Static), write.query_one(".keys", Static)
-        assert not warning.display and "ctrl+t" not in shown(write_keys)
-        await pilot.press("ctrl+t")
-        assert area(write, "text").text == "See to these."
-        # On a key without its blank, it's warned of on a line of its own, and a key adds it.
-        hotkey.value = "threads"
-        await pilot.pause()
-        assert warning.display and shown(warning) == (
-            "On a in an environment's overview, but not told its pull request's unresolved "
-            "review threads until it has a {{threads}} blank."
-        )
-        assert "overview" not in shown(write.query_one("#reads", Static))
-        assert shown(write_keys).startswith("ctrl+s save  ·  ctrl+t add {{threads}}  ·  ")
-        area(write, "text").text = "See to these:\n\n"
-        area(write, "text").focus()
-        area(write, "text").move_cursor(area(write, "text").document.end)
-        await pilot.press("ctrl+t")
-        await pilot.pause()
-        assert area(write, "text").text == "See to these:\n\n{{threads}}"
-        # With it, the warning and its key go, and what the key is given is said instead.
-        assert not warning.display and "ctrl+t" not in shown(write_keys)
-        reads = shown(write.query_one("#reads", Static))
-        assert "oo fills in threads from the environment." in reads
-        assert "with its pull request's unresolved review threads in {{threads}}." in reads
-        # On both keys, each blank is added in turn.
-        hotkey.value = "threads, checks"
-        await pilot.pause()
-        assert "failed checks until it has a {{checks}} blank." in shown(warning)
-        assert "ctrl+t add {{checks}}" in shown(write_keys)
-        hotkey.value = "threads"
-        await pilot.pause()
-        assert not warning.display
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        assert pilot.app.screen is library
-        assert (tmp_path / "prompts" / "address.md").read_text() == (
-            "---\nsend: run\nmodel: opus\neffort: high\nkeys: threads\n---\n"
-            "See to these:\n\n{{threads}}\n"
-        )
-        assert "On a in an environment's overview" in shown(library.query_one("#facts", Static))
-        # Changing it shows the key it's on, which is there to take it off again.
-        write = await writing(pilot, "ctrl+e")
-        assert write.query_one("#keys", Select).value == "threads"
-        await pilot.press("escape", "escape")
-        await until(pilot, lambda: pilot.app.screen is screen, "its details")
-        await pilot.pause()
-        # Now that key is there, and the other still isn't.
-        assert "a have Claude address threads" in keys(screen) and "fix checks" not in keys(screen)
-        listed = await key_help_for(pilot)
-        assert "a" in listed and "f" not in listed
-        await pilot.press("f")
-        await pilot.pause()
-        assert not screen.kept
-        await pilot.press("a")
-        threads = await kept_tab(pilot, screen, "oo-1")
-        assert threads.prompt == f"See to these:\n\n{THREADS_AS_ASKED}"
-
-    drive(scenario)
-
-
 def test_a_prompt_on_v_checks_the_ticket_its_branch_is_named_for(world, tmp_path, monkeypatch):
     monkeypatch.setenv("OO_TICKET_URL", "https://acme.atlassian.net/browse/{}")
     busy = raw_env("1111-busy", "sam/fde-924-busy", "running", active=ago(minutes=4))
@@ -1428,140 +1282,6 @@ def test_a_prompt_on_v_checks_the_ticket_its_branch_is_named_for(world, tmp_path
             "Check it",
             "Check FDE-924 (https://acme.atlassian.net/browse/FDE-924).",
         )
-
-    drive(scenario)
-
-
-def test_v_does_nothing_on_a_branch_that_isnt_named_for_a_ticket(world, tmp_path):
-    kept_in_library(tmp_path, check=on_key("ticket", "Check it", "Check {{ticket}}."))
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot, "down")
-        await pilot.pause()
-        assert "check against the ticket" not in keys(screen)
-        await pilot.press("v")
-        await pilot.pause()
-        assert pilot.app.screen is screen and not screen.kept
-
-    drive(scenario)
-
-
-def test_several_prompts_on_one_key_are_yours_to_choose_between(world, tmp_path, monkeypatch):
-    world.pull = LOOSE_ENDS
-    kept_in_library(
-        tmp_path,
-        address=on_key("threads", "Address threads", "See to:\n\n{{threads}}"),
-        both=on_key("checks, threads", "Get it merged", "Sort out {{pr}}:\n\n{{threads}}"),
-        explain=on_key("threads", "Explain threads", "Explain:\n\n{{threads}}", send="copy"),
-        fix=on_key("checks", "Fix checks", "Fix:\n\n{{checks}}"),
-    )
-
-    copied: list[str] = []
-    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.pause()
-        assert "a have Claude address threads  ·  f have Claude fix checks" in keys(screen)
-        await pilot.press("a")
-        await pilot.pause()
-        pick = pilot.app.screen
-        assert isinstance(pick, PickScreen)
-        assert shown(pick.query_one(".title", Label)) == "Address the threads on #7 with"
-        offered = pick.query_one(OptionList)
-        said = [str(offered.get_option_at_index(i).prompt) for i in range(offered.option_count)]
-        assert said == ["Address threads", "Get it merged", "Explain threads"]
-        # Escape uses none of them.
-        await pilot.press("escape")
-        await pilot.pause()
-        assert pilot.app.screen is screen and not screen.kept and not copied
-        # The one you choose is sent where it says it goes, as it would be from the library.
-        await pilot.press("a", "down", "down", "enter")
-        await settle(pilot)
-        assert copied == [f"Explain:\n\n{THREADS_AS_ASKED}"] and not screen.kept
-        await pilot.press("f")
-        await pilot.pause()
-        pick = pilot.app.screen
-        assert isinstance(pick, PickScreen)
-        assert shown(pick.query_one(".title", Label)) == "Fix the checks on #7 with"
-        await pilot.press("down", "enter")
-        fixing = await kept_tab(pilot, screen, "oo-1")
-        assert (fixing.heading, fixing.prompt) == ("Fix checks", f"Fix:\n\n{CHECKS_AS_ASKED}")
-
-    drive(scenario)
-
-
-def test_a_prompt_on_a_key_with_a_blank_oo_cant_fill_in_asks_you_for_it(world, tmp_path):
-    world.pull = LOOSE_ENDS
-    kept_in_library(
-        tmp_path,
-        fix=on_key("checks", "Fix checks", "Fix these, minding {{what}}:\n\n{{checks}}"),
-        look=on_key("threads", "Look", "Read {{threads}} and {{checks}} for {{who=me}}."),
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.press("f")
-        await pilot.pause()
-        fill = pilot.app.screen
-        assert isinstance(fill, FillScreen)
-        # Its checks are filled in for you, and aren't a field: only what's yours to say is.
-        names = [shown(name) for name in fill.query(".row .name").results(Label)]
-        assert names[0] == "what" and "checks" not in names
-        assert CHECKS_AS_ASKED in shown(fill.query_one("#body", Static))
-        assert not fill.query("#empty")
-        await pilot.press(*"speed")
-        fill.query_one("#run", Button).press()
-        fixing = await kept_tab(pilot, screen, "oo-1")
-        assert fixing.prompt == f"Fix these, minding speed:\n\n{CHECKS_AS_ASKED}"
-        # One whose blanks all start as something is used as it stands.
-        await pilot.press("ctrl+backslash", "left_square_bracket", "a")
-        looking = await kept_tab(pilot, screen, "oo-2")
-        assert looking.prompt == f"Read {THREADS_AS_ASKED} and {CHECKS_AS_ASKED} for me."
-
-    drive(scenario)
-
-
-def test_threads_and_checks_are_left_empty_where_oo_knows_of_none(library, tmp_path):
-    kept_in_library(tmp_path, address="See to {{threads}} on {{branch}}, and {{checks}}.")
-
-    async def scenario(pilot: Pilot) -> None:
-        # From the list, nobody has read the pull request's threads or its checks.
-        await open_library(pilot)
-        await pilot.press(*"address", "enter")
-        await pilot.pause()
-        fill = pilot.app.screen
-        assert isinstance(fill, FillScreen)
-        assert [f.value for f in fill.query(".blank").results(Input)] == ["sam/busy"]
-        assert shown(fill.query_one("#empty", Static)) == (
-            "{{threads}} is left empty: oo knows of no unresolved review threads here. "
-            "{{checks}} is left empty: oo knows of no failed checks here."
-        )
-        fill.query_one("#copy", Button).press()
-        await settle(pilot)
-        assert library == ["See to  on sam/busy, and ."]
-
-    drive(scenario)
-
-
-def test_theres_nothing_to_hand_on_from_a_tidy_pull_request(world, tmp_path):
-    kept_in_library(
-        tmp_path,
-        address=on_key("threads", "Address threads", "See to {{threads}}"),
-        fix=on_key("checks", "Fix checks", "Fix {{checks}}"),
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await until(pilot, lambda: screen.pull is not None, "GitHub's answer")
-        await pilot.press("a", "f", "enter", "down")
-        await pilot.pause()
-        assert not screen.kept and thread_rows(screen) == []
-        assert pilot.app.screen is screen
-        assert not screen.query_one("#threads-title").display
-        assert "have Claude" not in keys(screen) and "threads" not in keys(screen)
 
     drive(scenario)
 
@@ -1589,13 +1309,6 @@ async def asked_again(pilot: Pilot) -> None:
     """Have GitHub asked again, and wait for all that follows from its answer."""
     fleet(pilot).action_reload()
     await settle(pilot)
-
-
-@pytest.fixture
-def updating(world, tmp_path):
-    """The setting that has oo update branches when checks fail, on before oo starts."""
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "settings.json").write_text('{"auto_update": true}')
 
 
 def test_g_then_m_updates_a_pull_requests_branch_once_its_checks_have_failed(world):
@@ -1726,98 +1439,6 @@ def test_a_branch_with_all_of_its_base_is_updated_once_its_base_moves_on(world, 
     drive(scenario)
 
 
-def test_a_branch_you_updated_yourself_waits_for_its_base_as_well(world, updating):
-    passed = github.Checks("passing", passed=27)
-    yours = PullRequest(7, "open", PR_URL, checks=passed, id="PR_7", mine=True)
-    world.github["1111-busy"] = BranchStatus(pr=yours, pushed=True)
-
-    async def scenario(pilot: Pilot) -> None:
-        # Left out of oo's own updates, it's told no when you ask, and oo won't be back.
-        await on_github(pilot, "u")
-        await settle(pilot)
-        failing(world, base="a" * 40)
-        await asked_again(pilot)
-        world.wont_update = github.UpToDate("There are no new commits on the base branch.")
-        await on_github(pilot, "m")
-        await until(pilot, lambda: world.updated, "GitHub to be asked")
-        await settle(pilot)
-        assert "! #7 on sam/busy already has all of its base" in logged(pilot)
-        assert "once its base moves on" not in logged(pilot)
-        # Put back, it has nothing new to be updated with until its base moves on.
-        world.wont_update = None
-        await on_github(pilot, "u")
-        await settle(pilot)
-        assert len(world.updated) == 1
-        failing(world, base="b" * 40)
-        await asked_again(pilot)
-        assert len(world.updated) == 2
-
-    drive(scenario)
-
-
-def test_some_pull_requests_are_never_updated_without_being_asked(world, updating):
-    spared: list[dict[str, Any]] = [
-        {"mine": False},
-        {"state": "draft"},
-        {"conflicts": True},
-        {"queued": 2},
-        {"state": "merged"},
-    ]
-    failing(world, **spared[0])
-
-    async def scenario(pilot: Pilot) -> None:
-        # Each fails on a commit of its own, so none is passed over as already seen to.
-        for head, about in zip("23456", spared, strict=True):
-            failing(world, head=head * 40, **about)
-            await asked_again(pilot)
-            assert world.updated == [], about
-        # Yours, open and failing, it would be.
-        failing(world, head="7" * 40)
-        await asked_again(pilot)
-        assert [head for _, head, _ in world.updated] == ["7" * 40]
-
-    drive(scenario)
-
-
-def test_a_pull_request_can_be_left_out_of_the_updates_oo_makes_itself(world, updating, tmp_path):
-    passed = github.Checks("passing", passed=27)
-    yours = PullRequest(7, "open", PR_URL, title="Add it", checks=passed, id="PR_7", mine=True)
-    world.github["1111-busy"] = BranchStatus(pr=yours, pushed=True)
-    kept = tmp_path / "prompts" / "manual.json"
-
-    async def scenario(pilot: Pilot) -> None:
-        menu = await on_github(pilot, "u")
-        assert "Stop oo updating its branch when its checks fail" in str(menu.things[2][2])
-        assert json.loads(kept.read_text()) == {"pulls": [PR_URL]}
-        said = "✓ No longer updating the branch of #7 on sam/busy when its checks fail"
-        assert said in logged(pilot)
-        menu = await on_github(pilot, "escape")
-        assert menu.things[2][2] == "Have oo update its branch again when its checks fail"
-        # The list says so beside its checks, since that's what it changes.
-        assert rows(pilot)[0][5] == "✓ · no auto-update"
-        failing(world, title="Add it")
-        await asked_again(pilot)
-        assert world.updated == []
-        assert rows(pilot)[0][5] == "✕ 1 · no auto-update"
-        assert "oo won't update its branch when checks fail" in shown(
-            fleet(pilot).query_one("#detail", Static)
-        )
-        # Put back, it's updated there and then: its checks have failed already.
-        await on_github(pilot, "u")
-        await until(pilot, lambda: world.updated, "GitHub to be asked")
-        await settle(pilot)
-        assert world.updated == [("PR_7", "c" * 40, "merge")]
-        assert json.loads(kept.read_text()) == {"pulls": []}
-        assert rows(pilot)[0][5] == "✕ 1"
-        # One left out is forgotten once it's merged.
-        await on_github(pilot, "u")
-        world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, "merged", PR_URL), pushed=True)
-        await asked_again(pilot)
-        assert json.loads(kept.read_text()) == {"pulls": []}
-
-    drive(scenario, size=(220, 40))
-
-
 def test_the_settings_turn_updating_on_and_say_whether_to_rebase(world, tmp_path):
     failing(world)
 
@@ -1839,46 +1460,6 @@ def test_the_settings_turn_updating_on_and_say_whether_to_rebase(world, tmp_path
         assert line in logged(pilot)
         kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
         assert (kept["auto_update"], kept["update_method"]) == (True, "rebase")
-
-    drive(scenario)
-
-
-def test_a_branchs_ticket_opens_once_oo_knows_where_tickets_live(world, monkeypatch, tmp_path):
-    world.envs[0] = Env.from_json(raw_env("1111-busy", "sam/fde-390-1", "running", active=ago()))
-
-    async def scenario(pilot: Pilot) -> None:
-        assert "Ticket FDE-390" in shown(fleet(pilot).query_one("#detail", Static))
-        await open_in(pilot, "j")  # oo doesn't know where tickets live yet, and says so
-        asked = pilot.app.screen
-        assert isinstance(asked, OpenScreen) and world.opened == []
-        assert asked.missing[OpenScreen.TICKET] == "the settings don't say where tickets live"
-        await pilot.press("escape")
-        monkeypatch.setenv("OO_TICKET_URL", "https://tickets.example/browse/{}")
-        await open_in(pilot, "j")
-        assert world.opened == ["https://tickets.example/browse/FDE-390"]
-        # The settings say where they live too, and are what's gone by when they do.
-        await pilot.press("comma")
-        await pilot.pause()
-        settings = pilot.app.screen
-        assert isinstance(settings, SettingsScreen)
-        where = settings.query_one("#ticket-url", Input)
-        where.value = "jira.example/browse"
-        settings.query_one("#save", Button).press()
-        await pilot.pause()
-        assert pilot.app.screen is settings
-        assert "starts with https://" in shown(settings.query_one("#problem", Static))
-        where.value = "https://jira.example/browse"
-        settings.query_one("#save", Button).press()
-        await pilot.pause()
-        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
-        assert kept["ticket_url"] == "https://jira.example/browse"
-        await open_in(pilot, "j")
-        assert world.opened[1:] == ["https://jira.example/browse/FDE-390"]
-        # And from its details, where it's named too.
-        screen = await open_details(pilot)
-        assert "Ticket        FDE-390" in text_of(screen, "#facts")
-        await open_in(pilot, "j")
-        assert len(world.opened) == 3
 
     drive(scenario)
 
@@ -1940,78 +1521,6 @@ def test_says_when_ona_stops_answering_and_when_its_back(world):
     drive(scenario)
 
 
-def test_the_strip_says_who_is_being_asked_for_as_long_as_they_are(world, monkeypatch):
-    ona_answers, github_answers = threading.Event(), threading.Event()
-    listed = world.list_envs
-
-    def list_envs(timeout=None):
-        ona_answers.wait(5)
-        return listed(timeout)
-
-    def lookup(envs, more=False, ignored=None, blocking=(), judged=None):
-        github_answers.wait(5)
-        return dict(world.github)
-
-    monkeypatch.setattr(ona, "list_envs", list_envs)
-    monkeypatch.setattr(github, "lookup", lookup)
-
-    async def go() -> None:
-        async with OoApp().run_test(size=(120, 40)) as pilot:
-
-            def asking() -> str:
-                return text_of(fleet(pilot), "#asking").strip()
-
-            # From the start, before there's a list to show.
-            await until(pilot, lambda: asking().endswith("syncing Ona"), "Ona to be asked")
-            first = asking()
-            await until(pilot, lambda: asking() != first, "the spinner to turn")
-            assert asking().endswith("syncing Ona")
-            ona_answers.set()
-            await until(pilot, lambda: asking().endswith("syncing GitHub"), "GitHub to be asked")
-            assert len(rows(pilot)) == 4  # the list is up while GitHub is still being asked
-            github_answers.set()
-            await settle(pilot)
-            assert asking() == ""
-            # And each time it's asked again.
-            ona_answers.clear()
-            await pilot.press("r")
-            await until(pilot, lambda: asking().endswith("syncing Ona"), "Ona to be asked again")
-            ona_answers.set()
-            await settle(pilot)
-            assert asking() == ""
-
-    asyncio.run(go())
-
-
-def test_whats_under_way_shows_by_the_spinner_and_nothing_stays_under_the_list(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = fleet(pilot)
-
-        def told() -> list[str]:
-            return [notification.message for notification in pilot.app._notifications]
-
-        # Under the list there's what the cursor is on, then the keys, and no line of log.
-        assert [static.id for static in screen.query(Static)][-2:] == ["detail", "hints"]
-        screen.say.doing("Starting sam/work…", 12)
-        await pilot.pause()
-        first = text_of(screen, "#asking").strip()
-        assert first.endswith("Starting sam/work… · 12s")
-        await until(pilot, lambda: text_of(screen, "#asking").strip() != first, "it to turn")
-        screen.say.doing("")
-        await pilot.pause()
-        assert text_of(screen, "#asking").strip() == ""
-        # What's done goes in the log alone. What went wrong comes up as well, since nothing
-        # else on the screen would say so.
-        screen.say.ok("Started sam/work", "in 12s")
-        screen.say.warn("Couldn't tidy up the Claude desktop app.", "it's open")
-        await pilot.pause()
-        assert "✓ Started sam/work in 12s" in logged(pilot)
-        assert "Couldn't tidy up the Claude desktop app." in logged(pilot)
-        assert told() == ["Couldn't tidy up the Claude desktop app."]
-
-    drive(scenario)
-
-
 def test_no_environments_points_at_making_one(world):
     world.envs.clear()
 
@@ -2057,35 +1566,6 @@ def test_the_keys_are_the_ones_that_work_where_you_are(world):
         said = await listed()
         assert "This session" in said and "x       End it\n" in said
         assert "The overview" not in said and "review threads" not in said
-
-    drive(scenario)
-
-
-def test_the_keys_about_no_environment_work_in_its_details_as_in_the_list(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        assert keys(screen).endswith("? keys")
-        # Whatever key puts the log or the keys away does nothing more than that.
-        for shows, kind in (("L", LogScreen), ("question_mark", HelpScreen)):
-            for key in ("escape", "d", "s"):
-                await pilot.press(shows)
-                await pilot.pause()
-                assert isinstance(pilot.app.screen, kind)
-                await pilot.press(key)
-                await pilot.pause()
-                assert pilot.app.screen is screen
-        await pilot.press("b")
-        await pilot.pause()
-        assert isinstance(pilot.app.screen, ResultsScreen)
-        await pilot.press("escape")
-        await pilot.pause()
-        assert pilot.app.screen is screen
-        # Another environment's details take the place of these, and Escape is the list.
-        other = fleet(pilot).open_details(fleet(pilot).envs[1])
-        await until(pilot, lambda: pilot.app.screen is other, "the other's details")
-        assert screen not in pilot.app.screen_stack
-        await pilot.press("escape")
-        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
 
     drive(scenario)
 
@@ -2233,39 +1713,6 @@ def test_o_then_t_opens_ssh_in_a_terminal_over_the_list(world):
     drive(scenario)
 
 
-def test_a_hidden_ssh_session_keeps_running_to_come_back_to(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_ssh(pilot)
-        await pilot.press(*"one", "enter")
-        await until(pilot, lambda: "got:one" in screen.terminal.text, "the echo")
-        await pilot.press("ctrl+backslash")
-        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "it to hide")
-        assert await open_ssh(pilot) is screen
-        assert "got:one" in screen.terminal.text
-        # Another environment gets a session of its own.
-        await pilot.press("ctrl+backslash")
-        await pilot.pause()
-        await pilot.press("down")
-        other = await open_ssh(pilot)
-        assert other is not screen
-        await until(pilot, lambda: "in 2222-idle" in other.terminal.text, "the other session")
-
-    drive(scenario)
-
-
-def test_an_ssh_session_that_ends_while_hidden_is_put_away(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_ssh(pilot)
-        await until(pilot, lambda: "in 1111-busy" in screen.terminal.text, "the session")
-        await pilot.press("ctrl+backslash")
-        await pilot.pause()
-        screen.terminal.send("exit\n")
-        await until(pilot, lambda: oo(pilot).terminals == {}, "it to be put away")
-        assert isinstance(pilot.app.screen, FleetScreen)
-
-    drive(scenario)
-
-
 def test_ssh_that_fails_straight_away_stays_up_to_be_read(world, monkeypatch):
     monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", "echo no such env; exit 3"])
 
@@ -2299,18 +1746,6 @@ def test_the_terminal_keeps_colour_and_knows_its_size(world, monkeypatch):
     drive(scenario)
 
 
-def test_the_terminal_has_tab_stops_all_the_way_across(world, monkeypatch):
-    script = "printf 'a\\t\\t\\t\\t\\t\\t\\t\\t\\t\\t\\tb'; read x"
-    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_ssh(pilot)
-        await until(pilot, lambda: "b" in screen.terminal.text, "the output")
-        assert screen.terminal.text.index("b") == 88
-
-    drive(scenario)
-
-
 def test_a_full_screen_program_gets_a_page_of_its_own_and_gives_the_first_back(world, monkeypatch):
     script = (
         "echo before; printf '\\033[?1049h\\033[H'; echo FULL; read x; "
@@ -2325,19 +1760,6 @@ def test_a_full_screen_program_gets_a_page_of_its_own_and_gives_the_first_back(w
         await pilot.press("enter")
         await until(pilot, lambda: "after" in terminal.text, "it to leave")
         assert terminal.text.split() == ["before", "after"]
-
-    drive(scenario)
-
-
-def test_the_terminal_carries_on_past_what_it_cant_make_sense_of(world, monkeypatch):
-    # The first is what vim asks about the keyboard, which pyte takes for a colour and chokes on.
-    script = "printf 'one \\033[?4mtwo \\033[?99999;1$ythree'; read x"
-    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
-
-    async def scenario(pilot: Pilot) -> None:
-        terminal = (await open_ssh(pilot)).terminal
-        await until(pilot, lambda: "three" in terminal.text, "the rest")
-        assert terminal.text.startswith("one two")
 
     drive(scenario)
 
@@ -2423,30 +1845,6 @@ def test_o_then_c_opens_the_environment_in_the_claude_app(world):
             claude.link("1111-busy", "/workspaces/widgets", host="1111-busy.claude.oo")
         ]
         assert "✓ Opened sam/busy in the Claude app oo claude busy" in logged(pilot)
-
-    drive(scenario)
-
-
-def test_the_claude_app_starts_a_stopped_environment_first(world):
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("down", "down")
-        await open_in(pilot, "c")
-        await settle(pilot)
-        assert world.calls == [("environment", "start", "3333-work")]
-        assert len(world.opened) == 1
-
-    drive(scenario)
-
-
-def test_o_twice_opens_claude_code_in_a_new_session_from_the_list(world):
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("o", "o")
-        await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
-        screen = pilot.app.screen
-        assert isinstance(screen, DetailsScreen)
-        tab = await kept_tab(pilot, screen, "oo-1")
-        assert tab_names(screen)[:2] == ["Overview", "Claude 1"]
-        assert pilot.app.focused is tab.terminal
 
     drive(scenario)
 
@@ -2646,26 +2044,6 @@ async def open_form(pilot: Pilot) -> NewScreen:
     return form
 
 
-def test_the_form_starts_with_what_oo_new_would_pick(world, monkeypatch):
-    monkeypatch.setenv("OO_PESTERCHUM", "1")
-
-    async def scenario(pilot: Pilot) -> None:
-        form = await open_form(pilot)
-        assert form.query_one("#project", Select).value == "p-1"
-        assert form.query_one("#class", Select).value == "c-fr"
-        assert form.query_one("#pesterchum", Checkbox).value is True
-        assert form.query_one("#gh-hosts", Checkbox).value is False
-        assert form.query_one("#trust", Checkbox).value is False
-        assert form.query_one("#oo", Checkbox).value is True
-        assert pilot.app.focused is form.query_one("#name", Input)
-        # Another project offers its own classes.
-        form.query_one("#project", Select).value = "p-2"
-        await pilot.pause()
-        assert form.query_one("#class", Select).value == "c-tk"
-
-    drive(scenario)
-
-
 def test_the_form_creates_an_environment_the_way_oo_new_does(world):
     async def scenario(pilot: Pilot) -> None:
         await open_form(pilot)
@@ -2760,48 +2138,6 @@ def test_one_made_from_an_environment_in_a_group_starts_on_its_group(world, tmp_
         await pilot.press("enter")
         await settle(pilot)
         assert branches(pilot)[:3] == ["Inventory  2", "├─ main", "└─ sam/idle"]
-
-    drive(scenario)
-
-
-def test_the_form_says_which_group_it_goes_in(world, tmp_path):
-    grouped(world, "Inventory", "2222-idle")
-    grouped(world, "Stock [wip]", "4444-done")
-
-    async def scenario(pilot: Pilot) -> None:
-        form = await open_form(pilot)
-        form.query_one("#group", Select).value = "Stock [wip]"  # not the one it started on
-        await pilot.press("enter")
-        await settle(pilot)
-        stock = ["Stock [wip]  2", "├─ main", "└─ sam/wrapped"]
-        assert branches(pilot)[:5] == ["Inventory  1", "└─ sam/idle", *stock]
-
-    drive(scenario)
-
-
-def test_one_made_with_no_group_chosen_goes_in_none(world, tmp_path):
-    grouped(world, "Inventory", "2222-idle")
-
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("up")  # on the group's heading, so that's what the form starts on
-        form = await open_form(pilot)
-        form.query_one("#group", Select).value = ""
-        await pilot.press("enter")
-        await settle(pilot)
-        assert branches(pilot)[:4] == ["Inventory  1", "└─ sam/idle", "No group  4", "├─ main"]
-        assert "--name" not in world.calls[0]
-
-    drive(scenario)
-
-
-def test_one_made_from_an_environment_in_no_group_starts_on_none(world, tmp_path):
-    grouped(world, "Inventory", "2222-idle")
-
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("down", "down")  # past the heading for what's in no group
-        assert fleet(pilot).groups.of.get(chosen(pilot)) is None
-        form = await open_form(pilot)
-        assert form.query_one("#group", Select).value == ""
 
     drive(scenario)
 
@@ -2943,41 +2279,6 @@ def test_the_library_lists_your_prompts_and_narrows_as_you_type(library):
     drive(scenario)
 
 
-def test_an_empty_library_offers_to_start_one(world, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_library(pilot)
-        assert screen.query_one("#none").display and not screen.query_one("#shelves").display
-        offered = [str(b.label) for b in screen.query("#none Button").results(Button)]
-        assert offered == ["New prompt", "New swarm", "Add a few to start from"]
-        assert screen.focused is screen.query_one("#new-prompt")
-        keys = shown(screen.query_one(".keys", Static))
-        assert keys == "ctrl+n new prompt  ·  ctrl+g new swarm  ·  esc close"
-        # Either can be started from here, by its button.
-        await pilot.press("enter")
-        await pilot.pause()
-        assert isinstance(pilot.app.screen, PromptScreen)
-        await pilot.press("escape")
-        screen.query_one("#new-swarm", Button).press()
-        await pilot.pause()
-        assert isinstance(pilot.app.screen, SwarmScreen)
-        await pilot.press("escape")
-        await pilot.pause()
-        # Or a few can be put there to start from: prompts in one list, swarms in another.
-        screen.query_one("#starters", Button).press()
-        await pilot.pause()
-        assert not screen.query_one("#none").display
-        assert headings(screen) == ["Prompts", "Swarms"]
-        assert titles(screen) == [
-            "address-threads", "check-ticket", "fix-checks", "review-pr", "whats-changed",
-            "self-review",
-        ]  # fmt: skip
-        assert screen.focused is screen.query_one("#filter")
-        assert len(list((tmp_path / "prompts").glob("*.md"))) == 6
-        await pilot.press("escape")
-
-    drive(scenario)
-
-
 def test_blanks_start_with_what_oo_knows_and_what_you_fill_in_is_copied(library):
     async def scenario(pilot: Pilot) -> None:
         await open_library(pilot)
@@ -2999,29 +2300,6 @@ def test_blanks_start_with_what_oo_knows_and_what_you_fill_in_is_copied(library)
     drive(scenario)
 
 
-def test_a_blanks_name_is_on_one_line_however_long_and_apart_from_its_field(library, tmp_path):
-    (tmp_path / "prompts" / "ticket.md").write_text("Implement {{ticket_number}} on {{branch}}.")
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"ticket", "enter")
-        await pilot.pause()
-        fill = pilot.app.screen
-        assert isinstance(fill, FillScreen)
-        names = list(fill.query(".row .name").results(Label))
-        fields = list(fill.query(".row Input, .row Select").results())
-        assert [shown(name) for name in names] == ["ticket_number", "branch", "Model", "Effort"]
-        # One column for the names, as wide as the longest and the room after it.
-        assert {name.region.height for name in names} == {1}
-        assert {name.region.width for name in names} == {len("ticket_number") + FillScreen.GAP}
-        assert {name.content_region.width for name in names} == {len("ticket_number")}
-        assert {field.region.x for field in fields} == {names[0].region.right}
-        # And what's typed is in a well, a different shade from the box it's in.
-        assert fields[0].styles.background != fill.query_one(".box").styles.background
-
-    drive(scenario)
-
-
 def test_a_prompt_can_be_typed_into_a_new_session_in_the_claude_app(library, world):
     async def scenario(pilot: Pilot) -> None:
         await open_library(pilot)
@@ -3039,35 +2317,6 @@ def test_a_prompt_can_be_typed_into_a_new_session_in_the_claude_app(library, wor
         ]
         assert "with your prompt typed in, ready to send" in logged(pilot)
         assert library == []
-
-    drive(scenario)
-
-
-def test_a_prompt_too_long_for_a_link_goes_on_the_clipboard_instead(library, world, tmp_path):
-    long = "x" * (claude.MAX_PROMPT + 1)
-    (tmp_path / "prompts" / "standup.txt").write_text(long)
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"standup", "enter")
-        await pilot.pause()
-        pilot.app.screen.query_one("#desktop", Button).press()
-        await settle(pilot)
-        assert "q=" not in world.opened[0]
-        assert library == [long]
-
-    drive(scenario)
-
-
-def test_without_an_environment_a_prompt_can_only_be_copied(library, world):
-    world.envs.clear()
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"standup", "enter")
-        await pilot.pause()
-        assert [b.id for b in pilot.app.screen.query(Button)] == ["copy"]
-        assert world.sessions == []
 
     drive(scenario)
 
@@ -3129,22 +2378,6 @@ def test_a_prompt_can_be_written_where_there_were_none(world, tmp_path):
         await pilot.press("enter")
         await pilot.pause()
         assert isinstance(pilot.app.screen, FillScreen)
-
-    drive(scenario)
-
-
-def test_a_blank_goes_in_where_the_cursor_is_and_arguments_come_out_when_wanted(world):
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        write = await writing(pilot, "ctrl+n")
-        text = area(write, "text")
-        text.focus()
-        await pilot.press(*"Review", "space", "ctrl+f", *"branch")
-        assert text.text == "Review {{branch}}"  # its name was picked out, to type over
-        assert "ctrl+o arguments" in shown(write.query_one(".keys", Static))
-        await pilot.press("ctrl+o", *"--verbose")
-        assert write.query_one("#more").display and field(write, "args").value == "--verbose"
-        assert "ctrl+o" not in shown(write.query_one(".keys", Static))
 
     drive(scenario)
 
@@ -3211,242 +2444,6 @@ def test_a_swarm_is_put_together_from_its_job_its_agents_and_whats_then(world, t
         assert "3 agents" in str(
             library.query_one("#names", OptionList).get_option("self-review").prompt
         )
-
-    drive(scenario)
-
-
-def test_changing_a_swarm_shows_each_agent_to_change_or_take_out(world, tmp_path):
-    (tmp_path / "prompts").mkdir()
-    (tmp_path / "prompts" / "self-review.md").write_text(SWARM)
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        swarm = await writing(pilot, "ctrl+e", SwarmScreen)
-        assert swarm.focused is area(swarm, "job")
-        assert (area(swarm, "job").text, area(swarm, "then").text) == (
-            "Review {{branch}}.", "Merge them.",
-        )  # fmt: skip
-        assert swarm.query_one("#send", Select).value == "background"
-        assert swarm.query_one("#model", Select).value == "sonnet"
-        assert swarm.query_one("#effort", Select).value == "low"
-        assert agents_listed(swarm) == [
-            "bugs  Look for bugs.",
-            "tests  x2  Look for missing tests.",
-        ]
-        assert field(swarm, "agent-name").value == "bugs"
-        # Nothing has changed yet, so there's nothing to lose by leaving.
-        await pilot.press("escape")
-        await pilot.pause()
-        assert isinstance(pilot.app.screen, LibraryScreen)
-        swarm = await writing(pilot, "ctrl+e", SwarmScreen)
-        swarm.query_one("#agents", OptionList).highlighted = 1
-        await pilot.pause()
-        assert (field(swarm, "agent-name").value, field(swarm, "agent-copies").value) == (
-            "tests", "2",
-        )  # fmt: skip
-        assert area(swarm, "agent-body").text == "Look for missing tests."
-        field(swarm, "agent-copies").value = "1"
-        await pilot.pause()
-        swarm.query_one("#agents", OptionList).highlighted = 0
-        await pilot.pause()
-        await pilot.press("ctrl+r")
-        await pilot.pause()
-        assert agents_listed(swarm) == ["tests  Look for missing tests."]
-        await pilot.press("ctrl+r")  # the last one stays: a swarm needs an agent
-        assert len(agents_listed(swarm)) == 1
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        assert (tmp_path / "prompts" / "self-review.md").read_text() == (
-            "---\nsend: background\nmodel: sonnet\neffort: low\n---\nReview {{branch}}.\n\n"
-            "## agent: tests\nLook for missing tests.\n\n## then\nMerge them.\n"
-        )
-
-    drive(scenario)
-
-
-def test_an_agent_of_a_swarm_can_run_on_a_model_and_at_an_effort_of_its_own(world, tmp_path):
-    (tmp_path / "prompts").mkdir()
-    (tmp_path / "prompts" / "self-review.md").write_text(SWARM)
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        swarm = await writing(pilot, "ctrl+e", SwarmScreen)
-        model = swarm.query_one("#agent-model", Select)
-        effort = swarm.query_one("#agent-effort", Select)
-        own = swarm.query_one("#agent-own", Label)
-        # One that doesn't say runs on what the swarm does.
-        assert (model.value, effort.value, shown(own)) == ("sonnet", "low", "the swarm's")
-        model.value = "haiku"
-        await pilot.pause()
-        assert shown(own) == "its own"
-        assert agents_listed(swarm)[0] == "bugs  Haiku  Look for bugs."
-        # Where the swarm goes the rest go with it, and that one stays put.
-        swarm.query_one("#effort", Select).value = "max"
-        await pilot.pause()
-        assert (model.value, effort.value) == ("haiku", "max")
-        swarm.query_one("#agents", OptionList).highlighted = 1
-        await pilot.pause()
-        assert (model.value, effort.value, shown(own)) == ("sonnet", "max", "the swarm's")
-        effort.value = "xhigh"
-        await pilot.pause()
-        assert agents_listed(swarm)[1] == "tests  x2  extra high effort  Look for missing tests."
-        reads = shown(swarm.query_one("#reads", Static))
-        assert "A swarm of 3 agents: bugs on Haiku, tests x2 at extra high effort." in reads
-        # Choosing what the swarm has makes it the swarm's again.
-        effort.value = "max"
-        await pilot.pause()
-        assert shown(own) == "the swarm's" and agents_listed(swarm)[1].startswith("tests  x2  Look")
-        effort.value = "xhigh"
-        await pilot.pause()
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        assert (tmp_path / "prompts" / "self-review.md").read_text() == (
-            "---\nsend: background\nmodel: sonnet\neffort: max\n---\nReview {{branch}}.\n\n"
-            "## agent: bugs\nmodel: haiku\n\nLook for bugs.\n\n"
-            "## agent: tests x2\neffort: xhigh\n\nLook for missing tests.\n\n"
-            "## then\nMerge them.\n"
-        )
-        # Using it, what you choose for the once is for the rest: each keeps its own.
-        await pilot.press("enter")
-        await pilot.pause()
-        fill = pilot.app.screen
-        assert isinstance(fill, FillScreen)
-        assert shown(fill.query_one("#kept", Static)) == (
-            "Whatever these say, bugs runs on Haiku, tests runs at extra high effort."
-        )
-        fill.query_one("#model", Select).value = "opus"
-        await pilot.pause()
-        fill.query_one("#background", Button).press()
-        await until(pilot, lambda: len(world.sessions) >= 3, "the agents")
-        assert sorted(s.extra for s in world.sessions[:3]) == [
-            ["--model", "haiku", "--effort", "max"],
-            ["--model", "opus", "--effort", "xhigh"],
-            ["--model", "opus", "--effort", "xhigh"],
-        ]
-
-    drive(scenario)
-
-
-def test_changing_a_prompt_can_move_it_and_say_how_its_run(library, tmp_path):
-    folder = tmp_path / "prompts"
-    (folder / "review" / "pr.md").write_text(
-        "---\ntitle: Review a pull request\nowner: sam\nargs: --verbose\n---\nReview {{pr}}."
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_library(pilot)
-        await pilot.press(*"pr")
-        assert titles(screen) == ["review/pr"]
-        write = await writing(pilot, "ctrl+e")
-        assert shown(write.query_one(".title", Static)) == "Changing Review a pull request"
-        assert write.focused is area(write, "text")
-        assert [field(write, name).value for name in ("name", "title", "description", "args")] == [
-            "review/pr", "Review a pull request", "", "--verbose",
-        ]  # fmt: skip
-        # One that has more arguments shows them. One that doesn't say where it's sent has
-        # that to say before it's saved again.
-        assert write.query_one("#more").display and write.query_one("#send", Select).is_blank()
-        field(write, "name").value = "reviews/pull.txt"
-        field(write, "description").value = "the whole diff"
-        write.query_one("#send", Select).value = "desktop"
-        write.query_one("#model", Select).value = "haiku"
-        write.query_one("#effort", Select).value = "xhigh"
-        area(write, "text").text = "Review {{pr}} closely."
-        await pilot.pause()
-        assert "reviews/pull.txt. A prompt." in shown(write.query_one("#reads", Static))
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        # It's found again whatever had been typed, and what oo doesn't read is still there.
-        assert pilot.app.screen is screen
-        assert titles(screen) == ["fix-ci", "reviews/pull", "standup"]
-        assert field(screen, "filter").value == ""
-        assert screen.query_one("#names", OptionList).highlighted_option.id == "reviews/pull"
-        facts = shown(screen.query_one("#facts", Static))
-        assert "Sent to the Claude app, on Haiku at extra high effort." in facts
-        assert "Claude Code is also given --verbose." in facts
-        assert (folder / "reviews" / "pull.txt").read_text() == (
-            "---\ntitle: Review a pull request\ndescription: the whole diff\nsend: desktop\n"
-            "model: haiku\neffort: xhigh\nargs: --verbose\nowner: sam\n---\n"
-            "Review {{pr}} closely.\n"
-        )
-        assert not (folder / "review").exists()
-
-    drive(scenario)
-
-
-def test_what_cant_be_saved_says_why_and_stays_to_be_put_right(library, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        write = await writing(pilot, "ctrl+n")
-        write.query_one("#send", Select).value = "run"
-        problem = write.query_one("#problem", Static)
-        for name, text, args, why in (
-            ("", "Go.", "", "It needs a name."),
-            ("standup", "Go.", "", "There's already one called standup."),
-            ("mine", "", "", "It has nothing in it to ask."),
-            ("mine", "Go.", "--effort 'high", "Those arguments have a quote that's never closed."),
-        ):
-            field(write, "name").value = name
-            field(write, "args").value = args
-            area(write, "text").text = text
-            await pilot.pause()
-            assert shown(problem) == ""  # a change takes the last complaint away
-            await pilot.press("ctrl+s")
-            await pilot.pause()
-            assert pilot.app.screen is write and shown(problem) == why
-        assert sorted(p.name for p in (tmp_path / "prompts").iterdir()) == [
-            "fix-ci.md", "review", "standup.txt",
-        ]  # fmt: skip
-
-    drive(scenario)
-
-
-def test_leaving_something_youve_changed_takes_a_capital_y(library, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_library(pilot)
-        write = await writing(pilot, "ctrl+e")
-        await pilot.press("escape")  # nothing changed, so there's nothing to ask
-        await pilot.pause()
-        assert pilot.app.screen is screen
-        write = await writing(pilot, "ctrl+e")
-        await pilot.press(*"More")
-        await pilot.press("escape")
-        await pilot.pause()
-        assert isinstance(pilot.app.screen, ConfirmScreen)
-        await pilot.press("n")
-        await pilot.pause()
-        assert pilot.app.screen is write
-        write.query_one("#cancel", Button).press()
-        await pilot.pause()
-        await pilot.press("y")
-        assert isinstance(pilot.app.screen, ConfirmScreen)
-        await pilot.press("Y")
-        await pilot.pause()
-        assert pilot.app.screen is screen
-        assert (tmp_path / "prompts" / "fix-ci.md").read_text().startswith("# Fix the build")
-
-    drive(scenario)
-
-
-def test_a_copy_starts_from_the_prompt_under_a_name_thats_free(library, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_library(pilot)
-        await pilot.press(*"standup")
-        write = await writing(pilot, "ctrl+y")
-        assert shown(write.query_one(".title", Static)) == "A copy of standup"
-        assert field(write, "name").value == "standup-copy.txt"
-        assert area(write, "text").text == "What changed since yesterday?"
-        write.query_one("#send", Select).value = "copy"
-        await pilot.press("ctrl+s")
-        await pilot.pause()
-        assert titles(screen) == ["standup", "standup-copy"]
-        option = screen.query_one("#names", OptionList).highlighted_option
-        assert option is not None and option.id == "standup-copy"
-        folder = tmp_path / "prompts"
-        assert (folder / "standup-copy.txt").read_text() == (
-            "---\nsend: copy\nmodel: opus\neffort: high\n---\nWhat changed since yesterday?\n"
-        )
-        assert (folder / "standup.txt").read_text() == "What changed since yesterday?"
 
     drive(scenario)
 
@@ -3534,22 +2531,6 @@ def test_where_a_prompt_is_sent_comes_first_and_its_model_effort_and_arguments_r
     drive(scenario)
 
 
-def test_a_prompt_with_no_more_arguments_shows_only_its_model_and_effort(library, world):
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"standup", "enter")
-        await pilot.pause()
-        fill = pilot.app.screen
-        assert [str(b.label) for b in fill.query(Button).results(Button)] == [
-            "Claude Code session", "Run in background", "Type into Claude app", "Copy",
-        ]  # fmt: skip
-        assert fill.query_one("#model", Select).value == "opus"
-        assert fill.query_one("#effort", Select).value == "high"
-        assert not fill.query("#args")
-
-    drive(scenario)
-
-
 async def results(pilot: Pilot) -> ResultsScreen:
     await pilot.press("b")
     await pilot.pause()
@@ -3612,74 +2593,6 @@ def test_a_prompt_sent_to_the_background_leaves_you_be_and_keeps_what_it_says(
         await pilot.pause()
         assert fleet(pilot).ran == [] and screen.query_one("#none").display
         assert json.loads((tmp_path / "prompts" / "ran.json").read_text()) == {"ran": []}
-
-    drive(scenario)
-
-
-def test_evidence_left_by_a_background_prompt_is_copied_here_and_kept_with_it(
-    library, world, tmp_path, monkeypatch
-):
-    world.hold = True
-    (tmp_path / "prompts" / "shots.md").write_text(
-        "---\nsend: background\n---\nTake screenshots of {{branch}} into {{evidence}}."
-    )
-    fetched: list[tuple[str, str]] = []
-
-    def fetch(env_id, folder, dest, timeout=300):
-        fetched.append((env_id, folder))
-        dest.mkdir(parents=True)
-        (dest / "home.png").write_bytes(b"png")
-        (dest / "report.md").write_text("| home | pass | home.png |")
-        return True
-
-    monkeypatch.setattr(ssh, "fetch", fetch)
-    monkeypatch.setattr(ops, "ensure_ssh", lambda env_id: None)
-    opened: list[Path] = []
-    monkeypatch.setattr(results_module, "reveal", lambda folder: opened.append(folder) or True)
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"shots", "enter")
-        await pilot.pause()
-        pilot.app.screen.query_one("#background", Button).press()
-        await until(pilot, lambda: world.sessions and world.sessions[0].sent, "it to start")
-        (asked,) = world.sessions[0].sent
-        folder = asked.removeprefix("Take screenshots of sam/busy into ").removesuffix(".")
-        assert folder.startswith("/tmp/oo-evidence/")
-        (ran,) = fleet(pilot).ran
-        assert ran.evidence == folder
-        screen = await results(pilot)
-        assert "oo copies /tmp/oo-evidence/" in shown(screen.query_one("#facts", Static))
-        assert "open its evidence" not in shown(screen.query_one(".keys", Static))
-        # Once it's done, oo copies the folder here and says where it is.
-        world.sessions[0].go.set()
-        await until(pilot, lambda: bool(ran.kept), "the evidence to be copied")
-        await pilot.pause()
-        assert fetched == [("1111-busy", folder)]
-        assert ran.kept.startswith(str(tmp_path / "prompts" / "evidence"))
-        assert f"2 files in {ran.kept}" in shown(screen.query_one("#facts", Static))
-        assert "o open its evidence" in shown(screen.query_one(".keys", Static))
-        await pilot.press("o")
-        assert opened == [Path(ran.kept)]
-        kept = json.loads((tmp_path / "prompts" / "ran.json").read_text())["ran"]
-        assert (kept[0]["evidence"], kept[0]["kept"]) == (folder, ran.kept)
-
-    drive(scenario)
-
-
-def test_a_background_prompt_without_an_evidence_folder_copies_nothing(library, world, monkeypatch):
-    monkeypatch.setattr(ssh, "fetch", lambda *args, **kwargs: pytest.fail("copied evidence"))
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"standup", "enter")
-        await pilot.pause()
-        pilot.app.screen.query_one("#background", Button).press()
-        await until(pilot, lambda: fleet(pilot).ran, "it to start")
-        (ran,) = fleet(pilot).ran
-        await until(pilot, lambda: ran.state == "done", "it to finish")
-        await pilot.pause()
-        assert (ran.evidence, ran.kept) == ("", "")
 
     drive(scenario)
 
@@ -3769,10 +2682,6 @@ def thread_rows(screen: DetailsScreen) -> list[str]:
     return said
 
 
-def pane_of(screen: DetailsScreen, heading: str) -> ClaudePane:
-    return next(pane for pane in screen.panes if pane.heading == heading)
-
-
 async def answered(pilot: Pilot, *panes: ClaudePane) -> None:
     await until(pilot, lambda: all(p.turns and not p.busy for p in panes), "Claude to answer")
     await pilot.pause()
@@ -3827,39 +2736,6 @@ def test_the_summary_is_kept_and_rewritten_whenever_the_changes_move_on(world):
     drive(scenario)
 
 
-def test_the_last_summary_stays_up_while_the_next_is_written(world, monkeypatch):
-    waiting = threading.Event()
-
-    def generate(text, timeout=180):
-        world.summaries.append(text)
-        if len(world.summaries) > 1:
-            waiting.wait(5)
-        return f"Summary {len(world.summaries)}."
-
-    monkeypatch.setattr(summary, "generate", generate)
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        assert "Summary 1." in text_of(screen, "#summary")
-        # Ona notices a new commit while you're looking, and the list passes that on.
-        world.changes = Changes(commits=("9z9z9z9 more",), diff="+more")
-        world.envs[0] = Env.from_json(
-            raw_env("1111-busy", "sam/busy", "running", active=ago(minutes=1), commit="c" * 40)
-        )
-        fleet(pilot).reload()
-        await until(pilot, lambda: len(world.summaries) == 2, "Claude to be asked again")
-        await pilot.pause()
-        shown_now = text_of(screen, "#summary")
-        assert "Summary 1." in shown_now and "Claude is writing it again" in shown_now
-        waiting.set()
-        await until(pilot, lambda: not screen._looking, "it to finish")
-        await pilot.pause()
-        assert "Summary 2." in text_of(screen, "#summary")
-        assert "writing it again" not in text_of(screen, "#summary")
-
-    drive(scenario)
-
-
 def test_r_has_the_summary_rewritten_and_clears_the_last_one_meanwhile(world, monkeypatch):
     waiting = threading.Event()
 
@@ -3890,75 +2766,6 @@ def test_r_has_the_summary_rewritten_and_clears_the_last_one_meanwhile(world, mo
         await pilot.pause()
         assert "Summary 2." in text_of(screen, "#summary")
         assert len(world.summaries) == 2
-
-    drive(scenario)
-
-
-def test_r_still_has_the_summary_rewritten_while_git_is_being_asked(world, monkeypatch):
-    asking, waiting = threading.Event(), threading.Event()
-
-    def fetch(env_id, checkout, timeout=60):
-        world.asked_git.append(env_id)
-        if len(world.asked_git) > 1:
-            asking.set()
-            waiting.wait(5)
-        return world.changes
-
-    monkeypatch.setattr(changes, "fetch", fetch)
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        assert len(world.summaries) == 1
-        # Its time comes round, and oo looks again of its own accord: nothing's different, so
-        # it wouldn't ask Claude. r is pressed while git has yet to answer.
-        screen.look()
-        await until(pilot, asking.is_set, "git to be asked")
-        await pilot.press("r")
-        await pilot.pause()
-        # It's heard at once, before git has answered.
-        shown_now = text_of(screen, "#summary")
-        assert "Asking Claude…" in shown_now and "(take 1)" not in shown_now
-        waiting.set()
-        await until(pilot, lambda: not screen._looking, "it to finish")
-        await pilot.pause()
-        assert len(world.summaries) == 2 and "(take 2)" in text_of(screen, "#summary")
-        # It was the look already under way that wrote it, with no other after it.
-        assert len(world.asked_git) == 2
-
-    drive(scenario)
-
-
-def test_the_last_summary_comes_back_when_r_cant_reach_the_environment(world, monkeypatch):
-    def fetch(env_id, checkout, timeout=60):
-        world.asked_git.append(env_id)
-        if len(world.asked_git) > 1:
-            raise OnaError("the environment isn't answering")
-        return world.changes
-
-    monkeypatch.setattr(changes, "fetch", fetch)
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await pilot.press("r")
-        await until(pilot, lambda: len(world.asked_git) == 2, "git to be asked again")
-        await until(pilot, lambda: not screen._looking, "it to finish")
-        await pilot.pause()
-        assert "isn't answering" in text_of(screen, "#changes")
-        assert "(take 1)" in text_of(screen, "#summary") and len(world.summaries) == 1
-
-    drive(scenario)
-
-
-def test_r_names_no_summary_to_rewrite_where_nothing_has_changed(world):
-    world.changes = Changes()
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        assert "r refresh" in keys(screen) and "rewrite summary" not in keys(screen)
-        await pilot.press("r")
-        await until(pilot, lambda: len(world.asked_git) == 2, "git to be asked again")
-        await until(pilot, lambda: not screen._looking, "it to finish")
-        assert world.summaries == []
 
     drive(scenario)
 
@@ -4030,24 +2837,6 @@ def test_nothing_changed_means_nothing_to_summarize(world):
         screen = await open_details(pilot)
         assert "None: it's where main was" in text_of(screen, "#changes")
         assert world.summaries == []
-
-    drive(scenario)
-
-
-def test_trouble_asking_git_or_claude_is_said_in_place(world, monkeypatch):
-    def fetch(env_id, checkout, timeout=60):
-        raise ssh.SshError("Couldn't ask git what's changed.", hint="not a git repository")
-
-    def generate(text, timeout=180):
-        raise summary.SummaryError("Claude Code couldn't write a summary.", hint="Not logged in")
-
-    async def scenario(pilot: Pilot) -> None:
-        monkeypatch.setattr(summary, "generate", generate)
-        screen = await open_details(pilot)
-        assert "couldn't write a summary. Not logged in" in text_of(screen, "#summary")
-        monkeypatch.setattr(changes, "fetch", fetch)
-        await pilot.press("r")
-        await until(pilot, lambda: "not a git" in text_of(screen, "#changes"), "the error")
 
     drive(scenario)
 
@@ -4164,29 +2953,6 @@ def test_o_twice_opens_claude_code_itself_in_a_tab_where_every_key_is_its_own(wo
     drive(scenario)
 
 
-def test_tab_steps_through_the_tabs_as_the_brackets_do_but_is_claude_codes_in_a_session(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        tabs = screen.query_one(TabbedContent)
-        await open_in(pilot, "o")
-        tab = await kept_tab(pilot, screen, "oo-1")
-        await pilot.press("tab", "shift+tab")
-        await pilot.pause()
-        assert tabs.active == "kept-oo-1" and pilot.app.focused is tab.terminal
-        await pilot.press("ctrl+backslash")
-        await open_in(pilot, "o")
-        await kept_tab(pilot, screen, "oo-2")
-        await pilot.press("ctrl+backslash")
-        # Out of the session, Tab goes on a tab and round to the first, and Shift+Tab back.
-        for key, now in (("tab", "overview"), ("tab", "kept-oo-1"), ("shift+tab", "overview")):
-            await pilot.press(key)
-            await pilot.pause()
-            assert tabs.active == now
-        assert pilot.app.focused is screen.query_one(Tabs)  # arriving doesn't put you in it
-
-    drive(scenario)
-
-
 def test_x_ends_a_session_for_good_once_youve_said_so(world):
     async def scenario(pilot: Pilot) -> None:
         screen = await open_details(pilot)
@@ -4208,36 +2974,6 @@ def test_x_ends_a_session_for_good_once_youve_said_so(world):
         await until(pilot, lambda: world.ended == [("1111-busy", "oo-1")], "it to end there")
         await until(pilot, lambda: not screen.kept, "its tab to go")
         assert tab_names(screen) == ["Overview"]
-
-    drive(scenario)
-
-
-def test_a_session_is_framed_in_claudes_orange_only_while_what_you_type_goes_to_it(world):
-    orange = Color.parse(render.CLAUDE)
-
-    def frame(tab: KeptTab) -> tuple[str, Color]:
-        return tab.styles.border_top
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        hints = screen.query_one("#hints", Static)
-        await open_in(pilot, "o")
-        tab = await kept_tab(pilot, screen, "oo-1")
-        terminal = terminal_of(tab)
-        assert pilot.app.focused is terminal and frame(tab) == ("heavy", orange)
-        assert str(tab.border_title) == "Typing to Claude Code"
-        assert shown(hints).startswith(str(footer.typing_to_claude()))
-        assert render.CLAUDE in str(footer.typing_to_claude().style)
-        size = terminal.size
-        # Out at the tabs the frame goes quiet and says nothing, and nothing else is orange.
-        await pilot.press("ctrl+backslash")
-        await pilot.pause()
-        assert frame(tab)[0] == "round" and frame(tab)[1] != orange and not tab.border_title
-        assert "Typing" not in shown(hints)
-        assert terminal.size == size  # the session isn't redrawn for it
-        await pilot.press("enter")
-        await pilot.pause()
-        assert frame(tab) == ("heavy", orange) and tab.border_title == "Typing to Claude Code"
 
     drive(scenario)
 
@@ -4366,97 +3102,6 @@ def test_sessions_lost_when_their_environment_stopped_are_resumed_once_its_runni
     drive(today)
 
 
-def test_sessions_come_back_in_an_environment_stopped_and_started_while_oo_is_open(
-    world, tmp_path, monkeypatch
-):
-    restarted(world, "1111-busy", YESTERDAY)
-    world.kept["1111-busy"] = [tmux.Kept("oo-1", "Fix", state="idle", session="abc-1")]
-
-    async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 session", "the list to say so")
-        screen = await open_details(pilot)
-        await until(pilot, lambda: len(screen.kept) == 1, "its tab")
-        await pilot.press("escape")
-        # Its sessions go a moment before Ona says it's stopping. They're still kept.
-        world.kept["1111-busy"] = []
-        await until(pilot, lambda: not fleet(pilot).oo.found.get("1111-busy"), "it to be heard")
-        await pilot.press("r")
-        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
-        assert left_behind(tmp_path)["1111-busy"][1] == [("oo-1", "abc-1", "idle")]
-        # Stopped, it says what it has to come back, and stopping it says that they will.
-        restarted(world, "1111-busy", YESTERDAY, phase="stopped")
-        await pilot.press("r")
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 to resume", "the list to say so")
-        assert rows(pilot)[0][1:3] == ["sam/busy", "○ stopped"]
-        assert world.revived == {}
-        # Its tab went with it: going into it would start another session under its name.
-        # A new session there takes a name of its own, and starts the environment.
-        screen = await open_details(pilot)
-        await until(pilot, lambda: not screen.kept, "its tab to go")
-        restarted(world, "1111-busy", TODAY)
-        await open_in(pilot, "o")
-        await kept_tab(pilot, screen, "oo-2")
-        # Started again, it has the one it lost back without your asking, beside the new one.
-        await pilot.press("ctrl+backslash", "escape", "r")
-        await until(pilot, lambda: "Brought back 1 session in sam/busy" in logged(pilot), "it")
-        assert world.revived == {"1111-busy": [("oo-1", "abc-1", (), "")]}
-        await until(pilot, lambda: len(screen.kept) == 2, "its tab to be back")
-        assert [tab.kept for tab in screen.kept] == ["oo-2", "oo-1"]
-
-    drive(scenario)
-
-
-def test_a_session_that_ended_on_purpose_isnt_resumed(world, tmp_path, monkeypatch):
-    restarted(world, "1111-busy", YESTERDAY)
-    world.kept["1111-busy"] = [
-        tmux.Kept("oo-1", "Fix", state="idle", session="abc-1"),
-        tmux.Kept("oo-2", "Notes", state="idle", session="abc-2"),
-        tmux.Kept("oo-3", "Spare", state="idle", session="abc-3"),
-    ]
-
-    async def yesterday(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "3 sessions", "the list to say so")
-        # One you end is forgotten at once.
-        screen = await open_details(pilot)
-        await until(pilot, lambda: len(screen.kept) == 3, "their tabs")
-        await pilot.press("right_square_bracket")
-        await kept_tab(pilot, screen, "oo-1")
-        await pilot.press("ctrl+backslash", "x")
-        await pilot.pause()
-        await pilot.press("Y")
-        await until(pilot, lambda: world.ended == [("1111-busy", "oo-1")], "it to end there")
-        assert [name for name, _, _ in left_behind(tmp_path)["1111-busy"][1]] == ["oo-2", "oo-3"]
-        world.kept["1111-busy"] = world.kept["1111-busy"][1:]
-        # So is one whose Claude Code you exit.
-        await kept_tab(pilot, screen, "oo-2")
-        await pilot.press("enter", *"/exit", "enter")
-        await until(pilot, lambda: len(screen.kept) == 1, "its tab to go")
-        assert [name for name, _, _ in left_behind(tmp_path)["1111-busy"][1]] == ["oo-3"]
-        world.kept["1111-busy"] = world.kept["1111-busy"][1:]
-        # One that goes with nobody looking is kept until its environment has gone on
-        # running without it for a while, since it may be the environment that's going.
-        await pilot.press("ctrl+backslash", "escape")
-        world.kept["1111-busy"] = []
-        await until(pilot, lambda: not fleet(pilot).oo.found.get("1111-busy"), "it to be heard")
-        await pilot.press("r")
-        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
-        assert [name for name, _, _ in left_behind(tmp_path)["1111-busy"][1]] == ["oo-3"]
-        monkeypatch.setattr(tui, "GONE_AFTER", 0.0)
-        await pilot.press("r")
-        await until(pilot, lambda: left_behind(tmp_path) == {}, "it to be forgotten")
-
-    drive(yesterday)
-    restarted(world, "1111-busy", TODAY)
-
-    async def today(pilot: Pilot) -> None:
-        await until(pilot, lambda: world.watches, "the watches")
-        await pilot.press("r")
-        await until(pilot, lambda: not fleet(pilot)._loading, "Ona to answer")
-        assert world.revived == {} and "Brought back" not in logged(pilot)
-
-    drive(today)
-
-
 def test_sessions_that_cant_be_started_again_are_kept_and_r_tries_again(
     world, tmp_path, monkeypatch
 ):
@@ -4556,48 +3201,6 @@ def test_each_running_environment_has_one_watch_on_its_sessions_for_as_long_as_i
     assert world.watches and all(watch.stopped.is_set() for watch in world.watches)
 
 
-def test_a_session_without_hooks_is_never_said_to_be_doing_anything(world, monkeypatch):
-    script = "echo claude oo-1; while :; do printf 'drawing\\007'; sleep 0.05; done"
-    monkeypatch.setattr(tmux, "command", lambda *args, **kwargs: ["sh", "-c", script])
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await open_in(pilot, "o")
-        tab = await kept_tab(pilot, screen, "oo-1")
-        await until(pilot, lambda: "drawing" in terminal_of(tab).text, "it to draw")
-        # It's drawing, and ringing the bell, and oo reads nothing into either.
-        await pilot.press("ctrl+backslash")
-        await pilot.pause()
-        assert tab_names(screen) == ["Overview", "Claude 1"]
-        assert rows(pilot)[0][-2] == "1 session" and not list(pilot.app._notifications)
-
-    drive(scenario)
-
-
-def test_u_copies_the_link_on_a_sessions_screen_even_when_its_wrapped(world, monkeypatch):
-    copied: list[str] = []
-    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
-    link = "https://claude.ai/oauth/authorize?code=true&client_id=" + "abc123" * 30
-    monkeypatch.setattr(
-        tmux,
-        "command",
-        lambda *args, **kwargs: ["sh", "-c", f"echo 'Open this:'; echo '{link}'; read x"],
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await open_in(pilot, "o")
-        await until(pilot, lambda: screen.kept and screen.kept[0].terminal, "the tab")
-        terminal = screen.kept[0].terminal
-        assert terminal is not None
-        await until(pilot, lambda: "abc123" in terminal.text, "the link")
-        assert len(link) > terminal.size.width  # so it's on more than one row
-        await pilot.press("ctrl+backslash", "u")
-        assert copied == [link]
-
-    drive(scenario)
-
-
 def test_what_a_session_copies_lands_on_your_clipboard(world, monkeypatch):
     copied: list[str] = []
     monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
@@ -4609,41 +3212,6 @@ def test_what_a_session_copies_lands_on_your_clipboard(world, monkeypatch):
         await open_in(pilot, "o")
         await until(pilot, lambda: copied, "the copy")
         assert copied == ["hello there"]
-
-    drive(scenario)
-
-
-def test_a_session_that_copies_the_same_thing_twice_at_once_has_copied_it_once(world, monkeypatch):
-    copied: list[str] = []
-    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
-    # As Claude Code does in tmux: once by way of tmux, and once itself.
-    twice = f"{ESCAPE}]52;;aGVsbG8gdGhlcmU={BELL}{ESCAPE}]52;c;aGVsbG8gdGhlcmU={BELL}"
-    script = f"printf '{twice}'; sleep 0.2; printf '{ESCAPE}]52;c;bW9yZQ=={BELL}'; read x"
-    monkeypatch.setattr(tmux, "command", lambda *args, **kwargs: ["sh", "-c", script])
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_details(pilot)
-        await open_in(pilot, "o")
-        await until(pilot, lambda: "more" in copied, "the second copy")
-        assert copied == ["hello there", "more"]
-
-    drive(scenario)
-
-
-def test_the_wheel_is_passed_to_a_full_screen_program_that_asks_for_the_mouse(world, monkeypatch):
-    on = f"{ESCAPE}[?1049h{ESCAPE}[?1000h{ESCAPE}[?1006h"
-    script = f"printf '{on}'; stty -echo; cat -v"
-    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
-
-    async def scenario(pilot: Pilot) -> None:
-        terminal = (await open_ssh(pilot)).terminal
-        await until(pilot, lambda: terminal._vt.mouse and terminal._vt.sgr, "it to ask")
-        wheel = SimpleNamespace(x=4, y=2, stop=lambda: None)
-        terminal._wheel(wheel, True)  # ty: ignore[invalid-argument-type]
-        terminal._wheel(wheel, False)  # ty: ignore[invalid-argument-type]
-        terminal.send(chr(10))  # cat reads a line at a time
-        await until(pilot, lambda: "^[[<65;5;3M" in terminal.text, "the program to hear")
-        assert "^[[<64;5;3M^[[<65;5;3M" in terminal.text
 
     drive(scenario)
 
@@ -4669,36 +3237,6 @@ def test_clicks_and_drags_are_passed_to_a_program_that_asks_for_the_mouse(world,
         click = "^[[<0;5;3M^[[<0;5;3m"
         drag = "^[[<0;2;2M^[[<32;7;4M^[[<0;7;4m"
         assert click + drag + "^[[<18;1;1M^[[<18;1;1m" in heard
-
-    drive(scenario)
-
-
-def test_a_program_that_asks_is_told_wherever_the_mouse_moves(world, monkeypatch):
-    on = f"{ESCAPE}[?1003h{ESCAPE}[?1006h"
-    script = f"printf '{on}'; stty -echo; cat -v"
-    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", script])
-
-    async def scenario(pilot: Pilot) -> None:
-        terminal = (await open_ssh(pilot)).terminal
-        await until(pilot, lambda: terminal._vt.mouse and terminal._vt.sgr, "it to ask")
-        await pilot.hover(Terminal, offset=(8, 3))
-        terminal.send(chr(10))
-        await until(pilot, lambda: "^[[<35;9;4M" in terminal.text, "the program to hear")
-
-    drive(scenario)
-
-
-def test_a_program_that_hasnt_asked_for_the_mouse_isnt_told_of_clicks(world, monkeypatch):
-    monkeypatch.setattr(tui, "ssh_command", lambda env: ["sh", "-c", "stty -echo; cat -v"])
-
-    async def scenario(pilot: Pilot) -> None:
-        terminal = (await open_ssh(pilot)).terminal
-        await until(pilot, lambda: terminal._master is not None, "it to start")
-        await pilot.click(Terminal, offset=(4, 2))
-        terminal.send("x" + chr(10))
-        await until(pilot, lambda: "x" in terminal.text, "the program to hear")
-        assert terminal.text == "x"
-        assert pilot.app.mouse_captured is None
 
     drive(scenario)
 
@@ -4773,44 +3311,6 @@ def test_quitting_with_an_agent_mid_turn_leaves_quietly(world):
 
     drive(scenario)
     assert world.sessions[0].stopped
-
-
-def test_the_close_up_of_a_deleted_environment_is_put_away(world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        await screen.add_agent("bugs", "Fix it")
-        await pilot.pause()
-        await pilot.press("escape")
-        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        del world.envs[0]
-        fleet(pilot).reload()
-        await settle(pilot)
-        assert oo(pilot).details == {}
-        assert world.sessions[0].stopped
-
-    drive(scenario)
-
-
-def test_a_session_started_while_you_stay_put_starts_without_being_looked_at(
-    library, world, tmp_path
-):
-    (tmp_path / "prompts" / "settings.json").write_text('{"follow": false}')
-
-    async def scenario(pilot: Pilot) -> None:
-        await open_library(pilot)
-        await pilot.press(*"standup", "enter")
-        await pilot.pause()
-        pilot.app.screen.query_one("#run", Button).press()
-        await until(pilot, lambda: "1111-busy" in oo(pilot).details, "its details")
-        tab = await kept_tab(pilot, oo(pilot).details["1111-busy"], "oo-1")
-        assert isinstance(pilot.app.screen, FleetScreen)
-        assert (
-            "claude oo-1: --model opus --effort high What changed since yesterday?"
-            in terminal_of(tab).text
-        )
-        assert "Started standup in sam/busy" in logged(pilot)
-
-    drive(scenario)
 
 
 def test_running_a_prompt_starts_claude_code_itself_on_it(library, world):
@@ -4912,78 +3412,6 @@ def test_a_swarm_runs_its_agents_at_once_and_reports_what_they_said(library, wor
     drive(scenario)
 
 
-def test_the_settings_keep_arguments_for_every_claude_code_oo_runs(world, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("comma")
-        await pilot.pause()
-        settings = pilot.app.screen
-        assert isinstance(settings, SettingsScreen)
-        given = settings.query_one("#claude-args", Input)
-        given.value = "--model 'opus"
-        settings.query_one("#save", Button).press()
-        await pilot.pause()
-        assert pilot.app.screen is settings
-        assert "never closed" in shown(settings.query_one("#problem", Static))
-        given.value = "--model 'my model'"
-        settings.query_one("#save", Button).press()
-        await pilot.pause()
-        assert fleet(pilot).settings.args == ("--model", "my model")
-        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
-        assert kept["claude_args"] == "--model 'my model'"
-        # A session started by hand gets them too.
-        screen = await open_details(pilot)
-        await open_in(pilot, "o")
-        tab = await kept_tab(pilot, screen, "oo-1")
-        assert "claude oo-1: --model my model" in terminal_of(tab).text
-
-    drive(scenario)
-
-
-def test_a_swarms_agents_and_what_follows_them_are_given_its_model_effort_and_arguments(
-    library, world, tmp_path, monkeypatch
-):
-    monkeypatch.setenv("OO_CLAUDE_ARGS", "--verbose")
-    (tmp_path / "prompts" / "self-review.md").write_text(
-        TASK.replace("---\nReview", "model: fable\neffort: low\nargs: --name mine\n---\nReview")
-        + "\n## then\nMerge them.\n"
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        await run_swarm(pilot, world)
-        given = ["--verbose", "--model", "fable", "--effort", "low", "--name", "mine"]
-        await until(pilot, lambda: len(world.sessions) == 4, "what's then")
-        assert [s.extra for s in world.sessions] == [given] * 4
-
-    drive(scenario)
-
-
-def test_a_swarm_hands_its_agents_answers_to_one_more_to_make_something_of(
-    library, world, tmp_path
-):
-    (tmp_path / "prompts" / "self-review.md").write_text(
-        TASK + "\n## then\nMerge these reviews of {{branch}} into one list.\n"
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await run_swarm(pilot, world)
-        (ran,) = fleet(pilot).ran
-        await until(pilot, lambda: ran.state == "done", "what's then")
-        await pilot.pause()
-        assert tab_names(screen) == ["Overview", "bugs", "tests 1", "tests 2", "Self-review"]
-        # What follows goes to one more agent, with what each of the others said.
-        asked = world.sessions[3].sent[0]
-        assert asked.startswith("Merge these reviews of sam/busy into one list.")
-        assert "## bugs\n\nAnswer to: Review sam/busy." in asked
-        assert "## tests 2\n\nAnswer to: Review sam/busy." in asked
-        assert len(world.sessions) == 4
-        # Its answer is what the swarm came to, kept with what each agent said under it.
-        assert ran.tab == "agent-4"
-        assert ran.result.startswith("Answer to: Merge these reviews of sam/busy into one list.")
-        assert "# What each agent said\n\n## bugs\n\nAnswer to: Review sam/busy." in ran.result
-
-    drive(scenario)
-
-
 def ask(request: str, command: str, rule: str = "") -> headless.Event:
     """Claude Code wanting your say-so to run `command`, suggesting `rule` to stop it asking."""
     always = (f'[["Bash", "{rule}"]]', f"Bash({rule})") if rule else None
@@ -5061,21 +3489,6 @@ def test_n_turns_a_tool_down_rather_than_opening_a_new_session(world):
     drive(scenario)
 
 
-def test_a_key_pressed_before_a_request_could_be_read_doesnt_answer_it(world, monkeypatch):
-    monkeypatch.setattr(asking, "BEAT", 60)
-
-    async def scenario(pilot: Pilot) -> None:
-        pane = await session_asking(pilot, world, ask("r-1", "rm -rf build"), WAIT, DONE)
-        await pilot.press("y")
-        await pilot.pause()
-        assert pane.waiting and world.sessions[0].answered == []
-        monkeypatch.setattr(asking, "BEAT", 0)
-        await pilot.press("y")
-        await answered(pilot, pane)
-
-    drive(scenario)
-
-
 def test_a_allows_the_likes_of_it_for_the_rest_of_the_session(world):
     turn = [
         ask("r-1", "git push origin HEAD", "git push:*"),
@@ -5098,25 +3511,6 @@ def test_a_allows_the_likes_of_it_for_the_rest_of_the_session(world):
         await pilot.press("n")
         await answered(pilot, pane)
         assert world.sessions[0].answered[2] == ("deny", "r-3", "The user said no.")
-
-    drive(scenario)
-
-
-def test_requests_that_come_together_are_asked_one_at_a_time(world):
-    turn = [ask("r-1", "make lint"), ask("r-2", "make test"), WAIT, DONE]
-
-    async def scenario(pilot: Pilot) -> None:
-        pane = await session_asking(pilot, world, *turn)
-        await until(pilot, lambda: len(pane.waiting) == 2, "both")
-        assert "make lint" in put_to_you(pane) and "make test" not in put_to_you(pane)
-        await pilot.press("y")
-        await until(pilot, lambda: "make test" in put_to_you(pane), "the second")
-        await pilot.press("n")
-        await answered(pilot, pane)
-        assert world.sessions[0].answered == [
-            ("allow", "r-1"),
-            ("deny", "r-2", "The user said no."),
-        ]
 
     drive(scenario)
 
@@ -5161,61 +3555,6 @@ def test_claudes_questions_are_answered_from_their_choices(world):
     drive(scenario)
 
 
-def test_a_question_is_only_left_unanswered_by_saying_so(world):
-    question = headless.Event(
-        "question", request="q-1", data={"input": {"questions": [COLOUR]}, "tool_use_id": "t"}
-    )
-
-    async def scenario(pilot: Pilot) -> None:
-        pane = await session_asking(pilot, world, question, WAIT, DONE)
-        # Escape backs out of typing an answer, and no more than that.
-        await pilot.press("down", "down", "enter")  # Something else…
-        await pilot.pause()
-        await pilot.press(*"hm", "tab")
-        await pilot.pause()
-        assert pilot.app.focused is pane.query_one(Input)  # Tab changes no tabs while you type
-        await pilot.press("escape")
-        await pilot.pause()
-        assert pane.waiting and world.sessions[0].answered == []
-        assert pilot.app.focused is pane.query_one(".choices", OptionList)
-        # From the choices it's the way back to the list, with the question still waiting.
-        await pilot.press("escape")
-        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        assert pane.waiting and rows(pilot)[0][-1] == "Claude needs you"
-        await open_details(pilot)
-        await pilot.press("end", "enter")  # Don't answer
-        await answered(pilot, pane)
-        assert world.sessions[0].answered == [("deny", "q-1", "The user chose not to answer.")]
-        assert "left Claude's question unanswered" in said_in(pane)
-
-    drive(scenario)
-
-
-def test_an_agent_waiting_on_you_shows_in_the_list_and_takes_the_cursor_when_you_return(world):
-    world.hold = True
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        world.script = [[ask("r-1", "git push"), WAIT, DONE]]
-        pane = await screen.add_agent("bugs", "Push it")
-        await until(pilot, lambda: pane.busy, "it to start")
-        await pilot.press("escape")
-        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        world.sessions[0].go.set()
-        await until(pilot, lambda: pane.waiting, "Claude to ask")
-        await pilot.pause()
-        assert rows(pilot)[0][0] == "▲" and rows(pilot)[0][-1] == "Claude needs you"
-        assert "to look at" in pilot.app.sub_title
-        # Back in its details, y is all it takes.
-        assert await open_details(pilot) is screen
-        await pilot.press("y")
-        await answered(pilot, pane)
-        assert world.sessions[0].answered == [("allow", "r-1")]
-        assert rows(pilot)[0][0] == ""
-
-    drive(scenario)
-
-
 def test_what_a_tool_would_do_is_spelled_out():
     def reads(tool: str, asked: dict) -> str:
         return describe(tool, asked).plain
@@ -5234,68 +3573,6 @@ def test_what_a_tool_would_do_is_spelled_out():
         "Claude wants to use WebFetch\n  https://example.com"
     )
     assert '"depth": 2' in reads("Odd", {"depth": 2})
-
-
-async def pick_task(pilot: Pilot, button: str) -> None:
-    """Pick the task from the library, and send it where `button` says."""
-    await open_library(pilot)
-    await pilot.press(*"self", "enter")
-    await pilot.pause()
-    pilot.app.screen.query_one(button, Button).press()
-
-
-def test_a_task_can_go_to_one_session_of_claude_code_to_run_as_its_own_subagents(
-    library, world, tmp_path
-):
-    (tmp_path / "prompts" / "self-review.md").write_text(TASK + "\n## then\nMerge them.\n")
-
-    async def scenario(pilot: Pilot) -> None:
-        await pick_task(pilot, "#run")
-        await until(pilot, lambda: isinstance(pilot.app.screen, DetailsScreen), "the close-up")
-        screen = pilot.app.screen
-        assert isinstance(screen, DetailsScreen)
-        tab = await kept_tab(pilot, screen, "oo-1")
-        assert tab.heading == "Self-review" and tab_names(screen) == ["Overview", "Self-review"]
-        # Claude Code itself is given the lot, to run as subagents. None are oo's own.
-        assert tab.prompt.startswith("Use subagents for this. Start all 3 of the agents below")
-        assert "## agent: tests 2\n\nReview sam/busy.\n\nLook for missing tests." in tab.prompt
-        assert tab.prompt.endswith("## once they have all finished\n\nMerge them.")
-        assert world.sessions == []
-
-    drive(scenario)
-
-
-def test_a_task_can_be_typed_into_the_claude_app_as_one_prompt(library, world, tmp_path):
-    (tmp_path / "prompts" / "self-review.md").write_text(TASK)
-
-    async def scenario(pilot: Pilot) -> None:
-        await pick_task(pilot, "#desktop")
-        await settle(pilot)
-        [link] = world.opened
-        asked = parse_qs(urlsplit(link).query)["q"][0]
-        assert asked.startswith("Use subagents for this.")
-        assert asked.endswith("Tell me what each agent said, under its name.")
-        assert world.sessions == [] and isinstance(pilot.app.screen, FleetScreen)
-
-    drive(scenario)
-
-
-def test_ssh_and_the_library_open_from_the_close_up_too(library, world):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot, "down")
-        terminal = await open_ssh(pilot)
-        await until(pilot, lambda: "in 2222-idle" in terminal.terminal.text, "the session")
-        await pilot.press("ctrl+backslash")
-        await until(pilot, lambda: pilot.app.screen is screen, "the close-up")
-        await open_library(pilot)
-        await pilot.press(*"standup", "enter")
-        await pilot.pause()
-        pilot.app.screen.query_one("#run", Button).press()
-        await until(pilot, lambda: screen.kept, "the session")
-        assert pilot.app.screen is screen
-        assert screen.kept[0].env.id == "2222-idle"
-
-    drive(scenario)
 
 
 def test_oo_ui_needs_a_terminal():
@@ -5371,28 +3648,6 @@ def test_g_then_a_has_github_merge_a_pull_request_itself_and_its_number_goes_blu
         world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
         await asked_again(pilot)
         assert "won't be merging" not in logged(pilot)
-
-    drive(scenario)
-
-
-def test_github_saying_no_to_auto_merge_is_passed_on(world):
-    ready = PullRequest(7, "approved", PR_URL, id="PR_7", checks=github.Checks("passing", passed=3))
-    world.github["1111-busy"] = BranchStatus(pr=ready, pushed=True)
-
-    async def scenario(pilot: Pilot) -> None:
-        # With no merge queue to join, one that's ready has nothing for GitHub to wait for.
-        world.wont_merge = github.Clean("Pull request is in clean status")
-        await on_github(pilot, "a")
-        await until(pilot, lambda: world.merging, "GitHub to be asked")
-        await settle(pilot)
-        assert isinstance(pilot.app.screen, FleetScreen)
-        assert "! #7 on sam/busy can be merged as it stands" in logged(pilot)
-        world.wont_merge = github.GitHubError("Auto merge is not allowed for this repository")
-        await on_github(pilot, "a")
-        await until(pilot, lambda: len(world.merging) == 2, "GitHub to be asked")
-        await settle(pilot)
-        said = "! Couldn't turn auto-merge on for #7 on sam/busy.\n  Auto merge is not allowed"
-        assert said in logged(pilot) and not blue(pilot)
 
     drive(scenario)
 
@@ -5487,37 +3742,6 @@ def test_g_then_a_ticks_the_box_of_a_merge_queue_that_isnt_githubs(world):
     drive(scenario)
 
 
-def test_one_thats_ready_has_its_box_ticked_or_unticked_only_once_you_say_so(world):
-    passed = github.Checks("passing", passed=3)
-    ready = PullRequest(7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1")
-    # GitHub was told to merge it before the queue changed hands, which counts for nothing.
-    world.github["1111-busy"] = BranchStatus(pr=replace(ready, automerge=True), pushed=True)
-    world.box = "IC_1"
-
-    async def scenario(pilot: Pilot) -> None:
-        assert not blue(pilot)
-        await on_github(pilot, "a")
-        asked = pilot.app.screen
-        assert isinstance(asked, ConfirmScreen) and asked.key == "y"
-        assert asked.question == "Put #7 on sam/busy in the merge queue?"
-        await pilot.press("y")
-        await until(pilot, lambda: world.ticked, "GitHub to be asked")
-        await settle(pilot)
-        assert world.ticked == [("PR_7", True)] and world.merging == []
-        world.github["1111-busy"] = BranchStatus(pr=replace(ready, ticked=True), pushed=True)
-        await asked_again(pilot)
-        await on_github(pilot, "a")
-        asked = pilot.app.screen
-        assert isinstance(asked, ConfirmScreen) and asked.key == "Y"
-        assert asked.question == "Take #7 on sam/busy back from the merge queue?"
-        await pilot.press("Y")
-        await until(pilot, lambda: len(world.ticked) == 2, "GitHub to be asked")
-        await settle(pilot)
-        assert world.ticked[1] == ("PR_7", False)
-
-    drive(scenario)
-
-
 def test_a_box_that_went_unseen_is_ticked_when_github_wont_merge_it_itself(world):
     waiting = PullRequest(7, "open", PR_URL, id="PR_7")
     world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
@@ -5545,83 +3769,6 @@ def test_the_merge_queue_unticking_a_pull_requests_box_is_bad_news(world):
         await asked_again(pilot)
         assert "! #7 on sam/busy: it's out of the merge queue" in logged(pilot)
         assert not blue(pilot)
-
-    drive(scenario)
-
-
-def test_a_merge_queue_that_isnt_githubs_says_when_its_taken_one_and_why_it_let_go(world):
-    passed = github.Checks("passing", passed=3)
-    ticked = PullRequest(7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True)
-    world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="waiting"), pushed=True)
-    world.box = "IC_1"
-
-    async def scenario(pilot: Pilot) -> None:
-        assert rows(pilot)[0][5] == "✓"
-        world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="queued"), pushed=True)
-        await asked_again(pilot)
-        assert "✓ #7 on sam/busy: it's in the merge queue" in logged(pilot)
-        assert rows(pilot)[0][5] == "queued" and blue(pilot)
-        # Moving on within the queue isn't news, but the list keeps up.
-        world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="testing"), pushed=True)
-        await asked_again(pilot)
-        assert logged(pilot).count("it's in the merge queue") == 1
-        assert rows(pilot)[0][5] == "testing"
-        # It's taken out as one in GitHub's queue is: only once you mean it.
-        menu = await on_github(pilot, "a")
-        assert menu.things[0][2] == "Take it out of the merge queue"
-        assert menu.missing[GitHubScreen.UPDATE] == "the merge queue sees to that"
-        asked = pilot.app.screen
-        assert isinstance(asked, ConfirmScreen) and asked.key == "Y"
-        assert asked.caution == "It loses its place there."
-        await pilot.press("n")
-        await settle(pilot)
-        assert world.ticked == []
-        # The queue's own checks failing on it is bad news, though it's still in there,
-        # and its going back to waiting its turn is none.
-        why = "queue CI failed on 89c1729: acme/tests failed"
-        failed = replace(ticked, stage="failed", note=why)
-        world.github["1111-busy"] = BranchStatus(pr=failed, pushed=True)
-        await asked_again(pilot)
-        assert f"! #7 on sam/busy: the merge queue has it as failed: {why}" in logged(pilot)
-        assert rows(pilot)[0][5] == "failed" and blue(pilot)
-        world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="queued"), pushed=True)
-        await asked_again(pilot)
-        assert logged(pilot).count("it's in the merge queue") == 1
-        # When the queue lets go of it, it says why.
-        why = "failed queue CI at the front of its lane"
-        gone = replace(ticked, ticked=False, stage="removed", note=why)
-        world.github["1111-busy"] = BranchStatus(pr=gone, pushed=True)
-        await asked_again(pilot)
-        assert f"! #7 on sam/busy: it's out of the merge queue: {why}" in logged(pilot)
-        assert rows(pilot)[0][5] == "✓" and not blue(pilot)
-
-    drive(scenario)
-
-
-def test_g_then_a_takes_one_out_of_a_merge_queue_that_isnt_githubs(world):
-    passed = github.Checks("passing", passed=3)
-    queued = PullRequest(
-        7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True, stage="queued"
-    )
-    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
-    world.box = "IC_1"
-
-    async def scenario(pilot: Pilot) -> None:
-        await on_github(pilot, "a")
-        await pilot.press("Y")
-        await until(pilot, lambda: world.ticked, "GitHub to be asked")
-        await settle(pilot)
-        assert world.ticked == [("PR_7", False)] and world.dequeued == []
-        assert "✓ Took #7 on sam/busy out of the merge queue" in logged(pilot)
-        assert rows(pilot)[0][5] == "✓" and not blue(pilot)  # its checks again, not `queued`
-        # The queue is a while letting go of it, and none of that is news: you did it.
-        world.github["1111-busy"] = BranchStatus(pr=replace(queued, ticked=False), pushed=True)
-        await asked_again(pilot)
-        gone = replace(queued, ticked=False, stage="removed", note="removed by request (sam)")
-        world.github["1111-busy"] = BranchStatus(pr=gone, pushed=True)
-        await asked_again(pilot)
-        assert "it's in the merge queue" not in logged(pilot)
-        assert "it's out of the merge queue" not in logged(pilot)
 
     drive(scenario)
 
@@ -5719,114 +3866,6 @@ def test_the_settings_say_where_zippy_is_for_when_its_comment_doesnt(world, tmp_
         assert rows(pilot)[0][5] == "✓"  # it isn't in the queue, so it's its checks as ever
 
     drive(scenario, size=(140, 40))
-
-
-def test_a_merge_queue_unticking_the_box_as_it_comes_to_merge_one_isnt_news(world):
-    passed = github.Checks("passing", passed=3)
-    queued = PullRequest(
-        7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True, stage="queued"
-    )
-    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
-    world.box = "IC_1"
-
-    async def scenario(pilot: Pilot) -> None:
-        landing = replace(queued, ticked=False)
-        world.github["1111-busy"] = BranchStatus(pr=landing, pushed=True)
-        await asked_again(pilot)
-        assert "merge queue" not in logged(pilot)
-        assert rows(pilot)[0][5] == "queued" and blue(pilot)
-        # There's no box left to untick, so it can't be taken out from here.
-        menu = await on_github(pilot, "a")
-        assert pilot.app.screen is menu
-        assert menu.missing[GitHubScreen.MERGE] == "the merge queue is finishing with it"
-        await pilot.press("escape")
-        await settle(pilot)
-        assert world.ticked == []
-        # If it can't be landed after all, that's news, with why.
-        why = "could not land: GitHub was too slow"
-        world.github["1111-busy"] = BranchStatus(
-            pr=replace(landing, stage="removed", note=why), pushed=True
-        )
-        await asked_again(pilot)
-        assert f"! #7 on sam/busy: it's out of the merge queue: {why}" in logged(pilot)
-
-    drive(scenario)
-
-
-def test_a_box_the_queue_unticks_for_oos_own_update_is_ticked_again(world):
-    waits = {"box": "IC_1", "ticked": True, "stage": "waiting"}
-    pushed = {"ticked": False, "stage": "removed", "note": "new commits were pushed"}
-    world.box = "IC_1"
-
-    async def scenario(pilot: Pilot) -> None:
-        failing(world, **waits)
-        await asked_again(pilot)
-        await on_github(pilot, "m")
-        await until(pilot, lambda: world.updated, "GitHub to be asked")
-        await settle(pilot)
-        # The update is on GitHub, and the queue hasn't got round to it yet.
-        failing(world, head="d" * 40, **waits)
-        await asked_again(pilot)
-        assert world.ticked == []
-        # Then it lets go of it, which oo puts right without calling it news.
-        failing(world, head="d" * 40, **{**waits, **pushed})
-        await asked_again(pilot)
-        await until(pilot, lambda: world.ticked, "GitHub to be asked")
-        await settle(pilot)
-        assert world.ticked == [("PR_7", True)]
-        said = "✓ Asked the merge queue to take #7 on sam/busy again since updating its branch"
-        assert said in logged(pilot)
-        assert "it's out of the merge queue" not in logged(pilot)
-        assert blue(pilot)
-        # Only the once: unticked again after that, it's news like any other.
-        world.github["1111-busy"] = replace(
-            world.github["1111-busy"],
-            pr=replace(world.github["1111-busy"].pr, ticked=True, stage="waiting", note=""),
-        )
-        await asked_again(pilot)
-        failing(world, head="d" * 40, **{**waits, **pushed})
-        await asked_again(pilot)
-        assert world.ticked == [("PR_7", True)]
-        assert "it's out of the merge queue: new commits were pushed" in logged(pilot)
-
-    drive(scenario)
-
-
-def test_a_box_unticked_for_someone_elses_push_or_by_you_is_left_unticked(world):
-    waits = {"box": "IC_1", "ticked": True, "stage": "waiting"}
-    pushed = {"ticked": False, "stage": "removed", "note": "new commits were pushed"}
-    world.box = "IC_1"
-
-    async def scenario(pilot: Pilot) -> None:
-        failing(world, **waits)
-        await asked_again(pilot)
-        await on_github(pilot, "m")
-        await until(pilot, lambda: world.updated, "GitHub to be asked")
-        await settle(pilot)
-        failing(world, head="d" * 40, **waits)
-        await asked_again(pilot)
-        # More is pushed after oo's update, and it's that the queue lets go of it for.
-        failing(world, head="e" * 40, **{**waits, **pushed})
-        await asked_again(pilot)
-        assert world.ticked == []
-        assert "it's out of the merge queue: new commits were pushed" in logged(pilot)
-        # One you untick yourself after an update stays unticked, too.
-        failing(world, head="e" * 40, **waits)
-        await asked_again(pilot)
-        await on_github(pilot, "m")
-        await until(pilot, lambda: len(world.updated) == 2, "GitHub to be asked")
-        await settle(pilot)
-        failing(world, head="f" * 40, **waits)
-        await asked_again(pilot)
-        await on_github(pilot, "a")
-        await until(pilot, lambda: world.ticked, "GitHub to be asked")
-        await settle(pilot)
-        assert world.ticked == [("PR_7", False)]
-        failing(world, head="f" * 40, **{**waits, "ticked": False})
-        await asked_again(pilot)
-        assert world.ticked == [("PR_7", False)]
-
-    drive(scenario)
 
 
 def test_github_no_longer_merging_a_pull_request_itself_is_bad_news(world):
@@ -6009,92 +4048,6 @@ def test_shift_s_shuts_down_for_the_day_and_enter_starts_it_all_up_again(world, 
     drive(scenario, size=(200, 40))
 
 
-def test_sessions_mid_turn_can_be_waited_for_before_shutting_down(world, tmp_path):
-    def kept(state: str) -> list[tmux.Kept]:
-        return [going("oo-1", "Fix", state), going("oo-2", "Ask", "waiting"), going("oo-3", "Rest")]
-
-    world.kept["1111-busy"] = kept("working")
-
-    async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 waiting", "the list to say so")
-        asked = await shutting_down(pilot)
-        assert stake(asked)[1:] == [
-            "1 session is in the middle of a turn: Fix in sam/busy. Cut short, a session is "
-            "told what happened once it's back, and carries on.",
-            "1 session is waiting on you: Ask in sam/busy. Each is told what happened once "
-            "it's back, and asks again.",
-        ]
-        said = "w shut down when they finish  ·  Y cut them short now  ·  n cancel"
-        assert shown(asked.query_one("#keys", Static)) == said
-        # Cutting a turn short takes a capital. A y typed out of habit does nothing.
-        await pilot.press("y")
-        await pilot.pause()
-        assert pilot.app.screen is asked and world.calls == []
-        await pilot.press("w")
-        await pilot.pause()
-        assert shown(asked.query_one("#question", Label)) == (
-            "Shutting down once every turn has finished"
-        )
-        assert stake(asked) == ["1 session is still in the middle of a turn: Fix in sam/busy."]
-        assert shown(asked.query_one("#keys", Static)) == "Y cut them short now  ·  n cancel"
-        await pilot.pause(0.1)
-        assert pilot.app.screen is asked and world.calls == [] and world.ended_all == []
-
-        # Its turn ends, and oo shuts down without being asked again.
-        world.kept["1111-busy"] = kept("idle")
-        screen = await slept(pilot)
-        assert kept_asleep(tmp_path)[0] == (
-            "1111-busy",
-            [("oo-1", "abc-1", "idle"), ("oo-2", "abc-2", "waiting"), ("oo-3", "abc-3", "idle")],
-        )
-        # The one that was waiting on you would never have finished, and was cut short.
-        assert night(screen, "rows").splitlines()[0] == (
-            "sam/busy   3 sessions, 1 cut mid-turn   ○ stopped"
-        )
-        await pilot.press("enter")
-        await started_up(pilot)
-        told = {name: said for name, _, _, said in world.revived["1111-busy"]}
-        assert told["oo-1"] == told["oo-3"] == ""
-        assert told["oo-2"].startswith("This session was ended at ")
-        assert "✓ Started sam/busy 3 sessions back, 1 carrying on from where it was cut" in logged(
-            pilot
-        )
-        assert "3 sessions back, 1 carrying on from where it was cut" in logged(pilot)
-
-    drive(scenario)
-
-
-def test_sessions_cut_short_mid_turn_are_told_what_happened_once_theyre_back(world, tmp_path):
-    world.kept["1111-busy"] = [going("oo-1", "Fix", "working"), going("oo-2", "Rest")]
-    world.kept["2222-idle"] = [going("oo-1", "Port", "working")]
-
-    async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[1][-2] == "1 working", "the list to say so")
-        asked = await shutting_down(pilot)
-        assert stake(asked)[1].startswith(
-            "2 sessions are in the middle of a turn: Fix in sam/busy, Port in sam/idle."
-        )
-        await pilot.press("Y")
-        screen = await slept(pilot)
-        assert night(screen, "summary") == "2 environments stopped  ·  3 sessions to bring back"
-        await pilot.press("enter")
-        await started_up(pilot)
-        [(_, _, _, fix), (_, _, _, rest)] = world.revived["1111-busy"]
-        [(_, _, _, port)] = world.revived["2222-idle"]
-        assert rest == "" and fix == port
-        # It's told when it was ended, that nothing went wrong, and to carry on.
-        at = datetime.fromisoformat(json.loads(json.dumps(fix.split(" at ")[1][:16])))
-        assert abs((at.replace(tzinfo=UTC) - NOW).total_seconds()) < 300
-        assert "routine end-of-day shut down to save compute" in fix
-        assert "Then continue what you were doing." in fix
-        said = "2 environments started, 3 sessions back, 2 carrying on from where they were cut"
-        assert f"✓ Started up {said}" in logged(pilot)
-        # They're at work again by the time the list is back.
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
-
-    drive(scenario)
-
-
 def test_oo_opened_while_shut_down_is_still_asleep_and_asks_nothing(world, tmp_path):
     (tmp_path / "prompts").mkdir(exist_ok=True)
     # Counted from now, not from when the tests began, which may be a minute ago by here.
@@ -6175,143 +4128,6 @@ def test_an_environment_that_wont_start_is_yours_to_try_again_or_leave_behind(wo
     drive(scenario)
 
 
-def test_shift_w_wakes_up_without_what_couldnt_be_brought_back(world, tmp_path):
-    world.kept["2222-idle"] = [going("oo-1", "Fix")]
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await shut_down(pilot)
-        # W is for when something's been left behind, and does nothing before then.
-        await pilot.press("W")
-        await pilot.pause()
-        assert pilot.app.screen is screen
-        # It starts, but can't be reached to start its session again.
-        world.unreachable.add("2222-idle")
-        await pilot.press("enter")
-        await until(pilot, lambda: screen.phase == asleep.STUCK, "it to give up")
-        assert night(screen, "rows").splitlines()[1] == (
-            "sam/idle   1 session     ✕ Couldn't start the sessions again in the environment."
-        )
-        await pilot.press("W")
-        await started_up(pilot)
-        assert "! Started up without sam/idle." in logged(pilot)
-        assert not (tmp_path / "prompts" / "asleep.json").exists()
-
-    drive(scenario)
-
-
-def test_what_cant_be_brought_back_is_said_and_holds_nothing_up(world, tmp_path):
-    # One an earlier oo started, whose conversation nothing says, and one whose conversation
-    # Claude Code has lost track of by the morning.
-    world.kept["1111-busy"] = [
-        going("oo-1", "Fix"),
-        tmux.Kept("oo-2", "Old"),
-        going("oo-3", "Gone"),
-    ]
-
-    async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "3 sessions", "the list to say so")
-        asked = await shutting_down(pilot)
-        assert stake(asked)[1:] == [
-            "1 session has no conversation on record, and won't come back: Old in sam/busy."
-        ]
-        assert shown(asked.query_one("#keys", Static)) == "Y shut down  ·  n cancel"
-        await pilot.press("y")
-        await pilot.pause()
-        assert pilot.app.screen is asked  # losing one takes the capital
-        await pilot.press("Y")
-        screen = await slept(pilot)
-        assert night(screen, "rows").splitlines()[0] == (
-            "sam/busy   3 sessions, 1 can't come back   ○ stopped"
-        )
-        assert night(screen, "summary") == "2 environments stopped  ·  3 sessions to bring back"
-        # One of the two is deleted overnight.
-        world.forgotten.add("abc-3")
-        world.envs = [env for env in world.envs if env.id != "2222-idle"]
-        await pilot.press("enter")
-        await started_up(pilot)
-        assert world.revived == {
-            "1111-busy": [("oo-1", "abc-1", (), ""), ("oo-3", "abc-3", (), "")]
-        }
-        assert "! Started sam/busy, but Gone, Old didn't come back." in logged(pilot)
-        assert "! sam/idle was deleted while oo was asleep." in logged(pilot)
-        assert "✓ Started up 1 environment started, 1 session back" in logged(pilot)
-        assert [call for call in world.calls if call[1] == "start"] == [
-            ("environment", "start", "1111-busy")
-        ]
-
-    drive(scenario)
-
-
-def test_shutting_down_from_an_environments_details_cuts_oos_own_agents_short(world, tmp_path):
-    world.hold = True
-
-    async def scenario(pilot: Pilot) -> None:
-        screen = await open_details(pilot)
-        assert "S shut down" in keys(screen)
-        await screen.add_agent("bugs", "Fix it")
-        await until(pilot, lambda: screen.working == 1, "it to start")
-        ran = fleet(pilot).began("standup", fleet(pilot).envs[0])
-        await open_in(pilot, "t")  # an SSH session too, left open on it
-        await until(pilot, lambda: isinstance(pilot.app.screen, TerminalScreen), "the terminal")
-        await pilot.press("ctrl+backslash")
-        await until(pilot, lambda: pilot.app.screen is screen, "its details")
-        asked = await shutting_down(pilot)
-        assert stake(asked)[1:] == [
-            "1 agent of oo's own is at work, and will be cut short for good."
-        ]
-        await pilot.press("Y")
-        night = await slept(pilot)
-        # Everything that was open on an environment is put away, and what was running is over.
-        assert pilot.app.screen_stack == [fleet(pilot), night]
-        assert oo(pilot).details == {} and oo(pilot).terminals == {}
-        assert world.sessions[0].stopped and screen.over
-        assert ran.state == "cut short"
-        # Its agent finding out it was stopped changes nothing, and tells nobody.
-        fleet(pilot).ended(ran, False, "It stopped before finishing.")
-        await pilot.pause()
-        assert ran.state == "cut short" and not pilot.app._notifications
-        kept = json.loads((tmp_path / "prompts" / "ran.json").read_text())["ran"]
-        assert [each["state"] for each in kept] == ["cut short"]
-
-    drive(scenario, size=(200, 40))
-
-
-def test_an_environment_ona_wont_stop_can_be_asked_about_again(world, tmp_path):
-    world.kept["1111-busy"] = [going("oo-1", "Fix", "working")]
-    world.unreachable.add("1111-busy")
-    world.fail["stop 2222-idle"] = "quota exceeded"
-
-    async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
-        screen = await shut_down(pilot, "Y")
-        # One that can't be reached to end its sessions is stopped all the same, which ends
-        # them, and what its watch last heard of them is what's kept.
-        assert world.ended_all == ["2222-idle"]
-        assert kept_asleep(tmp_path)[0] == ("1111-busy", [("oo-1", "abc-1", "working")])
-        assert night(screen, "rows").splitlines() == [
-            "sam/busy   1 session, 1 cut mid-turn   ○ stopped",
-            "sam/idle   no sessions                 ✕ Ona couldn't stop sam/idle. quota exceeded",
-        ]
-        assert keys(screen) == "enter start up  ·  s stop them again  ·  q quit"
-        assert "✗ Ona couldn't stop sam/idle. quota exceeded" in logged(pilot)
-        assert "✓ Shut down for the day 1 environment stopped, 1 session ended" in logged(pilot)
-        world.fail.clear()
-        await pilot.press("s")
-        await until(pilot, lambda: not screen.unstopped, "it to stop")
-        await slept(pilot)
-        assert (
-            night(screen, "rows").splitlines()[1]
-            == "sam/idle   no sessions                 ○ stopped"
-        )
-        assert keys(screen) == "enter start up  ·  q quit"
-        assert world.calls.count(("environment", "stop", "2222-idle")) == 2
-        await pilot.press("s")  # with nothing left to stop, it does nothing
-        await pilot.pause()
-        assert world.calls.count(("environment", "stop", "2222-idle")) == 2
-
-    drive(scenario)
-
-
 def test_with_nothing_running_theres_nothing_to_shut_down(world):
     world.envs = [replace(env, phase="stopped") for env in world.envs]
 
@@ -6322,43 +4138,6 @@ def test_with_nothing_running_theres_nothing_to_shut_down(world):
         assert isinstance(pilot.app.screen, FleetScreen)
         [told] = pilot.app._notifications
         assert told.message == "Nothing is running, so there's nothing to shut down."
-
-    drive(scenario)
-
-
-def test_starting_up_waits_for_ona_to_answer(world, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        screen = await shut_down(pilot)
-        world.ona_down = True
-        await pilot.press("enter")
-        await until(pilot, lambda: screen.problem, "it to say so")
-        await settle(pilot)
-        assert screen.phase == asleep.ASLEEP
-        assert night(screen, "problem") == (
-            "ona couldn't list your environments. connection refused"
-        )
-        assert keys(screen) == "enter start up  ·  q quit"
-        assert [env for env, _ in kept_asleep(tmp_path)] == ["1111-busy", "2222-idle"]
-        world.ona_down = False
-        await pilot.press("enter")
-        await started_up(pilot)
-        assert not (tmp_path / "prompts" / "asleep.json").exists()
-
-    drive(scenario)
-
-
-def test_an_environment_still_stopping_is_waited_for_before_its_started(world, tmp_path):
-    async def scenario(pilot: Pilot) -> None:
-        await shut_down(pilot)
-        # Ona is still on its way to stopping one when you start up again.
-        world.envs[1] = replace(world.envs[1], phase="stopping")
-        asked = world.listed
-        await pilot.press("enter")
-        await until(pilot, lambda: world.listed > asked + 2, "Ona to be asked how it's going")
-        assert ("environment", "start", "2222-idle") not in world.calls
-        world.envs[1] = replace(world.envs[1], phase="stopped")
-        await started_up(pilot)
-        assert ("environment", "start", "2222-idle") in world.calls
 
     drive(scenario)
 

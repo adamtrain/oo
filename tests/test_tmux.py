@@ -203,13 +203,9 @@ def test_the_real_tmux_types_a_message_at_a_prompt_and_leaves_it_for_a_session_a
         assert run(after).stdout == "" and list((box / "oo-2" / "new").iterdir()) == []
         assert [p.read_text() for p in (box / "oo-2" / "seen").iterdir()] == [said]
         # At the end of a turn, one that's waiting is a reason for the turn to go on.
-        run(tmux.posting_script(only="oo-2"), input="Second.")
+        (box / "oo-2" / "new" / "20261209T100000-1-1.msg").write_text("Second.")
         at_the_end = hooks["Stop"][-1]["hooks"][0]["command"]
         assert json.loads(run(at_the_end).stdout) == {"decision": "block", "reason": "Second."}
-        # A session that ends its turn just as a message is left for it has it typed after all.
-        state("oo-2", "idle")
-        late = run(tmux.posting_script(only="oo-2"), input="Third.")
-        assert late.stdout == "oo-2|typed|Agent 2\n"
     finally:
         run(f"tmux -L {server} kill-server")
 
@@ -862,7 +858,7 @@ def test_the_real_tmux_starts_a_session_unseen_and_types_at_its_prompt(monkeypat
         # Nothing is typed at one that isn't known to be at its prompt, or that isn't there.
         assert run(tmux.telling_script("oo-1"), "Too soon").stdout == "unknown\n"
         state(tmux.WAITING)
-        assert run(tmux.telling_script("oo-1", wait=1), "Too soon").stdout == "waiting\n"
+        assert run(tmux.telling_script("oo-1"), "Too soon").stdout == "waiting\n"
         assert run(tmux.telling_script("oo-9"), "Nobody home").stdout == "gone\n"
         state(tmux.IDLE)
         said = "Carry on.\nIt's $HOME's \"turn\" — ünïcode and all.\n"

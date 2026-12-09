@@ -114,7 +114,7 @@ def test_counts_the_commits_no_branch_on_the_remote_has(repo, tmp_path):
     found = report(repo)
     assert found.unpushed == 1 and found.local == "1 commit to push and 2 uncommitted files"
     git(repo, "push", "-q", "origin", "sam/feat")
-    assert report(repo).unpushed == 0
-    assert report(repo).local == "2 uncommitted files"
+    found = report(repo)
+    assert found.unpushed == 0 and found.local == "2 uncommitted files"
     git(repo, "stash", "-q", "--include-untracked")
     assert report(repo).local == ""
