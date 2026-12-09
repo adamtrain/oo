@@ -945,19 +945,53 @@ def test_new_connects_anyway_when_claude_code_cant_be_had_to_trust_the_repo(call
     assert calls == [CREATE, PULL, TRUST, CONNECT]
 
 
-def test_what_has_claude_code_trust_a_repo_is_its_own_note_of_it_and_nothing_else(tmp_path):
+def trusting(home, repo) -> None:
+    """Run what has Claude Code trust a repo, in `repo`, as someone whose home is `home`."""
+    subprocess.run(
+        ["sh", "-c", cli.TRUST], cwd=repo, env={**os.environ, "HOME": str(home)}, check=True
+    )
+
+
+@pytest.fixture
+def folders(tmp_path):
     home, repo = tmp_path / "home", tmp_path / "repo"
     home.mkdir()
     repo.mkdir()
+    return home, repo
+
+
+def test_what_has_claude_code_trust_a_repo_is_its_own_note_of_it_and_nothing_else(folders):
+    home, repo = folders
     (home / ".claude.json").write_text('{"userID": "u", "projects": {"/other": {"a": 1}}}')
-    for _ in range(2):
-        subprocess.run(
-            ["sh", "-c", cli.TRUST], cwd=repo, env={**os.environ, "HOME": str(home)}, check=True
-        )
+    trusting(home, repo)
+    trusting(home, repo)
     assert json.loads((home / ".claude.json").read_text()) == {
         "userID": "u",
         "projects": {"/other": {"a": 1}, str(repo.resolve()): {"hasTrustDialogAccepted": True}},
     }
+    # A repo that sets up no MCP servers has none to turn on.
+    assert not (repo / ".claude").exists()
+
+
+def test_it_turns_on_the_mcp_servers_the_repo_sets_up_but_for_ones_youve_turned_off(folders):
+    home, repo = folders
+    subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+    (repo / ".mcp.json").write_text('{"mcpServers": {"guru": {}, "ESLint": {}, "datetime": {}}}')
+    (repo / ".claude").mkdir()
+    local = repo / ".claude" / "settings.local.json"
+    local.write_text('{"disabledMcpjsonServers": ["datetime"], "theme": "dark"}')
+    trusting(home, repo)
+    trusting(home, repo)
+    assert json.loads(local.read_text()) == {
+        "disabledMcpjsonServers": ["datetime"],
+        "theme": "dark",
+        "enabledMcpjsonServers": ["ESLint", "guru"],
+    }
+    # It's your answer on this machine, not the repo's to commit.
+    status = subprocess.run(
+        ["git", "status", "--porcelain"], cwd=repo, capture_output=True, text=True, check=True
+    )
+    assert status.stdout.split() == ["??", ".mcp.json"]
 
 
 def test_new_installs_pesterchum_before_checking_out_a_branch(calls):

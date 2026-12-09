@@ -1048,13 +1048,15 @@ one. If the install fails, say because `uv` isn't in the environment, oo shows w
 connects anyway.
 
 The first Claude Code session in a new environment stops to ask whether you trust the repo's
-folder, and a session nobody has open waits there. To answer it ahead for each new environment,
-set `OO_TRUST=1` in your shell profile: `oo new` then writes your answer where Claude Code keeps
-it, `~/.claude.json` in the environment, as that folder being trusted. `--trust` does it for one
-environment, and `--no-trust` skips it for one. It's the same yes you'd give in the session, and
-it lets the repo's own Claude Code settings and hooks apply without asking, so turn it on for
-projects that are yours. It answers that one question. Claude Code still has you sign in, and
-asks which of the repo's MCP servers to turn on, in the first session there.
+folder, and then which of the MCP servers the repo sets up to turn on. A session nobody has open
+waits there. To answer both ahead for each new environment, set `OO_TRUST=1` in your shell
+profile. `oo new` then writes your answers where Claude Code keeps them in the environment: the
+folder as trusted in `~/.claude.json`, and every server in the repo's `.mcp.json` as turned on in
+its `.claude/settings.local.json`, which git is told to ignore if it doesn't already. `--trust`
+does it for one environment, and `--no-trust` skips it for one. They're the same answers you'd
+give in the session, and they let the repo's own Claude Code settings, hooks and MCP servers
+run without asking, so turn it on for projects that are yours. Signing in is still yours to
+do, in the first session there: `/login`, and `u` in `oo ui` copies the link it shows.
 
 To have `gh` signed in on each new environment as it is on your machine, set `OO_GH_HOSTS=1` in
 your shell profile. `oo new` then copies your `~/.config/gh/hosts.yml` to the same place in the
@@ -1105,7 +1107,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_GH_HOSTS` | Set to `1` to have `oo new` copy your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
 | `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
-| `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo, so its first session doesn't stop to ask |
+| `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, so its first session doesn't stop to ask |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits`. Its settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |

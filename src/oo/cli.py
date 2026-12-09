@@ -877,8 +877,8 @@ def new(
         typer.Option(
             "--trust/--no-trust",
             envvar=TRUST_VAR,
-            help="Have Claude Code in it trust the repo, as you'd tell its first session there, "
-            "so that sessions start without asking.",
+            help="Have Claude Code in it trust the repo and turn on the MCP servers it sets up, "
+            "as you'd tell its first session there, so that sessions start without asking.",
         ),
     ] = False,
     group: Annotated[
@@ -1089,15 +1089,27 @@ def _install_pesterchum(env: Env) -> None:
         render.success(err, "Installed pesterchum", f"in {render.duration(done[0])}")
 
 
-# The shell that has Claude Code take the repo it's run in for a folder you trust, which is
-# what its first session there stops to ask, and nobody's looking at a session oo starts.
-# It's Claude Code's own note of your answer, in its own file, under the repo's folder.
+# The shell that has Claude Code take the repo it's run in for a folder you trust, and
+# turn on the MCP servers the repo sets up. Those are what its first session there stops
+# to ask, one after the other, and nobody's looking at a session oo starts. Each is Claude
+# Code's own note of your answer, where it keeps it: the first in its file at home, under
+# the repo's folder, and the second in the repo's local settings, which git is to ignore.
 TRUST = """set -e
 f="$HOME/.claude.json"
 [ -s "$f" ] || echo "{}" > "$f"
 tmp=$(mktemp)
 jq --arg at "$(pwd -P)" '.projects[$at].hasTrustDialogAccepted = true' "$f" > "$tmp"
 cat "$tmp" > "$f"
+if [ -s .mcp.json ]; then
+  l=.claude/settings.local.json
+  mkdir -p .claude
+  [ -s "$l" ] || echo "{}" > "$l"
+  jq --slurpfile mcp .mcp.json '.enabledMcpjsonServers = ((.enabledMcpjsonServers // [])
+    + (($mcp[0].mcpServers // {}) | keys) - (.disabledMcpjsonServers // []) | unique)' \
+    "$l" > "$tmp"
+  cat "$tmp" > "$l"
+  if [ -d .git ] && ! git check-ignore -q "$l"; then echo "/$l" >> .git/info/exclude; fi
+fi
 rm -f "$tmp"
 """
 TRUST_TIMEOUT = 120
