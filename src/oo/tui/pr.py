@@ -30,18 +30,21 @@ def number(pr: PullRequest) -> Text:
     return cell
 
 
-def queued(place: int, of: int = 0) -> str:
-    """Where it is in the merge queue, like `queued 3 of 22`."""
-    return f"queued {place} of {of}" if of >= place else f"queued {place}"
+def queued(place: int, of: int = 0, word: str = "queued") -> str:
+    """Where it is in the merge queue, like `queued 3 of 22`. `word` is the queue's own for
+    where it's got to, if it has one."""
+    return f"{word} {place} of {of}" if of >= place else f"{word} {place}"
 
 
 def place(pr: PullRequest, of: bool = False) -> str:
     """Where one in the merge queue is in it, like `queued 3`, or with `of`, `queued 3 of 22`.
-    A queue that isn't GitHub's own gives no places, so it's that queue's word for where
-    the pull request has got to: `queued`, or `failed` while its checks there have."""
-    if pr.queued is None:
-        return pr.stage or "queued"
-    return queued(pr.queued, pr.queue if of else 0)
+    A queue that isn't GitHub's own has its own word for where the pull request has got to:
+    `queued`, or `failed` while its checks there have. That's said in place of `queued`,
+    and alone where the queue couldn't be asked for the place."""
+    if pr.queued is not None:
+        return queued(pr.queued, pr.queue if of else 0)
+    word = pr.stage or "queued"
+    return queued(pr.place, pr.queue if of else 0, word) if pr.place else word
 
 
 def checks(pr: PullRequest, manual: bool = False) -> Text:
@@ -49,9 +52,9 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     or `✓`.
 
     One in the merge queue says where it is in that instead, like `queued 3`, or just
-    `queued` or `failed` where the queue isn't GitHub's and gives no places: its checks
-    are the queue's business by then. How long the queue is goes for every pull request in
-    it, so that's said once, by the list, and not here.
+    `queued` or `failed` where the queue isn't GitHub's and couldn't be asked for the
+    place: its checks are the queue's business by then. How long the queue is goes for
+    every pull request in it, so that's said once, by the list, and not here.
 
     `manual` is one you've left out of the updates oo makes to branches itself, which is
     said after, like `✕ 2 · no auto-update`: if its checks fail, having them run again is

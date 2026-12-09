@@ -497,6 +497,9 @@ class PullRequest:
     updated: datetime | None = None
     queued: int | None = None  # its place in the merge queue, counting from 1, if it's in one
     queue: int = 0  # how many are in that queue with it
+    # Its place in a merge queue that isn't GitHub's own, where that queue could be asked:
+    # see `zippy`. Nothing where it couldn't, or the pull request isn't in the line.
+    place: int = 0
     id: str = ""  # what GitHub knows it by, which is what it takes to change anything about it
     head: str = ""  # the latest commit on its branch
     base: str = ""  # the latest commit on the branch it's to be merged into

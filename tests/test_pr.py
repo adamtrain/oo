@@ -42,7 +42,7 @@ def test_checks_in_a_few_characters():
     assert pr.checks(pull(), manual=True).plain == "no auto-update"
     assert pr.checks(pull(queued=1), manual=True).plain == "queued 1"
     assert pr.checks(pull("merged"), manual=True).plain == ""
-    # A queue that isn't GitHub's gives no places, so it's that queue's word for it.
+    # A queue that isn't GitHub's has its own word for it, and no place unless it's asked.
     boxed = pull("approved", checks=Checks("passing", passed=4), box="IC_1", ticked=True)
     assert pr.checks(replace(boxed, stage="testing")).plain == "testing"
     assert pr.checks(replace(boxed, stage="queued")).style == render.BLUE
@@ -53,6 +53,13 @@ def test_checks_in_a_few_characters():
     assert pr.checks(replace(boxed, stage="failed")).style == render.AMBER
     # In the queue with its box unticked, as the queue leaves it on its way to merging.
     assert pr.checks(replace(boxed, ticked=False, stage="queued")).plain == "queued"
+    # Where the queue could be asked, its place there follows its word, as with GitHub's.
+    placed = replace(boxed, stage="queued", place=3, queue=78)
+    assert pr.checks(placed).plain == "queued 3" and pr.standing(placed) == "queued 3 of 78"
+    assert pr.checks(replace(placed, stage="failed")).plain == "failed 3"
+    assert pr.standing(replace(placed, stage="failed")) == "failed 3 of 78"
+    # And none where it isn't in the line it's said to be in, though the line has a length.
+    assert pr.standing(replace(placed, place=0)) == "queued"
     # Ticked and still waiting to go in, it's its checks as ever.
     assert pr.checks(replace(boxed, stage="waiting")).plain == "✓"
     assert pr.checks(boxed).plain == "✓"

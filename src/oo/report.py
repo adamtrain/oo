@@ -27,7 +27,7 @@ def pull_request(pr: PullRequest) -> dict[str, Any]:
         "url": pr.url,
         "title": pr.title,
         "conflicts": pr.conflicts,
-        "queued": pr.queued,
+        "queued": pr.queued if pr.queued is not None else pr.place or None,
         "automerge": pr.automerge,
         "ready": pr.ready,
     }

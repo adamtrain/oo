@@ -276,7 +276,7 @@ open in a browser to know:
 | Column | |
 | --- | --- |
 | **PR** | Its number, linked, and `draft`, `merged` or `closed` if it's one of those. The number is blue while GitHub is set to [merge it itself](#on-github), and while it's in the merge queue. `-` for a branch with no pull request. |
-| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. Then `no auto-update`, like `✕ 2 · no auto-update`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
+| **CI** | `✕ 2` with how many checks have failed, `» running` while some are still going, `✓` when they've all passed. Only the checks its merge waits on count. In the merge queue it's `queued 3` instead: where it is in the queue, and nothing about its checks. A queue that isn't GitHub's has its own word in place of `queued`, and no place unless [it can be asked](#zippy). Then `no auto-update`, like `✕ 2 · no auto-update`, for one you've left out of [automatic updates](#updating-a-branch) while those are on. |
 | **Review** | `changes: alex`, `approved`, `stale approval`, `in review` or `1 commented`, then `2 open` if review threads are unresolved. In the merge queue it's `queued`, in blue, and nothing else. It says how things stand and doesn't count approvals or who's still to answer. It's `approved` once an approval that stands is all the review GitHub wants before merging: while it still wants a code owner's, or another, it's `in review`. `changes` names whoever asked for changes and hasn't been asked to review again since: once they have, they're one more still to answer, and it's `in review`. |
 
 Only the checks a merge waits on count: the ones GitHub says are required of the pull
@@ -370,10 +370,10 @@ number is blue while the box is ticked, and oo asks first for one that's approve
 passing. oo tells the comment by its being a program's, with a box in it on or under a
 line that names the merge queue, and goes by nothing else in it to find it.
 
-Such a queue doesn't tell GitHub where a pull request is in it, so there's no place to
-show, or how long the queue is. What the comment says of the pull request stands in for
-that, where it has a line that starts by naming the merge queue and then gives a word for
-where things have got to. While that word is `queued`, `testing` or `failed`, the pull
+Such a queue doesn't tell GitHub where a pull request is in it, or how long the queue is:
+for [Zippy](#zippy), oo can ask the queue itself. What the comment says of the pull request
+is the rest, where it has a line that starts by naming the merge queue and then gives a
+word for where things have got to. While that word is `queued`, `testing` or `failed`, the pull
 request is in the queue, and is treated as one in GitHub's is: the CI column has the word
 in place of its checks, nothing is flagged, its branch is left alone, and `a` asks before
 taking it out. It's `failed` while the queue's own checks have failed on it, which the
@@ -393,6 +393,26 @@ branch](#updating-a-branch) pushes one. So when oo updates the branch of a pull 
 whose box is ticked, by itself or because you asked, and the queue unticks the box within
 five minutes, oo ticks it again and says so. It doesn't if anything else has been pushed
 to the branch since, or if you've changed the box yourself with `a`.
+
+##### Zippy
+
+Zippy is one such queue. Where a pull request is in its line, and how long the line is,
+are on Zippy's own site, which lets an Ona environment in as itself and nobody from
+outside. So once you've said where that site is, with `OO_ZIPPY`, oo asks it from inside
+one of the repository's environments that's running, over SSH, each time it has asked
+GitHub: the top line says `syncing Zippy` meanwhile. Then a pull request in the queue has
+its place after the queue's word for it, like `queued 3`, the corner under the list says
+how long the line is, like `mq length 78`, and taking one out says what place it loses.
+
+```sh
+export OO_ZIPPY=https://zippy.example.com
+```
+
+It's asked only where a pull request has the queue's box under it, and only at the address
+you gave: the environment tells that site who it is, so oo never takes the address from
+anything written on a pull request. Who it is goes from `ona` to `curl` inside the
+environment, and doesn't come back to your machine. With no environment running to ask
+from, or no answer, the list has the queue's word alone, as it does without `OO_ZIPPY`.
 
 ##### Updating a branch
 
@@ -1206,6 +1226,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add whenever oo runs Claude Code, like `--permission-mode acceptEdits`, in place of the auto mode it's otherwise in. `oo ui`'s settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |
+| `OO_ZIPPY` | Where [Zippy](#zippy)'s site is, like `https://zippy.example.com`, for `oo ui` to ask it where your pull requests are in the merge queue, and how long that is |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
 ## How it works

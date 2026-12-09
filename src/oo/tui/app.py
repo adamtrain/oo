@@ -24,7 +24,7 @@ from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import DataTable, Static
 
-from .. import attention, claude, github, judge, ona, prompts, render, ssh, store, tmux
+from .. import attention, claude, github, judge, ona, prompts, render, ssh, store, tmux, zippy
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
 from ..envs import Env, branch_prefix, by_branch
@@ -186,7 +186,7 @@ class FleetScreen(Screen[None]):
         self._listed = 0.0  # when Ona last gave us the list, on the monotonic clock
         self._loading = False
         self._again = False  # whether to ask again once what's being asked has answered
-        self._asking = ""  # who's being asked just now, Ona or GitHub, if either is
+        self._asking = ""  # who's being asked just now, if anyone: Ona, GitHub or Zippy
         self._spinner: Timer | None = None
         self._frame = 0
         self._answered = False  # whether Ona has ever given us the list
@@ -622,6 +622,11 @@ class FleetScreen(Screen[None]):
         except GitHubError as e:
             self.on_ui(self._github_failed, str(e))
             return
+        if zippy.wanted(found):
+            # A merge queue that isn't GitHub's says where each pull request is in its line,
+            # and how long that is, only on its own site: asked next, and said apart.
+            self.on_ui(self.asking, zippy.NAME)
+            found = zippy.placed(envs, found)
         self.on_ui(self._github_answered, found, sent)
 
     def _loaded(self, envs: list[Env]) -> None:
@@ -1215,9 +1220,10 @@ class FleetScreen(Screen[None]):
             return
         elif pull.in_queue:
             change = OFF
+            place = pr.queued(pull.place, pull.queue, "").strip() if pull.place else ""
             asked = ConfirmScreen(
                 f"Take {where} out of the merge queue?",
-                "It loses its place there.",
+                f"It loses its place there, {place}." if place else "It loses its place there.",
                 yes="Take it out",
             )
         elif pull.box and pull.ticked and pull.ready and not pull.stage:

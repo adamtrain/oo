@@ -1,0 +1,161 @@
+from __future__ import annotations
+
+import json
+from dataclasses import replace
+
+import pytest
+from conftest import raw_env
+
+from oo import ssh, zippy
+from oo.envs import Env
+from oo.github import BranchStatus, PullRequest
+from oo.zippy import Line
+
+SITE = "https://zippy.example.com"
+REPO = ("acme", "widgets")
+URL = "https://github.com/acme/widgets/pull/"
+
+
+def said(*numbers: int, owner: str = "acme", repo: str = "widgets") -> str:
+    """What the site sends back for a queue with those pull requests in it, in that order."""
+    entries = [
+        {"position": at, "pr": {"number": number, "url": f"{URL}{number}"}, "status": "queued"}
+        for at, number in enumerate(numbers, 1)
+    ]
+    queue = {"owner": owner, "repo": repo, "branch": "main"}
+    return json.dumps({"queue": queue, "entries": entries, "waiting": [{"pr": {"number": 99}}]})
+
+
+def boxed(number: int, stage: str = "queued", **more) -> PullRequest:
+    said = {"box": "IC_1", "ticked": True, "stage": stage, **more}
+    return PullRequest(number, "approved", f"{URL}{number}", **said)
+
+
+@pytest.fixture
+def asked(monkeypatch):
+    """Zippy's site, set and answering: what was asked from which environment, and what it
+    says back, which is yours to change. None for an environment that can't ask."""
+    monkeypatch.setenv(zippy.VAR, SITE)
+    calls: list[tuple[str, str]] = []
+    answers: dict[str, str | None] = {}
+
+    def capture(env_id, command, *, failed, timeout=60, data=None):
+        calls.append((env_id, command))
+        answer = answers.get(env_id, answers.get(""))
+        if answer is None:
+            raise ssh.SshError(failed)
+        return answer
+
+    monkeypatch.setattr(ssh, "capture", capture)
+    return calls, answers
+
+
+def test_the_site_is_only_what_you_said_it_is(monkeypatch):
+    monkeypatch.delenv(zippy.VAR, raising=False)
+    assert zippy.site() == ""
+    monkeypatch.setenv(zippy.VAR, f" {SITE}/ ")
+    assert zippy.site() == SITE
+    # Only the plain address of a site: it goes in a command, and it's told who you are.
+    for odd in ("http://zippy.example.com", f"{SITE}/api", f"{SITE}; rm -rf ~", "$(whoami)"):
+        monkeypatch.setenv(zippy.VAR, odd)
+        assert zippy.site() == ""
+
+
+def test_the_line_is_each_pull_requests_place_and_how_many_there_are():
+    line = zippy.parse(said(41, 7, 12), REPO)
+    assert line == Line({41: 1, 7: 2, 12: 3}) and line.long == 3
+    assert zippy.parse(said(), REPO) == Line({})  # nobody in it
+    # Whatever the repository is called there, in whatever case.
+    assert zippy.parse(said(7, owner="Acme", repo="Widgets"), REPO) == Line({7: 1})
+    # Without a place given, it's where it comes.
+    queue = {"owner": "acme", "repo": "widgets"}
+    loose = json.dumps({"queue": queue, "entries": [{"pr": {"number": 7}}]})
+    assert zippy.parse(loose, REPO) == Line({7: 1})
+
+
+def test_what_isnt_this_repositorys_line_is_nothing():
+    assert zippy.parse(said(7, repo="gadgets"), REPO) is None
+    assert zippy.parse(json.dumps({"entries": [{"pr": {"number": 7}}]}), REPO) is None
+    for odd in ("", "Protected by Vercel", "[]", '{"entries": 3}', '{"error": "no"}'):
+        assert zippy.parse(odd, REPO) is None
+
+
+def test_asking_is_from_inside_an_environment_as_that_environment(asked):
+    calls, answers = asked
+    answers[""] = said(41, 7)
+    assert zippy.ask("e1", REPO) == Line({41: 1, 7: 2})
+    [(env_id, command)] = calls
+    assert env_id == "e1"
+    # Who it is comes from Ona, made out to the site, and goes down a pipe to curl.
+    assert command.startswith(f"ona idp token --audience {SITE} | ")
+    assert command.endswith(f"curl -fsS -m 10 -H @- {SITE}/api/queue")
+    answers[""] = None
+    assert zippy.ask("e1", REPO) is None  # the environment can't be reached, or it won't say
+
+
+def test_nothing_is_asked_until_you_say_where_the_site_is(asked, monkeypatch):
+    calls, answers = asked
+    answers[""] = said(7)
+    monkeypatch.delenv(zippy.VAR)
+    statuses = {"e1": BranchStatus(pr=boxed(7))}
+    assert zippy.ask("e1", REPO) is None and not zippy.wanted(statuses) and calls == []
+    monkeypatch.setenv(zippy.VAR, SITE)
+    assert zippy.wanted(statuses)
+    # And only for a pull request with a merge queue's box: GitHub's own queue says it all.
+    plain = PullRequest(7, "approved", f"{URL}7", queued=3, queue=22)
+    assert not zippy.wanted({"e1": BranchStatus(pr=plain), "e2": BranchStatus()})
+    assert not zippy.wanted({"e1": BranchStatus(pr=replace(boxed(7), state="merged"))})
+
+
+def test_each_pull_request_gets_its_place_and_the_repository_how_long_the_line_is(asked):
+    calls, answers = asked
+    answers[""] = said(41, 7, 12)
+    envs = [
+        Env.from_json(raw_env("e1", "sam/in", "running")),
+        Env.from_json(raw_env("e2", "sam/not-yet", "running")),
+        Env.from_json(raw_env("e3", "sam/draft", "running")),
+    ]
+    waiting = boxed(8, stage="not queued", ticked=False)
+    draft = PullRequest(9, "draft", f"{URL}9")  # no box under a draft
+    statuses = {
+        "e1": BranchStatus(pr=boxed(7), pushed=True),
+        "e2": BranchStatus(pr=waiting),
+        "e3": BranchStatus(pr=draft),
+    }
+    found = zippy.placed(envs, statuses)
+    assert found["e1"] == BranchStatus(pr=boxed(7, place=2, queue=3), pushed=True, queue=3)
+    assert found["e2"] == BranchStatus(pr=replace(waiting, queue=3), queue=3)  # not in the line
+    assert found["e3"] == statuses["e3"]
+    assert [env_id for env_id, _ in calls] == ["e1"]  # once for the repository
+
+
+def test_its_asked_from_an_environment_thats_running_and_another_if_that_one_cant(asked):
+    calls, answers = asked
+    envs = [
+        Env.from_json(raw_env("e1", "sam/stopped", "stopped")),
+        Env.from_json(raw_env("e2", "sam/waiting", "running")),
+        Env.from_json(raw_env("e3", "sam/in", "running")),
+    ]
+    statuses = {
+        "e1": BranchStatus(pr=boxed(6)),
+        "e2": BranchStatus(pr=boxed(8, stage="not queued")),
+        "e3": BranchStatus(pr=boxed(7)),
+    }
+    answers.update({"e3": None, "e2": said(6, 7)})
+    found = zippy.placed(envs, statuses)
+    # The one whose pull request is in the queue first, then another that's running.
+    assert [env_id for env_id, _ in calls] == ["e3", "e2"]
+    assert [found[e].pr.place for e in ("e1", "e2", "e3")] == [1, 0, 2]
+    # With nowhere to ask from, or no answer, it's GitHub's word alone.
+    answers["e2"] = None
+    assert zippy.placed(envs, statuses) == statuses
+    assert zippy.placed(envs[:1], statuses) == statuses
+
+
+def test_a_queue_of_githubs_own_keeps_what_github_said(asked):
+    _, answers = asked
+    answers[""] = said(7, 12)
+    env = Env.from_json(raw_env("e1", "sam/in", "running"))
+    github_queued = replace(boxed(7), queued=5, queue=22)
+    statuses = {"e1": BranchStatus(pr=github_queued, queue=22)}
+    assert zippy.placed([env], statuses) == statuses
