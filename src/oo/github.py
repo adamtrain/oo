@@ -100,26 +100,41 @@ STANDS = re.compile(r"^[^\w\n]*merge[- ]queue\b[^\w\n]*(\S[^\n]*)$", re.IGNORECA
 HIDDEN = re.compile(r"<!--.*?-->", re.DOTALL)
 LINKED = re.compile(r"\[([^\]]*)\]\([^)]*\)")
 DASH = re.compile(r"\s+[\u2014\u2013-]+\s+")  # an em dash, an en dash or a hyphen
-# The words for one that's in the queue, as opposed to waiting to go in, or out of it. Any
-# other word is taken for not being in it, which is the mistake that costs least: a pull
-# request that's in the queue is left alone.
-IN_QUEUE = ("queued", "testing")
+ESCAPED = re.compile(r"\\([^\w\s])")
+SENTENCE = re.compile(r"(?<=[.!?])\s+")
+# The words for one that's in the queue, as opposed to waiting to go in, or out of it: it's
+# `failed` while the queue's own checks have failed on it, which the queue tries again or
+# lets it go for. Any other word is taken for not being in it, which is the mistake that
+# costs least: a pull request that's in the queue is left alone. The first two are it
+# getting on as it should.
+IN_QUEUE = ("queued", "testing", "failed")
+STEADY = IN_QUEUE[:2]
 # How long what's taken for such a word can be. Past this the line is saying something else.
 WORD = 24
 
 
 def _stands(comment: dict[str, Any]) -> tuple[str, str]:
     """Where the comment with the merge queue's box says the pull request has got to, like
-    `testing`, and whatever it adds to that. Nothing for either where it doesn't say, or
-    not in a way that can be read."""
+    `queued`, and what it adds to that. Nothing for either where it doesn't say, or not in
+    a way that can be read.
+
+    What it adds is cut down to what reads in a line: its first sentence, without the
+    markup, and without any part that's only there for a link, like where to see its place.
+    """
     line = STANDS.search(HIDDEN.sub("", comment.get("body") or ""))
     if line is None:
         return "", ""
-    word, *more = DASH.split(LINKED.sub(r"\1", line[1]).replace("`", "").replace("*", ""), 1)
-    word = word.strip(" .:").lower()
+
+    def plain(text: str) -> str:
+        return ESCAPED.sub(r"\1", LINKED.sub(r"\1", text)).replace("`", "").replace("*", "")
+
+    word, *more = DASH.split(line[1], 1)
+    word = plain(word).strip(" .:").lower()
     if not word or len(word) > WORD:
         return "", ""
-    return word, (more[0].strip().rstrip(".") if more else "")
+    parts = [part.strip() for part in (more[0] if more else "").split(";")]
+    note = plain("; ".join(part for part in parts if part and not LINKED.search(part)))
+    return word, SENTENCE.split(note.strip(), 1)[0].rstrip(".")
 
 
 def _in_queue(stage: str) -> bool:
@@ -133,9 +148,10 @@ def _queue_box(pr: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
     it's ticked. None if nothing GitHub sent of what's under it has one.
 
     `opening` is the first few comments under it, where there are too many to send them all:
-    the box is usually there from when the pull request was opened.
+    the box is usually there from when the pull request was opened. The latest comment
+    with one is the one that counts, since the queue can be asked to post its comment again.
     """
-    for comment in (*_nodes(pr, "opening"), *_nodes(pr, "comments")):
+    for comment in (*reversed(_nodes(pr, "comments")), *reversed(_nodes(pr, "opening"))):
         ticked = _box(comment)
         if ticked is not None and comment.get("id"):
             return comment, ticked
@@ -512,14 +528,24 @@ class PullRequest:
     @property
     def in_queue(self) -> bool:
         """Whether it's in the merge queue. GitHub's own gives it a place there. One that
-        isn't GitHub's has its box ticked, and the comment saying it's in."""
-        return self.queued is not None or (self.ticked and _in_queue(self.stage))
+        isn't GitHub's says so in its comment, whatever its box says: the queue unticks the
+        box itself as it comes to merge one, and takes a while to let go of one you untick.
+        """
+        return self.queued is not None or (bool(self.box) and _in_queue(self.stage))
 
     @property
     def dropped(self) -> str:
         """Why a merge queue that isn't GitHub's let go of it, where its comment says: what
-        it adds once the box is unticked, unless all it says is that it isn't queued."""
-        return "" if self.ticked or not self.stage or self.stage.startswith("not") else self.note
+        it adds once the box is unticked and it's out, unless all it says is that it isn't
+        queued."""
+        out = self.box and not self.ticked and not self.in_queue
+        return self.note if out and self.stage and not self.stage.startswith("not") else ""
+
+    @property
+    def troubled(self) -> bool:
+        """Whether it's in a merge queue that isn't GitHub's and not getting on as it
+        should, going by the queue's word for it: its checks there have failed, say."""
+        return self.queued is None and self.in_queue and self.stage.split(" ")[0] not in STEADY
 
     @property
     def merging(self) -> bool:
@@ -944,7 +970,7 @@ def parse_detail(
         state=(pr.get("state") or "").lower(),
         queued=_place(pr),
         queue=_dig(pr, "mergeQueueEntry", "mergeQueue", "entries", "totalCount") or 0,
-        taken=bool(box and box[1] and _in_queue(_stands(box[0])[0])),
+        taken=bool(box and _in_queue(_stands(box[0])[0])),
         checks=tuple(_checks(pr, blocking)),
         threads=tuple(threads),
         unjudged=_unjudged(pr, ignored, judged),

@@ -219,6 +219,9 @@ class FleetScreen(Screen[None]):
         # once GitHub has said, and when that was. A queue that isn't GitHub's lets go of
         # one that's pushed to, and oo ticks its box again.
         self._reticks: dict[str, tuple[str, str, float]] = {}
+        # The pull requests whose box you've unticked, by address, and when: such a queue
+        # is a while letting go of one, and its doing so then isn't news.
+        self._let_go: dict[str, float] = {}
         # The comments programs have left that are with Claude to be judged just now, by ID.
         self._judging: set[str] = set()
         self._judge_warned = False
@@ -870,9 +873,19 @@ class FleetScreen(Screen[None]):
             # and it may say why.
             unasked = old.asked and not new.asked and new.open and not waiting
             left = new.open and not waiting and (old.in_queue or bool(unasked and new.box))
-            ours = self._address(envs[env_id], new) in back
-            if waiting and not old.in_queue:
+            key = self._address(envs[env_id], new)
+            ours = key in back or key in self._let_go
+            if left or not new.open:
+                self._let_go.pop(key, None)
+            trouble = False
+            # One whose box isn't ticked is on its way out of the queue, not into it.
+            if waiting and not old.in_queue and (new.ticked or new.queued is not None):
                 said.append("it's in the merge queue")
+            elif waiting and new.troubled and new.stage != old.stage:
+                # Still in the queue, which says it isn't getting on as it should.
+                why = f": {new.note}" if new.note else ""
+                said.append(f"the merge queue has it as {new.stage}{why}")
+                trouble = True
             elif left and not ours:
                 why = f": {new.dropped}" if new.dropped else ""
                 said.append(f"it's out of the merge queue{why}")
@@ -887,7 +900,7 @@ class FleetScreen(Screen[None]):
                 said.append(f"{more} new comment{'' if more == 1 else 's'}")
             if said:
                 worse = ("failing", "changes", "stale", "out", "won't")
-                bad = any(word in " ".join(said) for word in worse)
+                bad = trouble or any(word in " ".join(said) for word in worse)
                 line = f"#{new.number} on {names[env_id]}: {', '.join(said)}"
                 self.log_line(render.warning_line(line) if bad else render.success_line(line))
                 self.toast(line, "warning" if bad else "information", title="Pull request")
@@ -1034,6 +1047,7 @@ class FleetScreen(Screen[None]):
         """
         now = time.monotonic()
         self._reticks = {k: v for k, v in self._reticks.items() if now - v[2] <= RETICK_FOR}
+        self._let_go = {k: v for k, v in self._let_go.items() if now - v <= RETICK_FOR}
         back: set[str] = set()
         for env in self.envs:
             pull = self._pull(env)
@@ -1045,8 +1059,8 @@ class FleetScreen(Screen[None]):
                 continue  # GitHub hasn't caught up with the update yet
             if not since:
                 self._reticks[key] = (was, since := pull.head, when)
-            if not pull.open or not pull.box or pull.head != since:
-                del self._reticks[key]
+            if not pull.open or not pull.box or pull.head != since or pull.in_queue:
+                del self._reticks[key]  # in the queue, an unticked box is the queue's doing
             elif not pull.ticked:
                 del self._reticks[key]
                 back.add(key)
@@ -1129,6 +1143,8 @@ class FleetScreen(Screen[None]):
         elif pull.in_queue:
             doing[menu.MERGE] = "Take it out of the merge queue"
             missing[menu.UPDATE] = "the merge queue sees to that"
+            if pull.box and not pull.ticked:
+                missing[menu.MERGE] = "the merge queue is finishing with it"
         else:
             if pull.box:
                 stop, start = "Take it back from the merge queue", "Have the merge queue take it"
@@ -1186,6 +1202,12 @@ class FleetScreen(Screen[None]):
                 f"It loses its place there, {place}.",
                 yes="Take it out",
             )
+        elif pull.in_queue and not pull.ticked:
+            # The queue unticks the box itself as it comes to merge one, and one you've
+            # unticked is in the queue until it's let go. Either way there's no box to untick.
+            done = f"The merge queue is finishing with #{pull.number}: its box is already unticked."
+            self.toast(done, "warning")
+            return
         elif pull.in_queue:
             change = OFF
             asked = ConfirmScreen(
@@ -1285,10 +1307,16 @@ class FleetScreen(Screen[None]):
         now: dict[str, Any] = {"automerge": change == ON}
         if box and change != OUT:
             now = {"box": box, "ticked": change == ON}
+            if change == OFF:
+                now["stage"] = ""  # the queue takes a while to say it's let go of it
         if change == OUT:
             now["queued"] = None
         # What you've since decided stands, whatever oo was going to do about its box.
-        self._reticks.pop(self._address(env, pull), None)
+        key = self._address(env, pull)
+        self._reticks.pop(key, None)
+        self._let_go.pop(key, None)
+        if box and change == OFF:
+            self._let_go[key] = time.monotonic()
         self._changed_here(env, pull, now)
 
     def _changed_here(self, env: Env, pull: PullRequest, now: dict[str, Any]) -> None:

@@ -363,13 +363,20 @@ line that names the merge queue, and goes by nothing else in it to find it.
 Such a queue doesn't tell GitHub where a pull request is in it, so there's no place to
 show, or how long the queue is. What the comment says of the pull request stands in for
 that, where it has a line that starts by naming the merge queue and then gives a word for
-where things have got to. With the box ticked and that word `queued` or `testing`, the pull
+where things have got to. While that word is `queued`, `testing` or `failed`, the pull
 request is in the queue, and is treated as one in GitHub's is: the CI column has the word
 in place of its checks, nothing is flagged, its branch is left alone, and `a` asks before
-taking it out. With any other word, or none that oo can read, a ticked box is only a
-request to go in, as auto-merge is. When the queue unticks the box, as it does when it
-lets a pull request go, oo says it's out of the merge queue, with the rest of that line
-for why, like `it's out of the merge queue: failed queue CI at the front of its lane`.
+taking it out. It's `failed` while the queue's own checks have failed on it, which the
+queue tries again or lets it go for: the word is amber then, and oo says so, with what
+failed. The box doesn't come into whether it's in the queue: the queue unticks it itself
+as it comes to merge one, when `a` has nothing left to untick and says so. With any other
+word, or none that oo can read, a ticked box is only a request to go in, as auto-merge is.
+When the queue lets a pull request go, oo says it's out of the merge queue, with the first
+sentence of the rest of that line for why, like `it's out of the merge queue: potential
+merge conflict with the base branch`. It doesn't say so of one you took out yourself.
+
+The latest comment with such a box is the one oo goes by, since the queue can be asked to
+post its comment again.
 
 Such a queue lets go of a pull request that new commits are pushed to, and [updating its
 branch](#updating-a-branch) pushes one. So when oo updates the branch of a pull request

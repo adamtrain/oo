@@ -296,6 +296,26 @@ BOX = """<!-- merge-queue:v1 -->
 
 <sub>Tick the first box to add this PR to the merge queue, and untick it to take it out.</sub>
 """
+# And as one such queue has since come to word it, with its second box folded away.
+FOLDED = (
+    "<!-- merge-queue:v1 -->\n"
+    "**Merge queue:** not queued — tick the box below to add this PR to the queue.\n"
+    "\n"
+    "- [ ] Add to merge queue\n"
+    "\n"
+    "<details><summary>Jump to the front of the queue</summary>\n"
+    "\n"
+    "Are you sure? This will restart ***EVERY SINGLE JOB*** that is in the queue, so "
+    'don\'t do this willy nilly (normally, just for things like "fixing CI itself").\n'
+    "\n"
+    "- [ ] Jump to the front of the queue\n"
+    "\n"
+    "</details>\n"
+    "\n"
+    "<sub>Tick the first box to add this PR to the merge queue, and untick it to "
+    "take it out. You can also comment `./queue`, `./jump` or `./dequeue`, or "
+    "`./repost` to move this comment to the bottom.</sub>\n"
+)
 TICKED = BOX.replace("- [ ] Add", "- [x] Add")
 
 
@@ -352,20 +372,31 @@ def test_the_merge_queues_comment_says_where_a_pull_request_has_got_to():
     link = "see its [position in the queue](https://zippy.example/prs/12)."
     assert read(f"queued — {link}") == ("queued", True, "")
     assert read(f"testing — queue CI is running on `8b26f5d`; {link}") == ("testing", True, "")
-    # Ticked and waiting to go in isn't in it, and nor is one whose box isn't ticked,
-    # whatever the comment still says: the box is what the queue goes by.
-    assert read("waiting — waiting for the queue to choose its lanes.") == ("waiting", False, "")
-    assert read(f"queued — {link}", ticked=False)[1] is False
-    assert read("not queued — tick the box below to add this PR to the queue.", False) == (
-        "not queued",
-        False,
-        "",
+    # It's in the queue for as long as the comment says so, whatever its box says: the
+    # queue unticks the box itself as it comes to merge one.
+    landing = stands(f"queued — {link}", ticked=False)
+    assert landing.in_queue and landing.merging and not landing.asked and not landing.dropped
+    # While the queue's own checks have failed on it, it's still in there, and troubled.
+    failed = stands(
+        f"failed — queue CI failed on `89c1729`: acme/builds\\-and\\-tests failed; {link}"
     )
+    assert (failed.stage, failed.in_queue, failed.troubled) == ("failed", True, True)
+    assert failed.note == "queue CI failed on 89c1729: acme/builds-and-tests failed"
+    assert not stands(f"queued — {link}").troubled
+    # Ticked and waiting to go in isn't in it, however the queue words that.
+    assert read("waiting — waiting for the queue to choose its lanes.") == ("waiting", False, "")
+    unqueued = "not queued — tick the box below to add this PR to the queue."
+    assert read(unqueued) == ("not queued", False, "")
+    assert stands(unqueued).asked and not stands(unqueued, ticked=False).asked
+    assert read(unqueued, False) == ("not queued", False, "")
     # Once it's let go, the rest of the line is why, without the markup.
     conflict = "potential merge conflict with #9679, ahead of it in the queue"
     assert read(f"removed — {conflict}.", False) == ("removed", False, conflict)
     asked = "removed - removed from the queue by request (`sam`)."
     assert read(asked, False)[2] == "removed from the queue by request (sam)"
+    # Only its first sentence, where it goes on.
+    long = "removed — could not land: GitHub was too slow. This is not a problem with your PR."
+    assert read(long, False)[2] == "could not land: GitHub was too slow"
     # A word of the queue's that oo doesn't know isn't taken for being in it, and a line
     # that isn't a word and then more is taken for nothing.
     assert read("merging — nearly there.") == ("merging", False, "")
@@ -413,6 +444,31 @@ def test_in_a_merge_queue_that_isnt_githubs_a_pull_request_is_as_it_is_in_github
     assert not github.parse_detail(
         {**MORE, **passing, "comments": {"nodes": [under(TICKED)]}}
     ).taken
+
+
+def test_the_merge_queues_comment_is_read_with_its_second_box_folded_away(gh):
+    pr = PullRequest.from_json({**MORE, "comments": {"nodes": [under(FOLDED)]}})
+    assert (pr.box, pr.ticked, pr.stage, pr.in_queue) == ("IC_1", False, "not queued", False)
+    gh.answer = {
+        "data": {
+            "node": {"comments": {"nodes": [under(FOLDED)]}},
+            "updateIssueComment": {"issueComment": {"id": "IC_1"}},
+        }
+    }
+    github.tick("PR_12")
+    sent = gh.calls[1][8].removeprefix("body=")
+    assert sent == FOLDED.replace("- [ ] Add to merge queue", "- [x] Add to merge queue")
+    assert sent.count("- [ ] Jump to the front of the queue") == 1
+
+
+def test_the_latest_comment_with_the_merge_queues_box_is_the_one_that_counts():
+    # The queue can be asked to post its comment again, at the bottom.
+    comments = [under(BOX, "IC_1"), under("LGTM", "IC_2", by="User"), under(TICKED, "IC_3")]
+    pr = PullRequest.from_json({**MORE, "comments": {"nodes": comments}})
+    assert (pr.box, pr.ticked) == ("IC_3", True)
+    opening = {"nodes": [under(BOX, "IC_0")]}
+    pr = PullRequest.from_json({**MORE, "comments": {"nodes": comments}, "opening": opening})
+    assert pr.box == "IC_3"
 
 
 def test_the_merge_queues_box_is_never_judged():

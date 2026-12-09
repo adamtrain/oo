@@ -5568,6 +5568,17 @@ def test_a_merge_queue_that_isnt_githubs_says_when_its_taken_one_and_why_it_let_
         await pilot.press("n")
         await settle(pilot)
         assert world.ticked == []
+        # The queue's own checks failing on it is bad news, though it's still in there,
+        # and its going back to waiting its turn is none.
+        why = "queue CI failed on 89c1729: acme/tests failed"
+        failed = replace(ticked, stage="failed", note=why)
+        world.github["1111-busy"] = BranchStatus(pr=failed, pushed=True)
+        await asked_again(pilot)
+        assert f"! #7 on sam/busy: the merge queue has it as failed: {why}" in logged(pilot)
+        assert rows(pilot)[0][5] == "failed" and blue(pilot)
+        world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="queued"), pushed=True)
+        await asked_again(pilot)
+        assert logged(pilot).count("it's in the merge queue") == 1
         # When the queue lets go of it, it says why.
         why = "failed queue CI at the front of its lane"
         gone = replace(ticked, ticked=False, stage="removed", note=why)
@@ -5580,7 +5591,10 @@ def test_a_merge_queue_that_isnt_githubs_says_when_its_taken_one_and_why_it_let_
 
 
 def test_g_then_a_takes_one_out_of_a_merge_queue_that_isnt_githubs(world):
-    queued = PullRequest(7, "approved", PR_URL, id="PR_7", box="IC_1", ticked=True, stage="queued")
+    passed = github.Checks("passing", passed=3)
+    queued = PullRequest(
+        7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True, stage="queued"
+    )
     world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
     world.box = "IC_1"
 
@@ -5591,7 +5605,47 @@ def test_g_then_a_takes_one_out_of_a_merge_queue_that_isnt_githubs(world):
         await settle(pilot)
         assert world.ticked == [("PR_7", False)] and world.dequeued == []
         assert "✓ Took #7 on sam/busy out of the merge queue" in logged(pilot)
-        assert rows(pilot)[0][5] == "" and not blue(pilot)
+        assert rows(pilot)[0][5] == "✓" and not blue(pilot)  # its checks again, not `queued`
+        # The queue is a while letting go of it, and none of that is news: you did it.
+        world.github["1111-busy"] = BranchStatus(pr=replace(queued, ticked=False), pushed=True)
+        await asked_again(pilot)
+        gone = replace(queued, ticked=False, stage="removed", note="removed by request (sam)")
+        world.github["1111-busy"] = BranchStatus(pr=gone, pushed=True)
+        await asked_again(pilot)
+        assert "it's in the merge queue" not in logged(pilot)
+        assert "it's out of the merge queue" not in logged(pilot)
+
+    drive(scenario)
+
+
+def test_a_merge_queue_unticking_the_box_as_it_comes_to_merge_one_isnt_news(world):
+    passed = github.Checks("passing", passed=3)
+    queued = PullRequest(
+        7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True, stage="queued"
+    )
+    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        landing = replace(queued, ticked=False)
+        world.github["1111-busy"] = BranchStatus(pr=landing, pushed=True)
+        await asked_again(pilot)
+        assert "merge queue" not in logged(pilot)
+        assert rows(pilot)[0][5] == "queued" and blue(pilot)
+        # There's no box left to untick, so it can't be taken out from here.
+        menu = await on_github(pilot, "a")
+        assert pilot.app.screen is menu
+        assert menu.missing[GitHubScreen.MERGE] == "the merge queue is finishing with it"
+        await pilot.press("escape")
+        await settle(pilot)
+        assert world.ticked == []
+        # If it can't be landed after all, that's news, with why.
+        why = "could not land: GitHub was too slow"
+        world.github["1111-busy"] = BranchStatus(
+            pr=replace(landing, stage="removed", note=why), pushed=True
+        )
+        await asked_again(pilot)
+        assert f"! #7 on sam/busy: it's out of the merge queue: {why}" in logged(pilot)
 
     drive(scenario)
 

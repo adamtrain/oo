@@ -38,7 +38,7 @@ def queued(place: int, of: int = 0) -> str:
 def place(pr: PullRequest, of: bool = False) -> str:
     """Where one in the merge queue is in it, like `queued 3`, or with `of`, `queued 3 of 22`.
     A queue that isn't GitHub's own gives no places, so it's that queue's word for where
-    the pull request has got to: `queued`, or `testing` once the queue is trying it."""
+    the pull request has got to: `queued`, or `failed` while its checks there have."""
     if pr.queued is None:
         return pr.stage or "queued"
     return queued(pr.queued, pr.queue if of else 0)
@@ -49,7 +49,7 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     or `✓`.
 
     One in the merge queue says where it is in that instead, like `queued 3`, or just
-    `queued` or `testing` where the queue isn't GitHub's and gives no places: its checks
+    `queued` or `failed` where the queue isn't GitHub's and gives no places: its checks
     are the queue's business by then. How long the queue is goes for every pull request in
     it, so that's said once, by the list, and not here.
 
@@ -59,7 +59,9 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     """
     found = pr.checks
     if pr.open and pr.in_queue:
-        return Text(place(pr), style=render.BLUE)
+        # Amber while the queue's own checks have failed on it, which is for the queue to
+        # try again or let it go for.
+        return Text(place(pr), style=render.AMBER if pr.troubled else render.BLUE)
     if not pr.open:
         return Text("")
     if found is None or not found.total:

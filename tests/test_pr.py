@@ -48,6 +48,11 @@ def test_checks_in_a_few_characters():
     assert pr.checks(replace(boxed, stage="queued")).style == render.BLUE
     assert pr.reviews(replace(boxed, stage="testing")).plain == "queued"
     assert pr.standing(replace(boxed, stage="queued")) == "queued"
+    # Amber while the queue's own checks have failed on it.
+    assert pr.checks(replace(boxed, stage="failed")).plain == "failed"
+    assert pr.checks(replace(boxed, stage="failed")).style == render.AMBER
+    # In the queue with its box unticked, as the queue leaves it on its way to merging.
+    assert pr.checks(replace(boxed, ticked=False, stage="queued")).plain == "queued"
     # Ticked and still waiting to go in, it's its checks as ever.
     assert pr.checks(replace(boxed, stage="waiting")).plain == "✓"
     assert pr.checks(boxed).plain == "✓"
