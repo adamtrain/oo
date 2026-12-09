@@ -1343,6 +1343,29 @@ def test_oo_is_you_wherever_it_has_your_ona_token(calls, monkeypatch):
 
 
 def test_oo_leaves_ona_as_it_is_without_a_token_of_yours(calls, monkeypatch):
+    monkeypatch.delenv("ONA_ID", raising=False)
+    assert oo("id", "docs").exit_code == 0
+    assert "ONA_TOKEN" not in os.environ
+
+
+def test_in_an_environment_oo_asks_a_login_shell_for_a_token_its_session_predates(
+    calls, monkeypatch, tmp_path
+):
+    """Ona tells shells that log in of a secret, in a script they read. A session from before
+    the secret was made has no variable for it, and its oo still finds it."""
+    monkeypatch.setenv("ONA_ID", "11111111-aaaa")
+    monkeypatch.setenv("HOME", str(tmp_path))
+    # No shell here has anything to say of a token: oo is left as the environment's own ona.
+    assert oo("id", "docs").exit_code == 0
+    assert "ONA_TOKEN" not in os.environ
+    # One that says other things first, as shells do, and then has the token.
+    says = "echo Welcome back.\nexport OO_ONA_TOKEN=a-token-from-the-profile\n"
+    (tmp_path / ".bash_profile").write_text(says)
+    assert oo("id", "docs").exit_code == 0
+    assert os.environ["ONA_TOKEN"] == "a-token-from-the-profile"
+    # Outside any environment, nothing is asked.
+    monkeypatch.delenv("ONA_TOKEN")
+    monkeypatch.delenv("ONA_ID")
     assert oo("id", "docs").exit_code == 0
     assert "ONA_TOKEN" not in os.environ
 
@@ -1515,17 +1538,19 @@ def test_new_connects_anyway_when_oo_wont_install(calls, monkeypatch):
     assert calls == [CREATE, PULL, INSTALL_OO, CONNECT]
 
 
-def _install_where(tmp_path, tools: dict[str, str]) -> subprocess.CompletedProcess[str]:
+def _install_where(
+    tmp_path, tools: dict[str, str], shell: str = cli.INSTALL_OO, **more: str
+) -> subprocess.CompletedProcess[str]:
     """Run the shell that installs oo with only `tools` to find, each a script of that name,
-    and a home of its own."""
+    and a home of its own. `more` is anything else in its surroundings."""
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir()
+    bin_dir.mkdir(parents=True)
     for name, script in tools.items():
         (bin_dir / name).write_text(f"#!/bin/sh\n{script}\n")
         (bin_dir / name).chmod(0o755)
-    env = {"PATH": str(bin_dir), "HOME": str(tmp_path)}
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path), **more}
     return subprocess.run(
-        ["/bin/sh", "-c", cli.INSTALL_OO], capture_output=True, text=True, env=env, timeout=30
+        ["/bin/sh", "-c", shell], capture_output=True, text=True, env=env, timeout=30
     )
 
 
@@ -1566,6 +1591,106 @@ def test_installing_oo_fails_for_want_of_uv_with_nothing_to_fetch_it_with(tmp_pa
     # pesterchum is installed the same way, so it's given uv the same way.
     rest = "cd && uv tool install git+https://github.com/adamtrain/pesterchum"
     assert cli.WITH_UV + rest == cli.INSTALL_PESTERCHUM
+
+
+# `oo install`, for the environments there already are.
+
+REINSTALL = ("--timeout", "600", "--", cli.REINSTALL_OO)
+
+
+def test_install_puts_the_latest_oo_in_the_only_running_environment(calls):
+    result = oo("install")
+    assert result.exit_code == 0
+    assert calls == [("environment", "exec", "11111111-aaaa", *REINSTALL)]
+    assert "Installed oo in sam/feat-10 in 3s" in result.output
+    # It says what a session that was already running has to be told.
+    assert "~/.local/bin/oo guide" in " ".join(result.output.split())
+    assert "OO_ONA_TOKEN" not in result.output
+
+
+def test_install_all_is_every_running_environment_and_no_others(calls, envs):
+    envs.append(Env.from_json(raw_env("44444444-dddd", "sam/billing", "running")))
+    result = oo("install", "--all")
+    assert result.exit_code == 0
+    assert sorted(calls) == [
+        ("environment", "exec", "11111111-aaaa", *REINSTALL),
+        ("environment", "exec", "44444444-dddd", *REINSTALL),
+    ]
+    assert "Installed oo in sam/feat-10" in result.output
+    assert "Installed oo in sam/billing" in result.output
+    # With nothing running there's nothing to do, and with --all no branch to name.
+    calls.clear()
+    assert oo("install", "--all", "docs").exit_code == 1
+    del envs[0], envs[-1]
+    assert "Nothing is running." in oo("install", "--all").output
+    assert calls == []
+
+
+def test_install_starts_a_stopped_environment_you_name(calls):
+    result = oo("install", "docs")
+    assert result.exit_code == 0
+    assert calls == [
+        ("environment", "start", "33333333-cccc"),
+        ("environment", "exec", "33333333-cccc", *REINSTALL),
+    ]
+    assert "Started sam/docs in 3s" in result.output
+
+
+def test_install_says_what_an_environment_still_lacks_for_oo_to_be_you_there(
+    calls, monkeypatch, envs
+):
+    envs.append(Env.from_json(raw_env("44444444-dddd", "sam/billing", "running")))
+    fake = ona.quietly
+
+    def quietly(*args, failed, on_tick=None):
+        took, _ = fake(*args, failed=failed, on_tick=on_tick)
+        lacks = f"{cli.NO_ONA}\n{cli.NO_TOKEN}\n" if "44444444-dddd" in args else ""
+        return took, lacks
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+    result = oo("install", "--all")
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0 and "Installed oo in sam/billing" in said
+    assert "ona isn't in sam/billing, and oo can't do anything there without it." in said
+    assert "OO_ONA_TOKEN isn't set in sam/billing, so oo there can't see your other" in said
+    assert "as an Ona secret called OO_ONA_TOKEN" in said
+    assert "sam/feat-10, so" not in said  # the one that has it isn't named
+
+
+def test_install_carries_on_past_an_environment_it_fails_in_then_says_so(calls, monkeypatch, envs):
+    envs.append(Env.from_json(raw_env("44444444-dddd", "sam/billing", "running")))
+    fake = ona.quietly
+
+    def quietly(*args, failed, on_tick=None):
+        if "11111111-aaaa" in args:
+            raise OnaError(failed, detail="error: Git operation failed")
+        return fake(*args, failed=failed, on_tick=on_tick)
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+    result = oo("install", "--all")
+    assert result.exit_code == 1
+    assert "Couldn't install oo in sam/feat-10." in result.output
+    assert "Git operation failed" in result.output
+    assert "Installed oo in sam/billing" in result.output
+
+
+def test_installing_oo_again_replaces_the_one_thats_there_and_says_whats_missing(tmp_path):
+    notes = 'echo "$*" >> "$HOME/uv.log"'
+    tools = {"uv": notes, "bash": "exit 1"}  # a login shell that has no ona and no token
+    done = _install_where(tmp_path, tools, cli.REINSTALL_OO)
+    assert done.returncode == 0, done.stderr
+    again = "tool install --reinstall git+https://github.com/adamtrain/oo\n"
+    assert (tmp_path / "uv.log").read_text() == again
+    assert done.stdout.splitlines() == [cli.NO_ONA, cli.NO_TOKEN]
+    # With ona there and the token in a variable, there's nothing to say. Only whether the
+    # token is there is looked at, so it's never printed.
+    tools = {"uv": notes, "ona": "true"}
+    done = _install_where(tmp_path / "has", tools, cli.REINSTALL_OO, OO_ONA_TOKEN="a-token")
+    assert done.returncode == 0 and done.stdout == "" and "a-token" not in done.stderr
+    # An install that fails is a failure, whatever else is there.
+    tools = {"uv": "echo no >&2; exit 2", "ona": "true"}
+    done = _install_where(tmp_path / "wont", tools, cli.REINSTALL_OO, OO_ONA_TOKEN="a-token")
+    assert done.returncode == 1 and "no" in done.stderr
 
 
 def test_new_installs_oo_every_time_once_the_variable_is_set(calls, monkeypatch):

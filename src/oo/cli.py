@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 import shlex
+import subprocess
 import sys
 import time
 from collections.abc import Callable
@@ -335,6 +336,35 @@ EPILOG = (
 )
 
 
+# What a login shell is asked to print ahead of your token, to tell it from anything the
+# shell's own start-up prints.
+TOKEN_MARK = "\x1e"
+
+
+def _token() -> str:
+    """Your Ona token, as oo is given it: in a variable, where Ona puts a secret of yours.
+
+    A Claude Code session that began before Ona had the secret hasn't got the variable,
+    and never will. A shell that logs in there now has, so in an environment oo asks one.
+    It's kept for as long as this command runs, and written nowhere.
+    """
+    if token := os.environ.get(TOKEN_VAR, "").strip():
+        return token
+    if not os.environ.get(agents.HERE_VAR, "").strip():
+        return ""
+    try:
+        said = subprocess.run(
+            ["bash", "-lc", f'printf "{TOKEN_MARK}%s" "${TOKEN_VAR}"'],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            timeout=15,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return said.stdout.rpartition(TOKEN_MARK)[2].strip() if TOKEN_MARK in said.stdout else ""
+
+
 @app.callback(invoke_without_command=True, epilog=EPILOG)
 def root(
     ctx: typer.Context,
@@ -348,7 +378,7 @@ def root(
     With no command, lists your environments. If you're a Claude Code session, start with
     [bold]oo guide[/].
     """
-    if token := os.environ.get(TOKEN_VAR, "").strip():
+    if token := _token():
         # An environment's own ona is signed in as the environment, and sees only itself.
         os.environ[ONA_TOKEN_VAR] = token
     if ctx.invoked_subcommand is None:
@@ -557,18 +587,24 @@ def gh_hosts_(
     _copy_to_each(targets, "GitHub CLI logins", lambda env: _send_gh_hosts(env, source))
 
 
-def _copy_targets(branches: list[str] | None, everything: bool) -> list[Env]:
+def _copy_targets(
+    branches: list[str] | None,
+    everything: bool,
+    doing: str = "copy to",
+    does: str = "copies to",
+) -> list[Env]:
     """The environments a copy goes to: every running one, the ones named, or the obvious one.
 
-    Says so and returns none when `everything` finds nothing running.
+    Says so and returns none when `everything` finds nothing running. `doing` and `does`
+    are what's being done to them, when it isn't copying.
     """
     if everything and branches:
-        _fail("--all copies to every running environment, so it takes no branch.")
+        _fail(f"--all {does} every running environment, so it takes no branch.")
     envs = _load()
     if branches:
         return _find_all(envs, branches)
     if not everything:
-        return [_choose(envs, None, "copy to")]
+        return [_choose(envs, None, doing)]
     running = [e for e in envs if e.running]
     if not running:
         render.success(err, "Nothing is running.")
@@ -661,6 +697,84 @@ def bk_token_(
     _copy_to_each(
         targets, "Buildkite CLI token", lambda env: _send_bk_token(env, login), login.expiry()
     )
+
+
+@app.command("install")
+def install_(
+    branches: MaybeBranches = None,
+    everything: Annotated[
+        bool, typer.Option("--all", "-a", help="Install it in every running one.")
+    ] = False,
+) -> None:
+    """Install oo in environments you already have, for the Claude Code sessions in them
+    to work together with: to see your other environments, and send each other messages.
+
+    With no branch, installs in the only running one. It's the latest oo, in place of any
+    that's there, so run it again to bring them up to date. Starts a stopped environment
+    first. oo new --oo does the same for a new one.
+    """
+    targets = _copy_targets(branches, everything, "install oo in", "installs oo in")
+    if not targets:
+        return
+    for env in targets:
+        if started := _start_if_stopped(env):
+            render.success(err, f"Started {render.names([env])}", started.removeprefix("started "))
+
+    def install(env: Env) -> tuple[float, str] | OnaError:
+        try:
+            return ona.quietly(
+                "environment",
+                "exec",
+                env.id,
+                "--timeout",
+                str(INSTALL_TIMEOUT),
+                "--",
+                REINSTALL_OO,
+                failed=f"Couldn't install oo in {render.names([env])}.",
+            )
+        except OnaError as e:
+            return e
+
+    where = render.names(targets) if len(targets) == 1 else f"{len(targets)} environments"
+    try:
+        with (
+            err.status(render.working(f"Installing oo in {where}…"), spinner_style=render.ACCENT),
+            ThreadPoolExecutor() as pool,
+        ):
+            answers = list(pool.map(install, targets))
+    except KeyboardInterrupt:
+        _cancelled()
+    failures, without = 0, []
+    for env, answer in zip(targets, answers, strict=True):
+        label = render.names([env])
+        if isinstance(answer, OnaError):
+            failures += 1
+            render.warning(err, str(answer), detail=answer.detail)
+            continue
+        took, said = answer
+        render.success(err, f"Installed oo in {label}", f"in {render.duration(took)}")
+        if NO_ONA in said:
+            render.warning(err, f"ona isn't in {label}, and oo can't do anything there without it.")
+        if NO_TOKEN in said:
+            without.append(env)
+    if without:
+        render.warning(
+            err,
+            f"{TOKEN_VAR} isn't set in {render.names(without)}, so oo there can't see your "
+            "other environments.",
+            detail=f"Keep your Ona personal access token as an Ona secret called {TOKEN_VAR}, "
+            "mounted as an environment variable. Ona gives it to the environments that are "
+            "running too, and oo there finds it.",
+        )
+    if failures < len(targets):
+        note = (
+            "  Sessions started from now on find oo by themselves. One that was already "
+            "running may not have it on its path, and has to be told it's there: "
+            "~/.local/bin/oo guide tells it the rest."
+        )
+        err.print(note, markup=False, style="dim")
+    if failures:
+        raise typer.Exit(1)
 
 
 def _forget_in_claude(stale: Callable[[str], bool], *, quiet: bool = False) -> None:
@@ -1165,6 +1279,21 @@ INSTALL_OO = (
     f"{WITH_UV}cd && uv tool install {OO} && "
     f"{{ command -v ona >/dev/null || bash -lc 'command -v ona' >/dev/null || "
     f"echo {shlex.quote(NO_ONA)}; }}"
+)
+
+
+# What an environment that has oo still lacks for its sessions to see your others with it:
+# your Ona token, which oo there looks for under this name. Whether it's there is all that's
+# looked at, never what it is.
+NO_TOKEN = f"{TOKEN_VAR} isn't set in this environment."
+# The shell `oo install` runs in an environment that may have an oo already: the latest oo
+# in place of whatever is there, and then what's missing for it to be any use, a line each.
+REINSTALL_OO = (
+    f"{WITH_UV}cd && uv tool install --reinstall {OO} || exit 1; "
+    f"{{ command -v ona >/dev/null || bash -lc 'command -v ona' >/dev/null || "
+    f"echo {shlex.quote(NO_ONA)}; }}; "
+    f'{{ [ -n "${TOKEN_VAR}" ] || bash -lc \'[ -n "${TOKEN_VAR}" ]\' || '
+    f"echo {shlex.quote(NO_TOKEN)}; }}"
 )
 
 

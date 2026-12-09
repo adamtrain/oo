@@ -270,6 +270,8 @@ STARTING MORE WORK
                                   a group. It takes a few minutes. --oo puts oo in it, so
                                   that its agents can talk back, and --trust has Claude
                                   Code start there unasked
+  oo install fde-121              put oo in an environment that hasn't got it, or bring
+                                  the one there up to date
   oo run fde-122 "the task…"      start an agent there on a task, and print its session's
                                   name. `-` reads the task from stdin
   oo run fde-122 -p review/pr     …on a prompt from your person's library

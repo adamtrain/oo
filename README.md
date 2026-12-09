@@ -97,6 +97,7 @@ oo new -t open,ssh            # …open it in your editor, then SSH into it
 oo new -t claude              # …open it in the Claude desktop app instead
 oo new -t none                # …just create it, and print its ID
 oo new -t none -g Billing     # …in a group of yours
+oo install --all              # put oo in every running environment, for its sessions to use
 oo ls --json                  # the list as JSON, with each pull request's checks and reviews
 oo sessions                   # the Claude Code sessions in every running one, and what each is doing
 oo run login "Fix the build"  # start a Claude Code session on adam/login-fix, and leave it running
@@ -1119,19 +1120,29 @@ Two things have to be in an environment for that:
   and the form in `oo ui` has it ticked unless you untick it. An environment without uv
   has that installed first, with [uv's own installer](https://docs.astral.sh/uv/), under
   your home folder there. `OO_OO=1` in your shell profile does it every time from the
-  command line. For environments you already have:
-  `oo c --all -- uv tool install git+https://github.com/adamtrain/oo`.
+  command line. For environments you already have, **`oo install --all`** installs it in
+  every one that's running, and `oo install fde-121 fde-122` in the ones you name,
+  starting any that are stopped. It's the latest oo each time, in place of whatever is
+  there, so the same command brings them up to date. For each environment it says whether
+  `ona` and your token are there too, and which ones lack them.
 - **Your Ona token, as `OO_ONA_TOKEN`.** An environment's own `ona` is signed in as the
   environment, and sees only itself. Make a personal access token in Ona, and keep it as an
   Ona secret of that name, which Ona hands every environment as a variable. Wherever oo
   runs and finds it, on your machine too, it gives it to each `ona` it runs, for as long as
   that command lasts. oo never writes it anywhere, and never signs `ona` in with it. It's
   your whole account to whatever runs in an environment that has it, so it's for
-  environments whose sessions you'd trust with that.
+  environments whose sessions you'd trust with that. Ona gives a new secret to the
+  environments that are already running as well. A Claude Code session that began before
+  the secret did has no variable for it, so oo there asks a shell that logs in afresh,
+  which has.
 
 A session needs telling only that oo is there. **`oo guide`** prints the rest for it: how
 environments and sessions are named, the commands, how a message arrives, and what's expected
-of whoever gets one. `oo --help` sends a session there.
+of whoever gets one. `oo --help` sends a session there. A session that was running before
+oo was installed may not have it on its path: tell that one to run `~/.local/bin/oo guide`.
+It also started without the hooks that hand it a message in the middle of a turn, so it's
+reached only at its prompt, and Claude Code judges each oo command it runs, until it's
+ended and started again from oo.
 
 ```sh
 oo me                                  # which environment and session this is
