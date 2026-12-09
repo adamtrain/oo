@@ -1,0 +1,378 @@
+"""OOCP, the oo communication protocol, as `oo ui` shows it: what the agents in your
+environments send each other with `oo send`, and what you send them, with somewhere to write
+one under them, as a chat has."""
+
+from __future__ import annotations
+
+from bisect import insort
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
+from typing import ClassVar
+
+from rich.console import Console, Group, RenderableType
+from rich.padding import Padding
+from rich.text import Text
+from textual import events, on
+from textual.app import ComposeResult
+from textual.binding import Binding, BindingType
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.message import Message
+from textual.screen import ModalScreen
+from textual.widgets import Input, Label, OptionList, Static
+from textual.widgets.option_list import Option
+
+from .. import agents, render, tmux
+from ..envs import Env
+from . import footer
+
+TITLE = "OOCP · messages between agents"
+# How many messages are kept to show, and how far apart in time two copies of one message
+# to several agents can have been left and still be the one message.
+KEPT = 200
+SAME = timedelta(minutes=5)
+# How many lines a message takes until it's clicked.
+BRIEF = 2
+SHUT, OPEN = "▸ ", "▾ "
+NONE_YET = "No messages yet."
+# What the line to write a message on says while it's empty.
+WRITE = "Message your agents: enter sends it, tab picks who it's to"
+# Who a message you write can be for: every agent, the ones in a group's environments, the
+# ones in one environment, or one.
+ALL, GROUP, ENV, SESSION = "all", "group", "env", "session"
+
+
+@dataclass(frozen=True, slots=True)
+class To:
+    """Who a message you write is for."""
+
+    kind: str = ALL
+    name: str = ""  # the group's name, or the environment's ID
+    session: str = ""  # the one session there, by its name
+
+
+@dataclass(frozen=True, slots=True)
+class Choice:
+    """Somebody a message can be for: what it's called, between the brackets by where you
+    write, and who that comes to right now."""
+
+    to: To
+    label: str
+    about: str
+
+
+def _agents(count: int) -> str:
+    return f"{count} agent{'' if count == 1 else 's'}"
+
+
+def recipients(
+    envs: Sequence[Env], found: Mapping[str, Sequence[tmux.Kept]], where: Callable[[Env], str]
+) -> list[Choice]:
+    """Everybody a message can be for right now, widest first: all of them, each group,
+    each environment, and each session. `found` is the sessions in each environment, by its
+    ID, and `where` what an environment goes by."""
+    there = [(env, found[env.id]) for env in envs if env.running and found.get(env.id)]
+    there.sort(key=lambda each: where(each[0]))
+    total = sum(len(sessions) for _, sessions in there)
+    spread = f"{_agents(total)} in {len(there)} environment{'' if len(there) == 1 else 's'}"
+    choices = [Choice(To(), "all", spread if total else "no agent is running yet")]
+    for group in sorted({env.group for env, _ in there if env.group}, key=str.lower):
+        count = sum(len(sessions) for env, sessions in there if env.group == group)
+        choices.append(Choice(To(GROUP, group), f"group {group}", _agents(count)))
+    for env, sessions in there:
+        choices.append(Choice(To(ENV, env.id), where(env), _agents(len(sessions))))
+        for kept in sessions:
+            doing = f" · {kept.state}" if kept.state else ""
+            label = f"{where(env)} {kept.name}"
+            choices.append(Choice(To(SESSION, env.id, kept.name), label, f"{kept.label}{doing}"))
+    return choices
+
+
+def _to(to: str, who: str) -> str:
+    """Who a message went to, in a few words. `who` is the one agent that's known to have it."""
+    if to == agents.YOU:
+        return who
+    if to == agents.EVERYONE:
+        return "everyone"
+    for wide, short in ((agents.ON_BRANCH, "branch "), (agents.IN_GROUP, "group ")):
+        if to.startswith(wide):
+            return short + to.removeprefix(wide)
+    return to.removeprefix(agents.IN)
+
+
+@dataclass(slots=True)
+class Said:
+    """One message: when it was sent, who by, who to, and what it says."""
+
+    when: datetime
+    by: str
+    to: str
+    body: str
+    # Every agent known to have been given it, by its environment and its session.
+    reached: list[str] = field(default_factory=list)
+
+    def _stamp(self, now: datetime | None = None) -> str:
+        when, now = self.when.astimezone(), (now or datetime.now(UTC)).astimezone()
+        day = "" if when.date() == now.date() else f"{when:%b} {when.day} "
+        return f"{day}{when:%H:%M}"
+
+    def _head(self, mark: str) -> Text:
+        return Text.assemble(
+            (mark, render.FAINT),
+            (self._stamp(), render.FAINT),
+            "  ",
+            (self.by, render.ACCENT),
+            (" → ", render.FAINT),
+            (self.to, render.ACCENT),
+        )
+
+    def brief(self, width: int = 0, console: Console | None = None) -> Text:
+        """The start of it, in `BRIEF` lines of `width` at the most."""
+        line = self._head(SHUT).append("  ").append(" ".join(self.body.split()))
+        if console is None or width < 20:
+            return line
+        lines = line.wrap(console, width)
+        if len(lines) <= BRIEF:
+            return line
+        last = lines[BRIEF - 1]
+        last.rstrip()
+        last.truncate(width - 1)
+        last.append("…", style=render.FAINT)
+        return Text("\n").join(lines[:BRIEF])
+
+    def full(self) -> RenderableType:
+        """All of it, as it was written."""
+        body = Text(self.body)
+        if len(self.reached) > 1:
+            body.append(f"\n\nGiven to {len(self.reached)} agents: ", style=render.FAINT)
+            body.append(", ".join(self.reached), style=render.FAINT)
+        return Group(self._head(OPEN), Padding(body, (0, 0, 0, 2)))
+
+    def __str__(self) -> str:
+        return f"✉ {self.by} → {self.to}: {' '.join(self.body.split())}"
+
+
+class Heard:
+    """Every message the watches on your environments have told of, oldest first, each once."""
+
+    def __init__(self) -> None:
+        self.said: list[Said] = []
+        self._told: set[tuple[str, str, str]] = set()
+        self._wide: dict[str, Said] = {}
+
+    def take(self, env_id: str, where: str, mailed: tmux.Mailed) -> Said | None:
+        """Take in a message a session in the environment at `where` was sent. Returns it if
+        it's new: not one already told of, and not one more agent's copy of a message that
+        went to several, which is added to who that one reached."""
+        key = (env_id, mailed.session, mailed.id)
+        read = agents.read(mailed.text)
+        if key in self._told or read is None:
+            return None
+        self._told.add(key)
+        when = mailed.when or datetime.now(UTC)
+        who = f"{where} {mailed.session}"
+        wide = read.to != agents.YOU
+        same = self._wide.get(mailed.text) if wide else None
+        # The same words to an agent that has had them are the same thing said again.
+        if same and who not in same.reached and abs(same.when - when) < SAME:
+            same.reached.append(who)
+            return None
+        said = Said(when, read.by, _to(read.to, who), read.body, [who])
+        if wide:
+            self._wide[mailed.text] = said
+        insort(self.said, said, key=lambda each: each.when)
+        del self.said[:-KEPT]
+        return said if said in self.said else None
+
+
+class MessageLine(Static):
+    """One message: the start of it, until it's clicked, and then all of it."""
+
+    DEFAULT_CSS = """
+    MessageLine { height: auto; }
+    MessageLine.-shut { max-height: 2; }
+    MessageLine:hover { background: $boost; }
+    """
+
+    def __init__(self, said: Said):
+        super().__init__(classes="-shut")
+        self.said = said
+        self.open = False
+
+    def on_mount(self) -> None:
+        self._show()
+
+    def on_resize(self) -> None:
+        if not self.open:
+            self._show()
+
+    def _show(self) -> None:
+        if self.open:
+            self.update(self.said.full())
+        else:
+            self.update(self.said.brief(self.size.width, self.app.console))
+
+    def toggle(self) -> None:
+        self.open = not self.open
+        self.set_class(not self.open, "-shut")
+        self._show()
+
+    def on_click(self, event: events.Click) -> None:
+        event.stop()
+        self.toggle()
+
+
+class ToScreen(ModalScreen[Choice | None]):
+    """Who a message is for: a list to move over, widest first. Enter chooses, and Tab moves
+    down it as it does over names in a chat."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("escape", "cancel", show=False),
+        Binding("tab", "move(1)", show=False, priority=True),
+        Binding("shift+tab", "move(-1)", show=False, priority=True),
+    ]
+
+    def __init__(self, choices: Sequence[Choice], current: To):
+        super().__init__()
+        self.choices = list(choices)
+        self.current = current
+
+    def compose(self) -> ComposeResult:
+        with Vertical(classes="box"):
+            yield Label("Who it's to", classes="title")
+            wide = max(len(choice.label) for choice in self.choices)
+            options = [
+                Option(
+                    Text.assemble(
+                        (f"<{choice.label}>".ljust(wide + 4), "bold"),
+                        (choice.about, render.FAINT),
+                        ("  ✓" if choice.to == self.current else ""),
+                    ),
+                    id=f"to{i}",
+                )
+                for i, choice in enumerate(self.choices)
+            ]
+            yield OptionList(*options, id="to-whom")
+            keys = [("↑ ↓", "move"), ("enter", "choose"), ("esc", "leave it as it was")]
+            yield Static(footer.line(keys), classes="keys")
+
+    def on_mount(self) -> None:
+        listed = self.query_one(OptionList)
+        at = next((i for i, c in enumerate(self.choices) if c.to == self.current), 0)
+        listed.highlighted = at
+        listed.focus()
+
+    def action_move(self, by: int) -> None:
+        listed = self.query_one(OptionList)
+        listed.highlighted = ((listed.highlighted or 0) + by) % len(self.choices)
+
+    @on(OptionList.OptionSelected)
+    def _picked(self, event: OptionList.OptionSelected) -> None:
+        self.dismiss(self.choices[int((event.option.id or "to0").removeprefix("to"))])
+
+    def action_cancel(self) -> None:
+        self.dismiss(None)
+
+
+class Write(Input):
+    """The line a message is written on. Tab asks who it's for, and Esc leaves it."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("tab", "whom", show=False),
+        Binding("escape", "leave", show=False),
+    ]
+
+    def action_whom(self) -> None:
+        self.post_message(Messages.Whom())
+
+    def action_leave(self) -> None:
+        self.post_message(Messages.Left())
+
+
+class Messages(Vertical):
+    """The messages, newest at the bottom, under the list of environments, and under them
+    a line to write one on. A message opens and closes on a click, and the wheel scrolls."""
+
+    DEFAULT_CSS = """
+    Messages {
+        height: 1fr; padding: 0 1; border-top: solid $panel;
+        border-title-align: right; border-title-color: $text-muted;
+    }
+    Messages #said { height: 1fr; }
+    Messages #none-yet { color: $text-muted; }
+    Messages #say { height: 1; }
+    Messages #to { width: auto; margin-right: 1; color: $text-muted; }
+    Messages #to.-on { color: $primary; text-style: bold; }
+    Messages Write { width: 1fr; }
+    """
+
+    class Sent(Message):
+        """You've written a message, and sent it."""
+
+        def __init__(self, to: To, said: str):
+            super().__init__()
+            self.to = to
+            self.said = said
+
+    class Whom(Message):
+        """You've asked who a message can be for."""
+
+    class Left(Message):
+        """You've done with writing, for now."""
+
+    def __init__(self, id: str | None = None):
+        super().__init__(id=id)
+        self.to = Choice(To(), "all", "")
+
+    def compose(self) -> ComposeResult:
+        with VerticalScroll(id="said", can_focus=False):
+            yield Static(NONE_YET, id="none-yet", markup=False)
+        with Horizontal(id="say"):
+            yield Static(f"<{self.to.label}>", id="to", markup=False)
+            yield Write(placeholder=WRITE, max_length=agents.LIMIT, compact=True, id="write")
+
+    def on_mount(self) -> None:
+        self.border_title = TITLE
+
+    def add(self, said: Said, heard: Heard) -> None:
+        """Show a message `heard` has just taken in, where it falls among the others."""
+        self.query("#none-yet").remove()
+        scroll = self.query_one("#said", VerticalScroll)
+        at_end = scroll.scroll_y >= scroll.max_scroll_y
+        lines = {id(line.said): line for line in self.query(MessageLine)}
+        for line in lines.values():
+            if not any(line.said is each for each in heard.said):
+                line.remove()  # it's older than what's kept
+        after = heard.said[heard.said.index(said) + 1 :]
+        following = next((lines[id(each)] for each in after if id(each) in lines), None)
+        scroll.mount(MessageLine(said), before=following)
+        if at_end:
+            scroll.scroll_end(animate=False)
+
+    @property
+    def writing(self) -> bool:
+        """Whether what you type is going on the line a message is written on."""
+        return self.query_one(Write).has_focus
+
+    def write(self) -> None:
+        """Put what's typed next on the line a message is written on."""
+        self.query_one(Write).focus()
+
+    def choose(self, choice: Choice | None) -> None:
+        """Have what's written next go to `choice`. None leaves it going where it was."""
+        if choice is not None:
+            self.to = choice
+            self.query_one("#to", Static).update(f"<{choice.label}>")
+
+    def on_descendant_focus(self) -> None:
+        self.query_one("#to").add_class("-on")
+
+    def on_descendant_blur(self) -> None:
+        self.query_one("#to").remove_class("-on")
+
+    @on(Input.Submitted)
+    def _sent(self, event: Input.Submitted) -> None:
+        event.stop()
+        if said := event.value.strip():
+            self.post_message(self.Sent(self.to.to, said))
+            event.input.value = ""

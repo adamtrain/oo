@@ -19,6 +19,7 @@ from .. import attention, prompts, render
 from ..github import MERGE, REBASE, Remark
 from ..store import Settings
 from . import footer
+from .oocp import MessageLine, Said
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -429,6 +430,7 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 update_method=REBASE if self.query_one("#rebase", Checkbox).value else MERGE,
                 max_updates=int(most),
                 ticket_url=tickets,
+                messages=self.settings.messages,  # m's to turn, in the list
             )
         )
 
@@ -582,18 +584,34 @@ class NameScreen(ModalScreen[str | None]):
 
 
 class LogScreen(ModalScreen[None]):
-    """Everything oo has said it did since it opened, oldest first. Any key puts it away."""
+    """Everything oo has said it did since it opened, and every message your agents were
+    sent in that time, oldest first. A message is its first two lines until it's clicked.
+    Any key puts the log away."""
 
-    def __init__(self, history: list[str]):
+    def __init__(self, history: list[str | Said]):
         super().__init__()
         self.history = history
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="box wide", can_focus=False):
             yield Label("What oo has done", classes="title")
-            said = "\n".join(self.history) or "Nothing yet."
-            yield Static(Text(said), id="history")
-            yield Static(footer.line([("any key", "close")]), classes="keys")
+            if not self.history:
+                yield Static("Nothing yet.", classes="history")
+            lines: list[str] = []
+            for entry in self.history:
+                if isinstance(entry, str):
+                    lines.append(entry)
+                    continue
+                if lines:
+                    yield Static(Text("\n".join(lines)), classes="history")
+                    lines = []
+                yield MessageLine(entry)
+            if lines:
+                yield Static(Text("\n".join(lines)), classes="history")
+            keys = [("any key", "close")]
+            if any(isinstance(entry, Said) for entry in self.history):
+                keys.insert(0, ("click", "open a message, or close it"))
+            yield Static(footer.line(keys), classes="keys")
 
     def on_mount(self) -> None:
         self.query_one(VerticalScroll).scroll_end(animate=False)

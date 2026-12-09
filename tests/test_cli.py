@@ -4,6 +4,7 @@ import json
 import os
 import re
 import subprocess
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -12,7 +13,7 @@ from typer.testing import CliRunner
 
 from oo import agents, buildkite, claude, cli, github, ona, ssh, store, tmux, transcript
 from oo.buildkite import BuildkiteError, Login
-from oo.envs import Env
+from oo.envs import Env, split_title
 from oo.github import BranchStatus, GitHubError, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
@@ -64,8 +65,14 @@ def calls(monkeypatch, envs):
     def quietly(*args, failed, on_tick=None):
         record.append(args)
         if args[:2] == ("environment", "create"):
-            envs.append(Env.from_json(raw_env("99999999-new", "main", "running")))
+            name = args[args.index("--name") + 1] if "--name" in args else None
+            envs.append(Env.from_json(raw_env("99999999-new", "main", "running", name=name)))
             return 3.0, "99999999-new\n"
+        if args[:2] == ("environment", "update") and "--name" in args:
+            if "wont" in args[-1]:
+                raise OnaError(failed, detail="Ona says no.")
+            group, name = split_title(args[-1])
+            envs[:] = [replace(e, group=group, name=name) if e.id == args[2] else e for e in envs]
         return 3.0, ""
 
     monkeypatch.setattr(ona, "list_envs", lambda timeout=None: list(envs))
@@ -1279,6 +1286,7 @@ class Box:
         self.started: list[tuple] = []
         self.told: list[tuple] = []
         self.posted: list[tuple] = []
+        self.calls: list[tuple[str, ...]] = []  # what Ona was asked to do
         self.starts = True  # whether Claude Code stays up once it's started
         self.begins = True  # whether it then gets as far as starting its conversation
         self.screens: dict[str, str] = {}  # what's on a session's screen, by its name
@@ -1289,6 +1297,7 @@ class Box:
 def box(monkeypatch, tmp_path, calls):
     monkeypatch.setenv("OO_PROMPTS", str(tmp_path / "oo"))
     box = Box()
+    box.calls = calls
 
     def start(env_id, checkout, name, label, prompt="", args=()):
         box.started.append((env_id, checkout, name, label, prompt, tuple(args)))
@@ -1411,9 +1420,15 @@ def test_a_session_that_sends_says_who_it_is_and_isnt_sent_its_own_message(box, 
     ("args", "says"),
     [
         (["feat-10"], "Say who it's for, and then the message."),
-        (["--all", "feat-10", "Hello."], "--branch and --all each take just the message"),
-        (["--all", "-s", "oo-1", "Hello."], "--branch and --all each take just the message"),
-        (["--all", "--branch", "main", "Hello."], "--branch and --all each take just the message"),
+        (["--all", "feat-10", "Hello."], "--branch, --group and --all each take just the message"),
+        (
+            ["--all", "-s", "oo-1", "Hello."],
+            "--branch, --group and --all each take just the message",
+        ),
+        (
+            ["--all", "--branch", "main", "Hello."],
+            "--branch, --group and --all each take just the message",
+        ),
         (["feat-10", "  "], "There's nothing to send."),
         (["feat-10", "x" * 8001], "That's 8,001 characters, and a message can be 8,000."),
         (["docs", "Hello."], "Nothing it's for is running"),
@@ -1451,6 +1466,7 @@ def test_me_is_the_environment_and_session_oo_is_run_in(box, monkeypatch):
         "environment": "feat-10",
         "branch": "sam/feat-10",
         "name": "",
+        "group": None,
         "session": "oo-2",
         "label": "Self-review",
     }
@@ -1468,7 +1484,7 @@ def test_inbox_prints_what_a_session_has_been_sent(box, monkeypatch, tmp_path):
     (mail / "new" / "20261209T100000-2-2.msg").write_text("Second.")
     assert oo("inbox").stdout == "First.\n\nSecond.\n"
     assert json.loads(oo("inbox", "--json", "-n", "1").stdout) == [
-        {"received": "2026-12-09T10:00:00", "new": False, "message": "Second."}
+        {"received": "2026-12-09T10:00:00+00:00", "new": False, "message": "Second."}
     ]
 
 
@@ -1573,9 +1589,7 @@ def test_the_list_as_json_has_each_environment_with_its_pull_request_and_group(b
         return {"11111111-aaaa": BranchStatus(pr=pr, pushed=True)}
 
     monkeypatch.setattr(github, "lookup", lookup)
-    groups = store.Groups.load()
-    groups.assign("11111111-aaaa", "Billing")
-    groups.save()
+    assert oo("group", "feat-10", "Billing").exit_code == 0
     result = oo("ls", "--json")
     assert result.exit_code == 0
     listed = json.loads(result.stdout)
@@ -1805,9 +1819,182 @@ def test_said_needs_to_know_which_conversation_a_session_is_in(box):
     assert "doesn't know which conversation Old one" in result.output
 
 
+def box_calls(box) -> list[tuple[str, ...]]:
+    return [call for call in box.calls if call[:2] == ("environment", "create")]
+
+
 def test_new_puts_it_in_a_group_and_prints_its_id(box):
     result = oo("new", "-t", "none", "--group", "Billing")
     assert result.exit_code == 0
     assert result.stdout == "99999999-new\n"
     assert "Put it in Billing" in result.output
-    assert store.Groups.load().of == {"99999999-new": "Billing"}
+    # Its group is the front of the name Ona is given for it.
+    assert box_calls(box) == [(*CREATE, "--name", "Billing /")]
+
+
+def test_new_keeps_its_own_name_behind_its_group(box):
+    assert oo("new", "-t", "none", "--group", "Billing", "--name", "Exports API").exit_code == 0
+    assert box_calls(box) == [(*CREATE, "--name", "Billing / Exports API")]
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (["--name", "a / b"], 'A name can\'t have "/" in it with a space either side.'),
+        (["--group", "G" * 30, "--name", "n" * 60], "up to 80 characters, the group included"),
+    ],
+)
+def test_new_wont_ask_ona_for_a_name_it_cant_keep(calls, args, says):
+    result = oo("new", "-t", "none", *args)
+    assert result.exit_code == 1 and says in " ".join(result.output.split())
+    assert calls == []
+
+
+def changes(calls) -> list[tuple[str, str]]:
+    """The environments Ona was asked to rename, and what to."""
+    return sorted((c[2], c[4]) for c in calls if c[:2] == ("environment", "update"))
+
+
+def test_name_renames_an_environment_and_keeps_its_group(box, calls):
+    assert oo("group", "docs", "Billing").exit_code == 0
+    result = oo("name", "docs", " Exports   API ", "--json")
+    assert result.exit_code == 0, result.output
+    assert "sam/docs is called Exports API" in result.output
+    assert changes(calls) == [
+        ("33333333-cccc", "Billing /"),
+        ("33333333-cccc", "Billing / Exports API"),
+    ]
+    assert json.loads(result.stdout) == {
+        "environment": "docs",
+        "branch": "sam/docs",
+        "name": "Exports API",
+        "group": "Billing",
+        "phase": "stopped",
+    }
+    # With no name at all, it keeps only its group.
+    assert oo("name", "docs", "--none").exit_code == 0
+    assert changes(calls)[0] == ("33333333-cccc", "Billing /")
+    assert "sam/docs has no name" in oo("name", "docs", "--none").output
+
+
+def test_name_and_group_are_for_the_environment_theyre_run_in_given_no_other(
+    box, calls, monkeypatch
+):
+    outside = oo("name", "Exports API")
+    assert outside.exit_code == 1 and "say which one" in outside.output
+    assert oo("group").exit_code == 1 and calls == []
+    monkeypatch.setenv("ONA_ID", "11111111-aaaa")
+    assert oo("name", "Exports API").exit_code == 0
+    assert oo("group", "Billing").exit_code == 0
+    assert changes(calls) == [
+        ("11111111-aaaa", "Billing / Exports API"),
+        ("11111111-aaaa", "Exports API"),
+    ]
+    assert oo("name").stdout == "Exports API\n" and oo("group").stdout == "Billing\n"
+    me = json.loads(oo("me", "--json").stdout)
+    assert (me["name"], me["group"]) == ("Exports API", "Billing")
+    # Nobody else did it, so the sessions there aren't told what they just did.
+    assert box.posted == []
+
+
+def test_group_puts_environments_in_a_group_and_takes_them_out(box, calls):
+    result = oo("group", "feat-10", "docs", " Bil/ling ", "--json")
+    assert result.exit_code == 0, result.output
+    assert "sam/feat-10 and sam/docs are in Bil-ling" in result.output
+    assert changes(calls) == [("11111111-aaaa", "Bil-ling /"), ("33333333-cccc", "Bil-ling /")]
+    assert [(e["environment"], e["group"]) for e in json.loads(result.stdout)] == [
+        ("feat-10", "Bil-ling"),
+        ("docs", "Bil-ling"),
+    ]
+    # A group that's there already is the one meant, however it's typed, and what's in it
+    # already isn't renamed again.
+    del calls[:]
+    assert oo("group", "feat-10", "feat-10-2", "bil-LING").exit_code == 0
+    assert changes(calls) == [("22222222-bbbb", "Bil-ling /")]
+    del calls[:]
+    result = oo("group", "docs", "--none")
+    assert "sam/docs is in no group" in result.output
+    assert changes(calls) == [("33333333-cccc", "")]
+
+
+def test_a_group_can_be_renamed_for_everything_in_it(box, calls):
+    assert oo("group", "feat-10", "docs", "Billing").exit_code == 0
+    assert oo("name", "docs", "Exports API").exit_code == 0
+    del calls[:]
+    result = oo("group", "--rename", "billing", "Invoices")
+    assert result.exit_code == 0, result.output
+    assert "Billing is called Invoices" in result.output
+    assert changes(calls) == [
+        ("11111111-aaaa", "Invoices /"),
+        ("33333333-cccc", "Invoices / Exports API"),
+    ]
+    missing = oo("group", "--rename", "Nothing", "Invoices")
+    assert missing.exit_code == 1 and 'No environment is in a group called "Nothing"' in (
+        " ".join(missing.output.split())
+    )
+
+
+def test_the_sessions_in_an_environment_somebody_else_renames_are_told(box, monkeypatch):
+    monkeypatch.setenv("ONA_ID", "33333333-cccc")
+    monkeypatch.setattr(agents, "session_here", lambda: ("oo-1", "Plan the epic"))
+    assert oo("group", "feat-10", "feat-10-2", "Billing").exit_code == 0
+    # Only the one that's running has anybody in it to tell.
+    [(env_id, said, only, skip)] = box.posted
+    assert (env_id, only, skip) == ("11111111-aaaa", "", "")
+    assert said.startswith("[oo message] From: docs, session oo-1 (Plan the epic). To: every")
+    assert 'Your environment is now in the group "Billing". Others reach you as: feat-10.' in said
+    assert oo("name", "feat-10", "Exports API").exit_code == 0
+    assert 'Your environment is now called "Exports API".' in box.posted[-1][1]
+
+
+def test_a_name_ona_wont_keep_fails_and_says_why(box, calls):
+    result = oo("name", "docs", "it wont do")
+    assert result.exit_code == 1
+    assert "sam/docs: Ona couldn't rename the environment." in result.output
+    assert "Ona says no." in result.output and "is called" not in result.output
+
+
+def test_groups_lists_each_group_and_whats_in_it(box, calls):
+    assert "No groups yet." in oo("groups").output
+    assert oo("group", "feat-10", "docs", "Billing").exit_code == 0
+    assert oo("name", "docs", "Exports API").exit_code == 0
+    result = oo("groups")
+    assert result.stdout.splitlines() == [
+        "Billing  (2 environments)",
+        "  feat-10                  running",
+        "  docs                     stopped   Exports API",
+        "No group  (1 environment)",
+        "  feat-10-2                stopped",
+    ]
+    listed = json.loads(oo("groups", "--json").stdout)
+    assert [(g["group"], [e["environment"] for e in g["environments"]]) for g in listed] == [
+        ("Billing", ["feat-10", "docs"]),
+        (None, ["feat-10-2"]),
+    ]
+
+
+def test_send_to_a_group_is_for_every_environment_in_it(box):
+    assert oo("group", "feat-10", "docs", "Billing").exit_code == 0
+    result = oo("send", "--group", "billing", "Rebase, please.")
+    assert result.exit_code == 0, result.output
+    env_id, said, _, _ = box.posted[-1]  # the one in it that's running
+    assert env_id == "11111111-aaaa" and "To: every agent in the group Billing." in said
+    assert len(box.posted) == 2  # that, and its being told it was put in the group
+    missing = oo("send", "--group", "Nothing", "Hello.")
+    assert missing.exit_code == 1 and "No environment is in a group called" in missing.output
+
+
+def test_the_groups_an_earlier_oo_kept_here_go_into_names_on_ona_the_first_time(
+    box, calls, tmp_path
+):
+    folder = tmp_path / "oo"
+    folder.mkdir(exist_ok=True)
+    kept = [{"name": "Billing", "environments": ["11111111-aaaa", "long-gone"]}]
+    (folder / "groups.json").write_text(json.dumps({"groups": kept}))
+    result = oo("groups", "--json")
+    assert "Moved the group of 1 environment into its name on Ona" in result.output
+    assert changes(calls) == [("11111111-aaaa", "Billing /")]
+    assert json.loads(result.stdout)[0]["group"] == "Billing"
+    assert not (folder / "groups.json").exists()
+    # And never again.
+    assert "Moved" not in oo("groups").output and len(changes(calls)) == 1

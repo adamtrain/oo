@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import difflib
 import json
@@ -24,6 +25,7 @@ from . import (
     buildkite,
     claude,
     github,
+    groups,
     ona,
     prompts,
     render,
@@ -33,6 +35,7 @@ from . import (
     tmux,
     transcript,
 )
+from . import envs as envs_
 from .buildkite import BuildkiteError
 from .envs import PREFIX_VAR, Ambiguous, Env, NoMatch, branch_prefix, pick, sort_envs
 from .github import BranchStatus, GitHubError, NoGh
@@ -80,11 +83,23 @@ def _cancelled() -> NoReturn:
 def _load() -> list[Env]:
     try:
         with err.status(render.working("Asking Ona…"), spinner_style=render.ACCENT):
-            return sort_envs(ona.list_envs())
+            found = sort_envs(ona.list_envs())
+            # The groups an earlier oo kept on this machine go into their names on Ona.
+            found, moved, problems = groups.move(found)
     except OnaError as e:
         _fail(str(e), detail=e.detail, hint=e.hint)
     except KeyboardInterrupt:
         _cancelled()
+    if moved:
+        render.success(
+            err,
+            f"Moved the group of {moved} environment{'' if moved == 1 else 's'} into "
+            f"{'its name' if moved == 1 else 'their names'} on Ona",
+            "where every oo of yours reads it",
+        )
+    for problem in problems:
+        render.warning(err, f"Couldn't move an environment's group to Ona. {problem}")
+    return found
 
 
 def _github(envs: list[Env]) -> dict[str, BranchStatus] | None:
@@ -360,9 +375,8 @@ def _environments(envs: list[Env]) -> list[dict[str, object]]:
         render.warning(err, "Couldn't get pull requests from GitHub.", detail=str(e))
     except KeyboardInterrupt:
         _cancelled()
-    groups = store.Groups.load()
     return [
-        report.environment(env, statuses.get(env.id), groups.of.get(env.id), settings.threads)
+        report.environment(env, statuses.get(env.id), env.group or None, settings.threads)
         for env in envs
     ]
 
@@ -908,7 +922,7 @@ def new(
         typer.Option(
             "--group",
             "-g",
-            help="The group of yours to put it in, in [bold]oo ui[/]. A new name makes the group.",
+            help="The group to put it in. A new name makes the group.",
             show_default=False,
         ),
     ] = None,
@@ -919,8 +933,7 @@ def new(
     """
     name = (name or "").strip()
     group = (group or "").strip()
-    if len(name) > MAX_NAME:
-        _fail(f"Ona takes names of up to {MAX_NAME} characters.", hint=f"That one has {len(name)}.")
+    name = _title(group, name)
     if branch is not None and not safe_branch(branch):
         _fail(
             f"{branch!r} can't be a branch name.",
@@ -974,7 +987,7 @@ def new(
             hint="Run [bold]oo[/] to look.",
         )
     if group:
-        _put_in_group(created, group)
+        render.success(err, f"Put it in {envs_.clean_group(group)}", "its group")
     if gh_hosts:
         _copy_gh_hosts_to_new(created)
     if bk_token:
@@ -1013,13 +1026,23 @@ def new(
         ona.replace_with("environment", "ssh", created.id)
 
 
-def _put_in_group(env: Env, group: str) -> None:
-    """Put `env` in a group of yours, as `G` does in oo ui, which shows it there next time
-    it asks Ona what you have."""
-    groups = store.Groups.load()
-    groups.assign(env.id, group)
-    groups.save()
-    render.success(err, f"Put it in {group}", "a group of yours in oo ui")
+def _title(group: str, name: str) -> str:
+    """What Ona is to call an environment that's in `group` and called `name`, either of
+    which can be nothing. Fails if that's more than Ona takes, or the name would be taken
+    for a group and a name."""
+    name = " ".join(name.split())
+    if envs_.split_title(name)[0]:
+        _fail(
+            f'A name can\'t have "{envs_.GROUP_SEP.strip()}" in it with a space either side.',
+            detail="That's what sets an environment's group apart from its name, on Ona.",
+        )
+    title = envs_.join_title(group, name)
+    if len(title) > MAX_NAME:
+        _fail(
+            f"Ona takes names of up to {MAX_NAME} characters, the group included.",
+            hint=f'"{title}" has {len(title)}.',
+        )
+    return title
 
 
 def _open_in_editor(env: Env, editor: str | None, note: str = "") -> None:
@@ -1858,16 +1881,287 @@ def me(as_json: Json = False) -> None:
                 "environment": found.address,
                 "branch": env.branch,
                 "name": env.name,
+                "group": env.group or None,
                 "session": found.session or None,
                 "label": found.label or None,
             }
         )
         return
     print(found.shown)
+    if env.group:
+        err.print(f"  In the group {env.group}.", markup=False, style="dim")
     if found.session:
         err.print(f"[dim]  Others answer you with: {found.answer}[/]", markup=True)
     else:
         err.print("[dim]  This isn't run in a session oo started, so there's none to name.[/]")
+
+
+def _group_called(envs: list[Env], group: str) -> str:
+    """A group's name as it's spelt already, if a group of that name exists in any case."""
+    wanted = envs_.clean_group(group)
+    return next((e.group for e in envs if e.group.lower() == wanted.lower()), wanted)
+
+
+def _own(envs: list[Env], doing: str) -> Env:
+    """The environment this is run in, for a command given no other to act on."""
+    env = agents.here(envs)
+    if env is None:
+        _fail(
+            "This isn't run in one of your environments, so say which one.",
+            hint=f"Like [bold]{doing}[/].",
+        )
+    return env
+
+
+def _retitle(envs: list[Env], changes: dict[str, tuple[str, str]], doing: str) -> list[Env]:
+    """Have Ona rename environments, each to the group and name `changes` has for its ID,
+    and tell the sessions in each that somebody else just renamed. Returns the
+    environments as they are now. Fails if Ona wouldn't rename any of them."""
+    titles = {env_id: _title(group, name) for env_id, (group, name) in changes.items()}
+
+    def rename(env_id: str) -> OnaError | None:
+        try:
+            ona.rename(env_id, titles[env_id])
+        except OnaError as e:
+            return e
+        return None
+
+    try:
+        with (
+            err.status(render.working(doing), spinner_style=render.ACCENT),
+            ThreadPoolExecutor() as pool,
+        ):
+            problems = dict(zip(changes, pool.map(rename, changes), strict=True))
+    except KeyboardInterrupt:
+        _cancelled()
+    done = {env_id for env_id, problem in problems.items() if problem is None}
+    now = [
+        dataclasses.replace(e, group=envs_.clean_group(changes[e.id][0]), name=changes[e.id][1])
+        if e.id in done
+        else e
+        for e in envs
+    ]
+    _say_renamed(envs, now, done)
+    for env_id, problem in problems.items():
+        if problem is not None:
+            env = next(e for e in envs if e.id == env_id)
+            render.error(err, f"{render.names([env])}: {problem}", detail=problem.detail)
+    if len(done) < len(changes):
+        raise typer.Exit(1)
+    return now
+
+
+def _say_renamed(before: list[Env], now: list[Env], done: set[str]) -> None:
+    """Tell the sessions in each environment somebody else has renamed or regrouped what
+    it's called now, so that none goes on by a name that's gone. It's a message like any
+    other. An environment that isn't running has nobody to tell, and one that can't be
+    reached is only warned about."""
+    mine, prefix = agents.here(now), branch_prefix()
+    sender = _me(now)
+    was = {e.id: e for e in before}
+    told = [e for e in now if e.id in done and e.running and not (mine and e.id == mine.id)]
+    if not told:
+        return
+    _set_up_ssh(told[0])
+
+    def tell(env: Env) -> None:
+        old, parts = was[env.id], []
+        if old.name != env.name:
+            parts.append(f'is now called "{env.name}"' if env.name else "now has no name")
+        if old.group != env.group:
+            parts.append(f'is now in the group "{env.group}"' if env.group else "is in no group")
+        where = agents.address(env, now, prefix)
+        said = (
+            f"Your environment {' and '.join(parts)}. Others reach you as: {where}. "
+            "Nothing else about it has changed, and this needs no answer."
+        )
+        with contextlib.suppress(ssh.SshError):
+            tmux.post(env.id, agents.envelope(sender, f"every agent in {where}", said))
+
+    with ThreadPoolExecutor() as pool:
+        list(pool.map(tell, told))
+
+
+@app.command("name")
+def name_(
+    words: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="The new name, for the environment this is run in. Or an environment, by "
+            "branch or name, and then its new name.",
+            show_default=False,
+        ),
+    ] = None,
+    none: Annotated[
+        bool, typer.Option("--none", help="Leave it with no name, in place of giving it one.")
+    ] = False,
+    as_json: Json = False,
+) -> None:
+    """Rename an environment, or print the name of the one this is run in.
+
+    Its name is what it's called on Ona, beside its branch: something to find it by and say
+    what it's for, like [bold]FDE-122 exports API[/]. Its group stays as it is. The sessions
+    in an environment somebody else renames are told its new name.
+    """
+    words = words or []
+    envs = _load()
+    if len(words) > 2 or (none and len(words) > 1):
+        _fail(
+            "That's too much to go on.",
+            hint='Like [bold]oo name fde-122 "FDE-122 exports API"[/], or [bold]oo name "…"[/] '
+            "for the environment this is run in.",
+        )
+    if not words and not none:
+        env = _own(envs, 'oo name fde-122 "…"')
+        if as_json:
+            _print_json(_named(env, envs))
+        elif env.name:
+            print(env.name)
+        else:
+            render.warning(err, f"{render.names([env])} has no name.")
+        return
+    if none or len(words) == 2:
+        env = _find(envs, words[0]) if words else _own(envs, "oo name fde-122 --none")
+    else:
+        env = _own(envs, 'oo name fde-122 "…"')
+    name = "" if none else " ".join(words[-1].split())
+    if not none and not name:
+        _fail("That's no name.", hint="[bold]--none[/] leaves it with none.")
+    now = _retitle(envs, {env.id: (env.group, name)}, f"Renaming {render.names([env])}…")
+    renamed = next(e for e in now if e.id == env.id)
+    render.success(
+        err,
+        f"{render.names([env])} is called {name}" if name else f"{render.names([env])} has no name",
+    )
+    if as_json:
+        _print_json(_named(renamed, now))
+
+
+def _named(env: Env, envs: list[Env]) -> dict[str, object]:
+    """An environment as the commands that name and group it print it, for a script."""
+    return {
+        "environment": agents.address(env, envs, branch_prefix()),
+        "branch": env.branch,
+        "name": env.name,
+        "group": env.group or None,
+        "phase": env.phase,
+    }
+
+
+@app.command("group")
+def group_(
+    words: Annotated[
+        list[str] | None,
+        typer.Argument(
+            help="The group, for the environment this is run in. Or environments, by branch "
+            "or name, and then the group to put them in.",
+            show_default=False,
+        ),
+    ] = None,
+    none: Annotated[
+        bool,
+        typer.Option("--none", help="Take them out of whatever group they're in."),
+    ] = False,
+    rename: Annotated[
+        bool,
+        typer.Option(
+            "--rename",
+            help="Call a group something else: its name now, and then its new one.",
+        ),
+    ] = False,
+    as_json: Json = False,
+) -> None:
+    """Put environments in a group, or print the group of the one this is run in.
+
+    A group is a name several environments share, for the ones that belong to one piece of
+    work: [bold]oo ui[/] lists them under it, and [bold]oo send --group[/] reaches all of
+    them. A new name makes the group, and a group with nothing in it is gone. It's kept at
+    the front of each environment's name on Ona, so every oo of yours sees the same groups.
+    The sessions in an environment somebody else regroups are told.
+    """
+    words = words or []
+    envs = _load()
+    if rename:
+        if none or len(words) != 2:
+            _fail("--rename takes a group's name, and then its new one.")
+        old, new = _group_called(envs, words[0]), envs_.clean_group(words[1])
+        members = [e for e in envs if e.group == old]
+        if not members or not new:
+            _fail(
+                f'No environment is in a group called "{words[0]}".'
+                if not members
+                else "That's no name.",
+                hint="[bold]oo groups[/] lists them.",
+            )
+        changes = {e.id: (new, e.name) for e in members}
+        now = _retitle(envs, changes, f"Renaming {old}…")
+        render.success(err, f"{old} is called {new}", _count(len(members)))
+    elif not words and not none:
+        env = _own(envs, 'oo group fde-122 "Exports"')
+        if as_json:
+            _print_json(_named(env, envs))
+        elif env.group:
+            print(env.group)
+        else:
+            render.warning(err, f"{render.names([env])} is in no group.")
+        return
+    else:
+        if none:
+            members = _find_all(envs, words) if words else [_own(envs, "oo group fde-122 --none")]
+            group = ""
+        elif len(words) == 1:
+            members, group = [_own(envs, 'oo group fde-122 "Exports"')], words[0]
+        else:
+            members, group = _find_all(envs, words[:-1]), words[-1]
+        group = _group_called(envs, group)
+        if not none and not group:
+            _fail("That's no name.", hint="[bold]--none[/] takes them out of their group.")
+        changes = {e.id: (group, e.name) for e in members if e.group != group}
+        doing = f"Putting {render.names(members)} in {group}…" if group else "Ungrouping…"
+        now = _retitle(envs, changes, doing) if changes else envs
+        where = f"in {group}" if group else "in no group"
+        verb = "is" if len(members) == 1 else "are"
+        render.success(err, f"{render.names(members)} {verb} {where}")
+    if as_json:
+        ids = {e.id for e in members}
+        _print_json([_named(e, now) for e in now if e.id in ids])
+
+
+def _count(n: int) -> str:
+    return f"{n} environment{'' if n == 1 else 's'}"
+
+
+@app.command("groups")
+def groups_(as_json: Json = False) -> None:
+    """List your groups, and the environments in each.
+
+    The ones in no group come last. With [bold]--json[/], each environment has what
+    [bold]oo send[/] and the rest take for it, its branch, its name and its phase.
+    """
+    envs = _load()
+    prefix = branch_prefix()
+    named = sorted({e.group for e in envs if e.group}, key=str.lower)
+    sections = [(group, [e for e in envs if e.group == group]) for group in named]
+    if rest := [e for e in envs if not e.group]:
+        sections.append(("", rest))
+    if as_json:
+        _print_json(
+            [
+                {"group": group or None, "environments": [_named(e, envs) for e in members]}
+                for group, members in sections
+            ]
+        )
+        return
+    if not named:
+        render.success(
+            err, "No groups yet.", 'oo group <environment> "<group>" puts one in a group'
+        )
+        return
+    for group, members in sections:
+        out.print(f"{group or 'No group'}  ({_count(len(members))})", markup=False)
+        for env in members:
+            where = agents.address(env, envs, prefix)
+            out.print(f"  {where:<24} {env.phase:<9} {env.name}".rstrip(), markup=False)
 
 
 HOW = {
@@ -1908,30 +2202,40 @@ def send(
             show_default=False,
         ),
     ] = None,
+    group: Annotated[
+        str | None,
+        typer.Option(
+            "--group",
+            "-g",
+            help="Every session in every environment in this group.",
+            show_default=False,
+        ),
+    ] = None,
     everyone: Annotated[
         bool, typer.Option("--all", "-a", help="Every session in every environment.")
     ] = False,
     as_json: Json = False,
 ) -> None:
-    """Send a message to the Claude Code sessions in an environment, on a branch, or
-    everywhere.
+    """Send a message to the Claude Code sessions in an environment, on a branch, in a
+    group, or everywhere.
 
     Each gets it with who it's from and how to answer. One at its prompt gets it as its
     next prompt. One in the middle of a turn gets it after its next tool call, or as its
     turn ends, without being interrupted. The session that sends it isn't sent it.
     [bold]oo guide[/] says what's expected of whoever gets one.
     """
-    wide = everyone or branch is not None
-    if wide and (len(words) != 1 or session or (everyone and branch is not None)):
+    ways = sum((everyone, branch is not None, group is not None))
+    wide = ways > 0
+    if wide and (len(words) != 1 or session or ways > 1):
         _fail(
-            "--branch and --all each take just the message, and not each other.",
+            "--branch, --group and --all each take just the message, and not each other.",
             hint='Like [bold]oo send --all "main is broken"[/].',
         )
     if not wide and len(words) != 2:
         _fail(
             "Say who it's for, and then the message.",
-            hint='Like [bold]oo send fde-121 "…"[/], or [bold]--branch[/] or [bold]--all[/] '
-            "with just the message.",
+            hint='Like [bold]oo send fde-121 "…"[/], or [bold]--branch[/], [bold]--group[/] '
+            "or [bold]--all[/] with just the message.",
         )
     said = (sys.stdin.read() if words[-1] == "-" else words[-1]).strip()
     if not said:
@@ -1946,21 +2250,30 @@ def send(
     sender, mine = _me(envs), agents.here(envs)
     only = ""
     if everyone:
-        targets, to = envs, "every agent in every environment"
+        targets, to = envs, agents.EVERYONE
     elif branch is not None:
         wanted = branch.strip().lower()
         targets = [e for e in envs if wanted in (e.branch.lower(), e.short_branch(prefix).lower())]
         if not targets:
             _fail(f'No environment is on "{branch}".', hint="Run [bold]oo[/] to see them.")
-        to = f"every agent on the branch {targets[0].branch}"
+        to = f"{agents.ON_BRANCH}{targets[0].branch}"
+    elif group is not None:
+        called = _group_called(envs, group)
+        targets = [e for e in envs if e.group == called]
+        if not targets:
+            _fail(
+                f'No environment is in a group called "{group}".',
+                hint="[bold]oo groups[/] lists them.",
+            )
+        to = f"{agents.IN_GROUP}{called}"
     else:
         env = _find(envs, words[0])
         targets = [env]
         if session:
             only = _session_called(env, session).name
-            to = "you"
+            to = agents.YOU
         else:
-            to = f"every agent in {agents.address(env, envs, prefix)}"
+            to = f"{agents.IN}{agents.address(env, envs, prefix)}"
     running = [e for e in targets if e.running]
     if not running:
         _fail(

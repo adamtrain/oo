@@ -34,7 +34,7 @@ OVERVIEW, SESSION, AGENT, PERMISSION, QUESTION, REPORT = (
 # The keys that are about no environment in particular, and work in its details as in the list.
 ALWAYS = (
     ("b", "What oo has run in the background, and what came of it"),
-    ("L", "Everything oo has done since it opened"),
+    ("L", "What oo has done since it opened, and the messages agents were sent"),
     (",", "Settings"),
     ("S", "Shut down for the day: stop everything, until you start up again"),
     ("?", "These keys"),
@@ -129,6 +129,8 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
         ("n", new),
         library,
         ("r", "Ask Ona and GitHub again now"),
+        ("m", "Write a message to your agents. Tab picks who it's to."),
+        ("M", "Hide the messages agents send each other, or show them"),
         *ALWAYS,
     )
     return (*under, ("The list", tuple(key for key in rest if key)))

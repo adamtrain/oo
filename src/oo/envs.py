@@ -21,8 +21,39 @@ SHORT_ID_LENGTH = 6
 # What Ona reports when HEAD isn't on a branch, as jj always leaves it.
 DETACHED = "(detached)"
 
+# An environment's group is kept at the front of its name on Ona, with this between the two,
+# as in `Exports / FDE-122 API`. Ona has nowhere else that takes it, and its name is the one
+# thing about an environment that everything of yours can read and change, wherever it runs.
+# One with a group and no name of its own ends with the bare slash: `Exports /`.
+GROUP_SEP = " / "
+# The longest name Ona takes for an environment, group and all.
+MAX_TITLE = 80
+
 # Most settled first, so the list shows what you're working on at the top.
 PHASE_ORDER = ["running", "starting", "creating", "updating", "stopping", "stopped"]
+
+
+def clean_group(group: str) -> str:
+    """A group's name as it can be kept: on one line, with no slash to be taken for the end
+    of it."""
+    return " ".join(group.replace("/", "-").split())
+
+
+def split_title(title: str) -> tuple[str, str]:
+    """The group and the name in an environment's name on Ona. Either can be nothing."""
+    title = " ".join(title.split())
+    if title.endswith(GROUP_SEP.rstrip()) and title[: -len(GROUP_SEP.rstrip())].strip():
+        return title[: -len(GROUP_SEP.rstrip())].strip(), ""
+    group, found, name = title.partition(GROUP_SEP)
+    return (group.strip(), name.strip()) if found and group.strip() else ("", title)
+
+
+def join_title(group: str, name: str) -> str:
+    """An environment's name on Ona, for it to be in `group` and called `name`."""
+    group, name = clean_group(group), " ".join(name.split())
+    if not group:
+        return name
+    return f"{group}{GROUP_SEP}{name}" if name else f"{group}{GROUP_SEP.rstrip()}"
 
 
 def branch_prefix() -> str:
@@ -69,6 +100,7 @@ class Env:
     created: datetime | None = None
     checkout: str = ""
     started: str = ""  # when Ona last started it, as Ona says it: a new one for each start
+    group: str = ""  # the group it's in, which is the front of its name on Ona
 
     @classmethod
     def from_json(cls, data: dict[str, Any]) -> Env:
@@ -92,9 +124,10 @@ class Env:
         # without, and let the name or ID stand in for it.
         if branch == DETACHED:
             branch = ""
+        group, name = split_title(_dig(data, "metadata", "name") or "")
         return cls(
             id=data.get("id", ""),
-            name=_dig(data, "metadata", "name") or "",
+            name=name,
             branch=branch,
             repo_url=git.get("cloneUrl") or initializer.get("remoteUri") or "",
             phase=phase if phase and phase != "unspecified" else "unknown",
@@ -109,7 +142,13 @@ class Env:
             created=created,
             checkout=checkout,
             started=_dig(data, "metadata", "lastStartedAt") or "",
+            group=group,
         )
+
+    @property
+    def title(self) -> str:
+        """Its name on Ona: its group, if it's in one, and then its own name."""
+        return join_title(self.group, self.name)
 
     @property
     def running(self) -> bool:
@@ -210,7 +249,7 @@ def matches(envs: list[Env], query: str, prefix: str) -> list[Env]:
         return []
     lowered = q.lower()
     tiers = [
-        lambda e: q in (e.id, e.name),
+        lambda e: q in (e.id, e.name, e.title),
         lambda e: e.branch in (q, prefix + q),
         lambda e: e.branch.endswith("/" + q),
         lambda e: lowered in e.branch.lower() or (e.name and lowered in e.name.lower()),

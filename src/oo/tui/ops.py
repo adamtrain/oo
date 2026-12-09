@@ -7,18 +7,19 @@ it reports through a `Say`, which the app turns into lines in its log.
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Protocol
 
 from rich.text import Text
 
-from .. import claude, ona, render, ssh
+from .. import agents, claude, ona, render, ssh, tmux
 from ..buildkite import BuildkiteError
 from ..cli import (
     CHECK_OUT_TIMEOUT,
     GH_HOSTS,
+    HOW,
     INSTALL_OO,
     INSTALL_PESTERCHUM,
     INSTALL_TIMEOUT,
@@ -31,6 +32,7 @@ from ..cli import (
     check_out_script,
 )
 from ..envs import Env, branch_prefix, sort_envs
+from ..groups import fitted
 from ..ona import OnaError
 from ..projects import ChoiceError, EnvClass, Project
 
@@ -143,6 +145,40 @@ def stop(env: Env, say: Say) -> None:
     say.ok(f"Stopping {label}", f"oo stop {short(env)}")
 
 
+def send(
+    targets: list[Env], to: str, only: str, said: str, say: Say, command: str = "oo send"
+) -> None:
+    """Send the sessions in `targets` a message from you, as `oo send` does: every one of
+    them, or just the one called `only`. `to` is who the message says it went to, and
+    `command` the command that would have sent it."""
+    say.doing("Sending your message…")
+    ensure_ssh(targets[0].id)
+    message = agents.envelope(None, to, said)
+
+    def post(env: Env) -> list[tmux.Posted] | ssh.SshError:
+        try:
+            return tmux.post(env.id, message, only=only)
+        except ssh.SshError as e:
+            return e
+
+    with ThreadPoolExecutor() as pool:
+        answers = list(pool.map(post, targets))
+    reached = 0
+    for env, answer in zip(targets, answers, strict=True):
+        if isinstance(answer, ssh.SshError):
+            say.warn(f"Couldn't reach {render.names([env])} with your message. {answer}")
+            continue
+        for posted in answer:
+            reached += posted.reached
+            if not posted.reached:
+                who = f"{short(env)} {posted.name} ({posted.label})"
+                say.warn(f"{who} didn't get your message", HOW.get(posted.how, posted.how))
+    if reached:
+        say.ok(f"Sent your message to {reached} agent{'' if reached == 1 else 's'}", command)
+    else:
+        say.fail("Nobody got your message.", "No session it was for could be given it.")
+
+
 def delete(env: Env, say: Say) -> None:
     """Delete `env`, and take it out of the Claude desktop app's SSH connections."""
     label = render.names([env])
@@ -224,7 +260,7 @@ class NewRequest:
     pesterchum: bool = False
     oo: bool = False  # install oo there, for its sessions to reach your other environments
     trust: bool = False  # have Claude Code there trust the repo, so sessions start unasked
-    group: str = ""  # the group of yours it goes in, if any. Ona hears nothing of it.
+    group: str = ""  # the group it goes in, if any, which is the front of its name on Ona
 
 
 def _exec(
@@ -250,14 +286,14 @@ def _exec(
         return None
 
 
-def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = None) -> Env:
+def create(request: NewRequest, say: Say) -> Env:
     """Create an environment the way `oo new` does, and return it once it's set up.
 
     Like `oo new`, only the creating itself can fail: a step after that which doesn't work gets
-    a warning, and the rest carry on. `found` hears of it as soon as it exists, which is a
-    while before it's set up.
+    a warning, and the rest carry on.
     """
     before = {e.id for e in ona.list_envs()}
+    title = fitted(request.group, request.name)
     took, output = _ona(
         say,
         "Waiting for Ona to set it up…",
@@ -265,7 +301,7 @@ def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = 
         "create",
         request.project.id,
         *(["--class-id", request.env_class.id] if request.env_class else []),
-        *(["--name", request.name] if request.name else []),
+        *(["--name", title] if title else []),
         failed="Ona couldn't create the environment.",
     )
     fresh = [e for e in sort_envs(ona.list_envs()) if e.id not in before]
@@ -276,8 +312,6 @@ def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = 
         raise Failed("Ona created it, but I can't tell which environment it is.")
     label = render.names([created])
     say.ok(f"Created {label}", f"in {render.duration(took)}")
-    if found:
-        found(created)
 
     if request.gh_hosts:
         _copy_gh_hosts(created, say)

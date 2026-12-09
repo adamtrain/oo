@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import time
+from dataclasses import replace
 
 import pytest
 from conftest import raw_env
@@ -34,11 +35,16 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
         "blocking": ["branch-freshness"],
         "claude_args": "",
         "ticket_url": "",
+        "messages": True,
         "auto_update": False,
         "update_method": "merge",
         "max_updates": 5,
     }
     assert Settings.load() == Settings(keep_bk=True, follow=False)
+    # The messages agents send each other show under the list until you put them away.
+    assert Settings.load().messages is True
+    Settings(messages=False).save()
+    assert Settings.load().messages is False
     # The checks that hold a merge up without being required are yours to name, or to clear.
     Settings(blocking=("lint", "deploy preview")).save()
     assert Settings.load().blocking == ("lint", "deploy preview")
@@ -103,55 +109,73 @@ def test_a_mangled_file_counts_as_empty(folder):
     (folder / "settings.json").write_text("{not json")
     (folder / "groups.json").write_text('["a list"]')
     assert Settings.load().keep_bk is False
-    assert Groups.load().names == []
+    assert store.old_groups() == {}
 
 
-def test_groups_are_kept_by_environment_id(folder):
+def _env(id: str, group: str = "", name: str = "") -> Env:
+    return replace(Env.from_json(raw_env(id, f"sam/{id}")), group=group, name=name)
+
+
+def test_groups_are_read_off_what_ona_lists():
     groups = Groups()
-    groups.assign("id-a", "Server Driven Inventory")
-    groups.assign("id-b", " Server Driven Inventory ")
-    groups.assign("id-c", "Billing")
-    groups.save()
-    assert json.loads((folder / "groups.json").read_text()) == {
-        "groups": [
-            {"name": "Server Driven Inventory", "environments": ["id-a", "id-b"]},
-            {"name": "Billing", "environments": ["id-c"]},
-        ]
-    }
-    again = Groups.load()
-    assert again.names == ["Server Driven Inventory", "Billing"]
-    assert again.of == {
-        "id-a": "Server Driven Inventory",
-        "id-b": "Server Driven Inventory",
-        "id-c": "Billing",
-    }
+    listed = [_env("a", "Server Driven Inventory"), _env("b"), _env("c", "Billing")]
+    assert groups.take(listed) and not groups.take(listed)
+    assert groups.names == ["Server Driven Inventory", "Billing"]
+    assert groups.of == {"a": "Server Driven Inventory", "c": "Billing"}
+    # A group stays listed once it's empty, to put things in, until it's deleted.
+    assert groups.take([_env("a"), _env("b"), _env("c", "Billing")])
+    assert groups.names == ["Server Driven Inventory", "Billing"] and groups.of == {"c": "Billing"}
+    groups.remove("Server Driven Inventory")
+    assert groups.names == ["Billing"]
+    assert [name for name, _ in groups.sections(listed)] == ["Billing", None]
 
 
-def test_groups_written_by_something_else_are_read_again_before_theyre_changed(folder):
-    """`oo new --group` writes the file while `oo ui` has it open."""
-    ours = Groups.load()
-    ours.assign("id-a", "Billing")
-    ours.save()
-    assert not ours.refresh()  # its own writing isn't something else's
+def test_a_group_chosen_here_stands_until_ona_lists_it_or_wont_have_it():
+    groups = Groups()
+    listed = [_env("a"), _env("b", "Billing")]
+    groups.take(listed)
+    groups.assign("a", " Stock / wip ")  # a slash would be taken for where its name starts
+    groups.assign("b", None)
+    assert groups.names == ["Billing", "Stock - wip"] and groups.of == {"a": "Stock - wip"}
+    # Ona takes a moment to rename one, and what it lists meanwhile doesn't undo the choice.
+    groups.take(listed)
+    assert groups.of == {"a": "Stock - wip"}
+    groups.take([_env("a", "Stock - wip"), _env("b")])
+    assert groups.pending == {}
+    # One Ona wouldn't rename goes back to what Ona has.
+    groups.assign("a", "Billing")
+    groups.settled("a")
+    groups.take([_env("a", "Stock - wip"), _env("b")])
+    assert groups.of == {"a": "Stock - wip"}
 
-    theirs = Groups.load()
-    theirs.assign("id-b", "Inventory")
-    theirs.save()
-    stamp = (folder / "groups.json").stat().st_mtime_ns
-    os.utime(folder / "groups.json", ns=(stamp + 1_000_000, stamp + 1_000_000))
 
-    # A change of ours is made to the groups as they are now, and keeps theirs.
-    ours.assign("id-c", "Billing")
-    ours.save()
-    assert Groups.load().of == {"id-a": "Billing", "id-b": "Inventory", "id-c": "Billing"}
+def test_renaming_or_deleting_a_group_stands_for_whats_in_it():
+    groups = Groups()
+    listed = [_env("a", "Billing"), _env("b", "Billing"), _env("c", "Stock")]
+    groups.take(listed)
+    assert not groups.rename("Billing", "Stock") and not groups.rename("Billing", " ")
+    assert groups.rename("Billing", "Invoices")
+    groups.take(listed)  # Ona still has the old name for a moment
+    assert groups.names == ["Invoices", "Stock"]
+    assert groups.of == {"a": "Invoices", "b": "Invoices", "c": "Stock"}
+    groups.remove("Invoices")
+    groups.take(listed)
+    assert groups.names == ["Stock"] and groups.of == {"c": "Stock"}
 
-    theirs.remove("Billing")
-    theirs.save()
-    stamp = (folder / "groups.json").stat().st_mtime_ns
-    os.utime(folder / "groups.json", ns=(stamp + 1_000_000, stamp + 1_000_000))
-    assert ours.refresh()
-    assert (ours.names, ours.of) == (["Inventory"], {"id-b": "Inventory"})
-    assert not ours.refresh()
+
+def test_the_groups_an_earlier_oo_kept_here_are_there_to_move(folder):
+    assert store.old_groups() == {}
+    folder.mkdir()
+    kept = [
+        {"name": " Billing ", "environments": ["id-a", "id-b", 7]},
+        {"name": "Stock/wip", "environments": ["id-c", "id-a"]},
+        {"name": " ", "environments": ["id-d"]},
+        "nonsense",
+    ]
+    (folder / "groups.json").write_text(json.dumps({"groups": kept}))
+    assert store.old_groups() == {"id-a": "Billing", "id-b": "Billing", "id-c": "Stock-wip"}
+    store.moved_groups()
+    assert store.old_groups() == {} and (folder / "groups.moved.json").exists()
 
 
 def test_an_environment_moves_between_groups_and_out_of_them():

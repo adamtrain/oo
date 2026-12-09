@@ -1,10 +1,12 @@
 from __future__ import annotations
 
+import base64
 import json
 import os
 import shlex
 import shutil
 import subprocess
+import threading
 import time
 import uuid
 from datetime import UTC, datetime
@@ -98,8 +100,43 @@ def test_a_sessions_hooks_hand_it_its_mail_and_let_it_look_and_pass_messages_una
             "Bash(oo said:*)",
             "Bash(oo inbox:*)",
             "Bash(oo send:*)",
+            "Bash(oo groups:*)",
+            "Bash(oo group:*)",
+            "Bash(oo name:*)",
         ]
     }
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="needs jq")
+def test_a_hook_hands_over_the_mail_thats_waiting_as_far_as_claude_code_takes_at_once(tmp_path):
+    hook = json.loads(tmux.hooks("oo-2"))["hooks"]["PostToolUse"][-1]["hooks"][0]["command"]
+    new, seen = (tmp_path / tmux.MAIL / "oo-2" / part for part in ("new", "seen"))
+    new.mkdir(parents=True)
+
+    def run() -> str:
+        env = {**os.environ, "HOME": str(tmp_path)}
+        done = subprocess.run(hook, shell=True, capture_output=True, text=True, env=env, timeout=20)
+        assert done.returncode == 0, done.stderr
+        return (
+            json.loads(done.stdout)["hookSpecificOutput"]["additionalContext"]
+            if done.stdout
+            else ""
+        )
+
+    assert run() == ""  # with nothing waiting, it says nothing
+    # Three are waiting. The first two fit in what Claude Code takes from a hook at once.
+    (new / "20261209T100000-1-1.msg").write_text("First.\nIts second line.")
+    (new / "20261209T100001-1-1.msg").write_text("B" * 6000)
+    (new / "20261209T100002-1-1.msg").write_text("C" * 6000)
+    assert run() == "First.\nIts second line.\n\n" + "B" * 6000
+    assert sorted(p.name for p in new.iterdir()) == ["20261209T100002-1-1.msg"]
+    assert len(list(seen.iterdir())) == 2
+    # The third comes at the hook's next turn, and nothing is handed over twice.
+    assert run() == "C" * 6000
+    assert run() == "" and len(list(seen.iterdir())) == 3
+    # One that's longer than that by itself is still handed over.
+    (new / "20261209T100003-1-1.msg").write_text("D" * 12000)
+    assert run() == "D" * 12000
 
 
 @pytest.mark.skipif(not (shutil.which("tmux") and shutil.which("jq")), reason="needs tmux and jq")
@@ -365,6 +402,74 @@ def test_a_watchs_listings_arrive_whole_and_its_beats_say_nothing():
     heard = [[(kept.name, kept.state) for kept in found] for found in tmux.frames(sent)]
     # The last hasn't all arrived, so it isn't a listing yet.
     assert heard == [[("oo-1", "working")], []]
+
+
+def test_a_watch_tells_of_messages_between_its_listings_each_as_it_arrives():
+    packed = base64.b64encode("Héllo.\n\nTwo lines.".encode()).decode()
+    sent = [
+        "oo-1|1|working|||Fix\n",
+        f"MAIL|oo-2|20261209T101500-7-9|{packed}\n",
+        ".\n",
+        "MAIL|oo-2|20261209T101501-7-9|not base64!\n",  # what can't be read is passed over
+        "MAIL|elsewhere|20261209T101502-7-9|aGk=\n",
+        "MAIL|oo-3|some-name|aGk=\n",
+        ".\n",
+    ]
+    told: list[tmux.Mailed] = []
+    heard = [[kept.name for kept in found] for found in tmux.frames(sent, told.append)]
+    assert heard == [["oo-1"], []]  # a message is no part of a listing
+    assert told == [
+        tmux.Mailed("oo-2", "20261209T101500-7-9", "Héllo.\n\nTwo lines."),
+        tmux.Mailed("oo-3", "some-name", "hi"),
+    ]
+    # When it was sent is in its name, in UTC. A name that doesn't say leaves it unknown.
+    assert told[0].when == datetime(2026, 12, 9, 10, 15, tzinfo=UTC) and told[1].when is None
+    # With nobody to tell, they're passed over.
+    assert len(list(tmux.frames(sent))) == 2
+
+
+def test_the_real_watch_tells_of_the_last_messages_from_before_and_each_new_one_once(
+    monkeypatch, tmp_path
+):
+    """The watch's own script, over a folder of messages, with no tmux server to list."""
+    monkeypatch.setattr(tmux, "SERVER", f"oo-test-{uuid.uuid4().hex[:8]}")
+    monkeypatch.setattr(tmux, "BACKLOG", 2)
+    mail = tmp_path / tmux.MAIL
+    for box in ("oo-1/new", "oo-1/seen", "oo-2/new", "oo-2/seen"):
+        (mail / box).mkdir(parents=True)
+    (mail / "oo-1/seen/20261209T100000-1-1.msg").write_text("Too long ago to tell of.")
+    (mail / "oo-2/seen/20261209T100100-1-1.msg").write_text("Read already.")
+    (mail / "oo-1/new/20261209T100200-1-1.msg").write_text("Still waiting.\n\nIn two parts.")
+    env = {**os.environ, "HOME": str(tmp_path)}
+    watching = subprocess.Popen(
+        tmux.watching_script(), shell=True, stdout=subprocess.PIPE, text=True, env=env
+    )
+    assert watching.stdout
+    told: list[tmux.Mailed] = []
+    heard = tmux.frames(watching.stdout, told.append)
+    try:
+        assert next(heard) == []
+        # The last two from before it began, oldest first, whether they've been read or not.
+        assert [(m.session, m.text) for m in told] == [
+            ("oo-2", "Read already."),
+            ("oo-1", "Still waiting.\n\nIn two parts."),
+        ]
+        # A new one is told of as it's left, and not again when its session has read it.
+        threading.Thread(target=lambda: list(heard), daemon=True).start()
+        (mail / "oo-2/new/20261209T100300-1-1.msg").write_text("A new one.")
+        deadline = time.monotonic() + 20
+        while len(told) < 3 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        (mail / "oo-2/new/20261209T100300-1-1.msg").rename(
+            mail / "oo-2/seen/20261209T100300-1-1.msg"
+        )
+        (mail / "oo-1/seen/20261209T100400-1-1.msg").write_text("Typed at its prompt.")
+        while len(told) < 4 and time.monotonic() < deadline:
+            time.sleep(0.1)
+        assert [m.text for m in told[2:]] == ["A new one.", "Typed at its prompt."]
+    finally:
+        watching.kill()
+        watching.wait()
 
 
 def test_a_watch_is_one_ssh_connection_that_hears_when_its_gone_quiet(monkeypatch):

@@ -18,11 +18,12 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from . import attention, prompts, tmux
-from .envs import Env, by_branch
+from .envs import Env, by_branch, clean_group
 from .github import MERGE, REBASE
 
 SETTINGS = "settings.json"
-GROUPS = "groups.json"
+GROUPS = "groups.json"  # where an earlier oo kept your groups
+MOVED_GROUPS = "groups.moved.json"  # what that file is called once they're on Ona
 IGNORED = "ignored.json"
 JUDGED = "judged.json"
 MANUAL = "manual.json"
@@ -114,6 +115,8 @@ class Settings:
     # Where your tickets live on the web, with {} where a ticket's name goes, for opening
     # the one a branch is named for. Empty, $OO_TICKET_URL says where, if it's set.
     ticket_url: str = ""
+    # Whether the messages agents send each other show under oo ui's list. m turns it.
+    messages: bool = True
 
     @classmethod
     def load(cls) -> Settings:
@@ -139,6 +142,7 @@ class Settings:
             # True is a whole number to Python, and isn't one here.
             max_updates=most if type(most) is int and most >= 0 else UPDATES,
             ticket_url=tickets.strip() if isinstance(tickets, str) else "",
+            messages=kept.get("messages") is not False,
         )
 
     def save(self) -> None:
@@ -147,6 +151,7 @@ class Settings:
         updates = {"auto_update": self.auto_update, "update_method": self.update_method}
         updates["max_updates"] = self.max_updates
         rest = {"claude_args": self.claude_args, "ticket_url": self.ticket_url}
+        rest["messages"] = self.messages
         _write(SETTINGS, {**kept, **checks, **rest, **updates})
 
     @property
@@ -337,82 +342,74 @@ def save_ran(ran: list[Ran]) -> None:
 
 @dataclass(slots=True)
 class Groups:
-    """Your own way of grouping environments, which Ona knows nothing about.
+    """Your groups of environments, as their names on Ona have them.
 
-    An environment is in one group at most, and is remembered by its ID, so that it stays
-    put when its branch changes.
+    An environment's group is the front of its name on Ona, so nothing of it is kept here:
+    this is what the list is drawn from, read off the environments each time Ona lists them.
+    Whatever changes a name changes the groups, wherever it runs: `oo ui`, `oo group`, or a
+    Claude Code session in an environment.
+
+    Two things are only this sitting's. A group that's been seen here stays listed once
+    it's empty, to put things in, until it's deleted. And a group just chosen for an
+    environment stands until Ona's listing agrees, since renaming it takes Ona a moment.
     """
 
-    names: list[str] = field(default_factory=list)  # every group, in the order they were made
+    names: list[str] = field(default_factory=list)  # every group, in the order they turned up
     of: dict[str, str] = field(default_factory=dict)  # each grouped environment's group, by ID
-    # When the file was last written, as it stood when these were read from it or kept in
-    # it. Something else can write it meanwhile: `oo new --group` does, with `oo ui` open.
-    stamp: int = field(default=0, compare=False)
+    pending: dict[str, str] = field(default_factory=dict)  # ones being renamed: ID to group
 
-    @classmethod
-    def load(cls) -> Groups:
-        groups = cls(stamp=_stamp(GROUPS))
-        for group in _read(GROUPS).get("groups") or []:
-            name = group.get("name") if isinstance(group, dict) else None
-            if isinstance(name, str) and name.strip() and name.strip() not in groups.names:
-                groups.names.append(name.strip())
-                for env_id in group.get("environments") or []:
-                    if isinstance(env_id, str):
-                        groups.of.setdefault(env_id, name.strip())
-        return groups
-
-    def save(self) -> None:
-        listed = [
-            {"name": name, "environments": sorted(i for i, g in self.of.items() if g == name)}
-            for name in self.names
-        ]
-        _write(GROUPS, {"groups": listed})
-        self.stamp = _stamp(GROUPS)
-
-    def refresh(self) -> bool:
-        """Read them again if something else has written the file since. Says whether it had.
-
-        Every change starts with this, so that it's made to the groups as they are now, and
-        keeping it doesn't undo what the other wrote.
-        """
-        if _stamp(GROUPS) == self.stamp:
-            return False
-        fresh = Groups.load()
-        self.names, self.of, self.stamp = fresh.names, fresh.of, fresh.stamp
-        return True
+    def take(self, envs: list[Env]) -> bool:
+        """Go by what Ona lists now. Says whether anything changed."""
+        was = (list(self.names), dict(self.of))
+        for env in envs:
+            if env.id in self.pending and self.pending[env.id] == env.group:
+                del self.pending[env.id]  # Ona has caught up
+        self.of = {}
+        for env in envs:
+            if group := self.pending.get(env.id, env.group):
+                self.of[env.id] = group
+        self.names = list(dict.fromkeys([*self.names, *self.of.values()]))
+        return was != (self.names, self.of)
 
     def assign(self, env_id: str, name: str | None) -> None:
-        """Put an environment in a group, making the group if it's new, or in none."""
-        self.refresh()
-        name = (name or "").strip()
-        if not name:
+        """Put an environment in a group, making the group if it's new, or in none. It
+        stands until Ona's listing says the same, or `settled` says it didn't take."""
+        name = clean_group(name or "")
+        self.pending[env_id] = name
+        if name:
+            self.of[env_id] = name
+            if name not in self.names:
+                self.names.append(name)
+        else:
             self.of.pop(env_id, None)
-            return
-        if name not in self.names:
-            self.names.append(name)
-        self.of[env_id] = name
+
+    def settled(self, env_id: str) -> None:
+        """Ona wouldn't rename an environment, so its group is whatever Ona lists."""
+        self.pending.pop(env_id, None)
 
     def rename(self, old: str, new: str) -> bool:
         """Call a group something else. False if that's nothing, or another group's name."""
-        self.refresh()
-        new = new.strip()
+        new = clean_group(new)
         if old not in self.names or not new or (new != old and new in self.names):
             return False
         self.names[self.names.index(old)] = new
-        self.of = {env_id: new if group == old else group for env_id, group in self.of.items()}
+        for env_id, group in list(self.of.items()):
+            if group == old:
+                self.of[env_id] = self.pending[env_id] = new
         return True
 
     def remove(self, name: str) -> None:
         """Forget a group. What was in it is in no group."""
-        self.refresh()
-        if name in self.names:
-            self.names.remove(name)
-        self.of = {env_id: group for env_id, group in self.of.items() if group != name}
+        self.names = [each for each in self.names if each != name]
+        for env_id, group in list(self.of.items()):
+            if group == name:
+                del self.of[env_id]
+                self.pending[env_id] = ""
 
     def forget(self, env_id: str) -> None:
         """An environment is gone for good."""
-        self.refresh()
         self.of.pop(env_id, None)
+        self.pending.pop(env_id, None)
 
     def sections(self, envs: list[Env]) -> list[tuple[str | None, list[Env]]]:
         """The list in sections: each group A to Z with what's in it, then what's in none.
@@ -427,6 +424,26 @@ class Groups:
         ]
         rest = by_branch([e for e in envs if self.of.get(e.id) not in self.names])
         return [*found, (None, rest)] if rest else found
+
+
+def old_groups() -> dict[str, str]:
+    """The groups an earlier oo kept on this machine, as each environment's group by its
+    ID. They're in the environments' names on Ona now, and this is what's left to move."""
+    found: dict[str, str] = {}
+    for group in _read(GROUPS).get("groups") or []:
+        name = group.get("name") if isinstance(group, dict) else None
+        if isinstance(name, str) and clean_group(name):
+            for env_id in group.get("environments") or []:
+                if isinstance(env_id, str):
+                    found.setdefault(env_id, clean_group(name))
+    return found
+
+
+def moved_groups() -> None:
+    """The groups an earlier oo kept here have all been moved, so its file is put aside."""
+    folder = prompts.folder()
+    with contextlib.suppress(OSError):
+        (folder / GROUPS).replace(folder / MOVED_GROUPS)
 
 
 @dataclass(slots=True)

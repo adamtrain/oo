@@ -38,6 +38,7 @@ from textual.widgets import (
 from typer.testing import CliRunner
 
 from oo import (
+    agents,
     attention,
     buildkite,
     changes,
@@ -56,7 +57,7 @@ from oo import (
 )
 from oo.buildkite import Login
 from oo.changes import Changes
-from oo.envs import Env
+from oo.envs import Env, split_title
 from oo.github import BranchStatus, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
@@ -83,6 +84,7 @@ from oo.tui.modals import (
     ThreadsScreen,
 )
 from oo.tui.new import NewScreen
+from oo.tui.oocp import MessageLine, Messages, ToScreen, Write
 from oo.tui.results import ResultsScreen
 from oo.tui.session import ClaudePane
 from oo.tui.terminal import Terminal, TerminalScreen, moused, typed
@@ -181,9 +183,14 @@ class FakeWatch:
         self.stopped = threading.Event()
         world.watches.append(self)
 
-    def listings(self):
-        last = None
+    def listings(self, mail=None):
+        last, told = None, 0
         while not self.stopped.is_set():
+            sent = self.world.mail.get(self.env_id, [])
+            for mailed in sent[told:]:
+                if mail is not None:
+                    mail(mailed)
+            told = len(sent)
             now = list(self.world.kept.get(self.env_id, []))
             if now != last:
                 last = now
@@ -227,6 +234,9 @@ class World:
         self.script: list[list[headless.Event]] = []  # what the next agent started says
         # The Claude Code sessions running in each environment, and the ones oo has ended.
         self.kept: dict[str, list[tmux.Kept]] = {}
+        # What each environment's sessions have been sent, as its watch tells of it.
+        self.mail: dict[str, list[tmux.Mailed]] = {}
+        self.posted: list[tuple[str, str, str]] = []  # the environment, the message, to whom
         # What GitHub says of a pull request's checks and threads, and the numbers asked about.
         self.pull = github.Detail(7, PR_URL, "open")
         self.asked_github: list[int] = []
@@ -313,6 +323,21 @@ class World:
     def end(self, env_id, name, timeout=30):
         self.ended.append((env_id, name))
 
+    def post(self, env_id, said, *, only="", skip="", timeout=120):
+        """Each session there is given the message, if it's somewhere it can be given one,
+        and the environment's watch then tells of it."""
+        self.posted.append((env_id, said, only))
+        answers = []
+        for kept in self.kept.get(env_id, []):
+            if only and kept.name != only:
+                continue
+            how = {"idle": tmux.TYPED_IN, "": tmux.UNKNOWN}.get(kept.state, tmux.QUEUED)
+            answers.append(tmux.Posted(kept.name, how, kept.label))
+            if how != tmux.UNKNOWN:
+                name = f"{datetime.now(UTC):%Y%m%dT%H%M%S}-2-{len(self.posted)}"
+                self.mail.setdefault(env_id, []).append(tmux.Mailed(kept.name, name, said))
+        return answers
+
     def end_all(self, env_id, timeout=60):
         """Every session there ends, and what each was at the last is what's said of it."""
         if env_id in self.unreachable:
@@ -361,13 +386,25 @@ class World:
         if why := next((w for word, w in self.fail.items() if word in " ".join(args)), ""):
             raise OnaError(failed, detail=why)
         if args[:2] == ("environment", "create"):
-            self.envs.append(Env.from_json(raw_env("9999-new", "main", "running", active=ago())))
+            name = args[args.index("--name") + 1] if "--name" in args else None
+            made = raw_env("9999-new", "main", "running", active=ago(), name=name)
+            self.envs.append(Env.from_json(made))
             return 3.0, "9999-new\n"
+        if args[:2] == ("environment", "update") and "--name" in args:
+            group, name = split_title(args[args.index("--name") + 1])
+            self.envs = [
+                replace(e, group=group, name=name) if e.id == args[2] else e for e in self.envs
+            ]
         # Waited for, a stop or a start has happened by the time ona comes back.
         if args[:2] in (("environment", "stop"), ("environment", "start")) and len(args) == 3:
             phase = "stopped" if args[1] == "stop" else "running"
             self.envs = [replace(e, phase=phase) if e.id == args[2] else e for e in self.envs]
         return 2.0, ""
+
+
+def grouped(world: World, group: str, *env_ids: str) -> None:
+    """Have Ona list environments as in a group: with it at the front of their names."""
+    world.envs = [replace(e, group=group) if e.id in env_ids else e for e in world.envs]
 
 
 @pytest.fixture
@@ -400,6 +437,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(asking, "BEAT", 0)  # nobody here types before they've read
     monkeypatch.setattr(tmux, "Watch", world.watch)
     monkeypatch.setattr(tmux, "end", world.end)
+    monkeypatch.setattr(tmux, "post", world.post)
     monkeypatch.setattr(tmux, "end_all", world.end_all)
     monkeypatch.setattr(tmux, "revive", world.revive)
     # Nobody here waits to see oo open its eyes, or for an environment to be reachable.
@@ -503,7 +541,7 @@ def chosen(pilot: Pilot) -> str:
 
 def logged(pilot: Pilot) -> str:
     """Everything oo has said it did, a line each."""
-    return "\n".join(fleet(pilot).history)
+    return "\n".join(str(entry) for entry in fleet(pilot).history)
 
 
 def said(screen, log: str) -> str:
@@ -589,7 +627,7 @@ async def group(pilot: Pilot, *typed: str) -> None:
     await pilot.pause()
 
 
-def test_shift_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
+def test_shift_g_puts_an_environment_in_a_group_kept_in_its_name_on_ona(world):
     async def scenario(pilot: Pilot) -> None:
         assert branches(pilot) == ["sam/busy", "sam/idle", "sam/work", "sam/wrapped"]
         await pilot.press("down", "down")
@@ -609,28 +647,56 @@ def test_shift_g_puts_an_environment_in_a_group_of_your_own(world, tmp_path):
         await pilot.press("down", "down", "down", "down")
         assert chosen(pilot) == "4444-done"
         await group(pilot, *"billing")
-        assert branches(pilot) == [
+        grouped = [
             "billing  1", "└─ sam/wrapped",
             "Inventory  2", "├─ sam/busy", "└─ sam/work",
             "No group  1", "└─ sam/idle",
         ]  # fmt: skip
-        kept = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        assert kept == {
-            "groups": [
-                {"name": "Inventory", "environments": ["1111-busy", "3333-work"]},
-                {"name": "billing", "environments": ["4444-done"]},
-            ]
-        }
-        assert world.calls == []  # Ona hears nothing of it
+        assert branches(pilot) == grouped
+        # Each one's group is the front of its name on Ona, where every oo of yours reads it.
+        await settle(pilot)
+        assert sorted(world.calls) == [
+            ("environment", "update", "1111-busy", "--name", "Inventory /"),
+            ("environment", "update", "3333-work", "--name", "Inventory /"),
+            ("environment", "update", "4444-done", "--name", "billing /"),
+        ]
+        assert [e.group for e in world.envs] == ["Inventory", "", "Inventory", "billing"]
+        assert branches(pilot) == grouped  # and it's what Ona lists from then on
 
     drive(scenario)
 
 
-def test_groups_are_there_the_next_time_and_an_environment_can_leave_one(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle", "long-gone"]}]})
-    )
+def test_a_group_keeps_an_environments_own_name_behind_it(world):
+    world.envs[1] = replace(world.envs[1], name="Stock take")
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down")
+        assert chosen(pilot) == "2222-idle"
+        await group(pilot, *"Inventory")
+        await settle(pilot)
+        renamed = ("environment", "update", "2222-idle", "--name", "Inventory / Stock take")
+        assert world.calls == [renamed]
+        assert (world.envs[1].group, world.envs[1].name) == ("Inventory", "Stock take")
+
+    drive(scenario)
+
+
+def test_a_group_ona_wont_keep_is_put_back_and_said(world):
+    world.fail["update"] = "name is too long"
+
+    async def scenario(pilot: Pilot) -> None:
+        await group(pilot, *"Inventory")
+        await settle(pilot)
+        assert branches(pilot) == ["Inventory  0", "No group  4", "├─ sam/busy", "├─ sam/idle",
+                                   "├─ sam/work", "└─ sam/wrapped"]  # fmt: skip
+        assert "✗ Couldn't change the group of sam/busy." in logged(pilot)
+        assert "name is too long" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_groups_are_whatever_ona_lists_and_an_environment_can_leave_one(world):
+    grouped(world, "Inventory", "2222-idle")
 
     async def scenario(pilot: Pilot) -> None:
         # Each environment is joined by a line to the heading of the group it's under.
@@ -641,21 +707,24 @@ def test_groups_are_there_the_next_time_and_an_environment_can_leave_one(world, 
         picker = pilot.app.screen
         assert isinstance(picker, GroupScreen) and picker.current == "Inventory"
         await pilot.press("down", "enter")  # No group
-        await pilot.pause()
+        await settle(pilot)
         # The group stays, empty, until it's deleted.
         assert branches(pilot) == [
             "Inventory  0",
             "No group  4", "├─ sam/busy", "├─ sam/idle", "├─ sam/work", "└─ sam/wrapped",
         ]  # fmt: skip
+        assert world.calls == [("environment", "update", "2222-idle", "--name", "")]
+        # Something else regrouping one, like a session in an environment, shows here too.
+        grouped(world, "Exports", "1111-busy", "3333-work")
+        fleet(pilot).reload()
+        await settle(pilot)
+        assert branches(pilot)[:3] == ["Exports  2", "├─ sam/busy", "└─ sam/work"]
 
     drive(scenario)
 
 
-def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
+def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world):
+    grouped(world, "Inventory", "2222-idle")
 
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("up")
@@ -669,32 +738,27 @@ def test_a_groups_heading_can_be_renamed_and_deleted_but_not_acted_on(world, tmp
         assert isinstance(pilot.app.screen, NameScreen)
         # The name it has is there to add to, or to type over.
         await pilot.press("end", *" Two", "enter")
-        await pilot.pause()
+        await settle(pilot)
         assert branches(pilot)[0] == "Inventory Two  1"
         assert fleet(pilot).selected_group == "Inventory Two"  # the cursor stayed on it
+        # What's in it is renamed on Ona, to be in the group by its new name.
+        assert world.calls == [("environment", "update", "2222-idle", "--name", "Inventory Two /")]
         await pilot.press("d")
         await pilot.pause()
         confirm = pilot.app.screen
         assert isinstance(confirm, ConfirmScreen)
         assert confirm.question == "Delete the group Inventory Two?"
         await pilot.press("y")
-        await pilot.pause()
+        await settle(pilot)
         assert branches(pilot) == ["sam/busy", "sam/idle", "sam/work", "sam/wrapped"]
-        assert world.calls == []  # the environments are untouched
-        assert json.loads((tmp_path / "prompts" / "groups.json").read_text()) == {"groups": []}
+        # The environments are as they were, but for the group at the front of their names.
+        assert world.calls[1:] == [("environment", "update", "2222-idle", "--name", "")]
 
     drive(scenario)
 
 
-def test_an_environment_stays_in_its_group_until_it_has_been_deleted(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
-
-    def kept() -> list[str]:
-        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        return saved["groups"][0]["environments"]
+def test_an_environment_stays_in_its_group_until_it_has_been_deleted(world):
+    grouped(world, "Inventory", "2222-idle")
 
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("d")
@@ -703,34 +767,48 @@ def test_an_environment_stays_in_its_group_until_it_has_been_deleted(world, tmp_
         await settle(pilot)
         assert world.calls == [("environment", "delete", "2222-idle", "--dont-wait")]
         # Ona takes a while over it, and meanwhile it's still listed, under its group.
-        world.envs[1] = Env.from_json(
-            raw_env("2222-idle", "sam/idle", "running", active=ago(hours=3), desired="deleted")
+        deleting = raw_env(
+            "2222-idle", "sam/idle", "running", active=ago(hours=3), desired="deleted"
         )
+        world.envs[1] = replace(Env.from_json(deleting), group="Inventory")
         fleet(pilot).reload()
         await settle(pilot)
         assert branches(pilot)[:2] == ["Inventory  1", "└─ sam/idle"]
-        assert rows(pilot)[1][2] == "✕ deleting" and kept() == ["2222-idle"]
+        assert rows(pilot)[1][2] == "✕ deleting"
         # Once it's gone, it's gone from the group too.
         del world.envs[1]
         fleet(pilot).reload()
         await settle(pilot)
-        assert branches(pilot)[0] == "Inventory  0" and kept() == []
+        assert branches(pilot)[0] == "Inventory  0"
 
     drive(scenario)
 
 
-def test_an_environment_ona_just_isnt_listing_keeps_its_group(world, tmp_path):
+def test_groups_an_earlier_oo_kept_here_are_moved_into_names_on_ona(world, tmp_path):
     (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
+    old = tmp_path / "prompts" / "groups.json"
+    kept = [
+        {"name": "Inventory", "environments": ["2222-idle", "long-gone"]},
+        {"name": "Stock/wip", "environments": ["4444-done"]},
+    ]
+    old.write_text(json.dumps({"groups": kept}))
 
     async def scenario(pilot: Pilot) -> None:
-        del world.envs[1]  # as when you're signed in to Ona somewhere else for a while
+        assert branches(pilot) == [
+            "Inventory  1", "└─ sam/idle",
+            "Stock-wip  1", "└─ sam/wrapped",
+            "No group  2", "├─ sam/busy", "└─ sam/work",
+        ]  # fmt: skip
+        assert sorted(world.calls) == [
+            ("environment", "update", "2222-idle", "--name", "Inventory /"),
+            ("environment", "update", "4444-done", "--name", "Stock-wip /"),
+        ]
+        assert "✓ Moved the group of 2 environments into their names" in logged(pilot)
+        # The file is put aside, so it's only ever done the once.
+        assert not old.exists() and (tmp_path / "prompts" / "groups.moved.json").exists()
         fleet(pilot).reload()
         await settle(pilot)
-        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        assert saved["groups"][0]["environments"] == ["2222-idle"]
+        assert len(world.calls) == 2
 
     drive(scenario)
 
@@ -1019,9 +1097,7 @@ def test_whats_done_with_is_forgotten_at_the_start_and_now_and_then(world, tmp_p
     (folder / "ignored.json").write_text('{"T1": 1, "T2": 2}')
     judged = {"C1": {"written": "t", "wants": False}, "C2": {"written": "t", "wants": True}}
     (folder / "judged.json").write_text(json.dumps({"asked": judge.ASKED, "comments": judged}))
-    # An environment Ona no longer lists is in a group, and in the Claude desktop app.
-    grouped = [{"name": "billing", "environments": ["2222-idle", "9999-gone"]}]
-    (folder / "groups.json").write_text(json.dumps({"groups": grouped}))
+    # An environment Ona no longer lists is in the Claude desktop app.
     app = claude.ssh_configs_path()
     app.parent.mkdir(parents=True, exist_ok=True)
     hosts = [ssh.host("1111-busy"), ssh.host("9999-gone"), "devbox.example.com"]
@@ -1042,15 +1118,12 @@ def test_whats_done_with_is_forgotten_at_the_start_and_now_and_then(world, tmp_p
         assert world.swept == [{"T1", "T2", "C1", "C2"}, {gone}]
         assert json.loads((folder / "ignored.json").read_text()) == {"T2": 2}
         assert json.loads((folder / "judged.json").read_text())["comments"] == {"C1": judged["C1"]}
-        # The one that's gone has left its group and the app. What isn't oo's stays.
-        assert json.loads((folder / "groups.json").read_text()) == {
-            "groups": [{"name": "billing", "environments": ["2222-idle"]}]
-        }
+        # The one that's gone has left the app. What isn't oo's stays.
         assert json.loads(app.read_text())["trustedHosts"] == [hosts[0], hosts[2]]
         assert json.loads((folder / "manual.json").read_text()) == {"pulls": [PR_URL]}
         assert not old.exists() and fresh.exists()
         said = "✓ Forgot what's done with 1 ignored thread, 1 judged comment, "
-        said += "1 pull request left out of updates, 1 deleted environment in a group, "
+        said += "1 pull request left out of updates, "
         assert said + "1 Claude app connection, 1 leftover file" in logged(pilot)
         # It's not done again for a while, however often GitHub answers.
         await asked_again(pilot)
@@ -1976,7 +2049,7 @@ def test_the_keys_are_the_ones_that_work_where_you_are(world):
         screen = await open_details(pilot, "up", "up")
         said = await listed()
         assert "The overview" in said and "Previous and next tab" in said
-        assert "L       Everything oo has done since it opened" in said
+        assert "L       What oo has done since it opened, and the messages" in said
         assert "This session" not in said and "under the cursor" not in said
         await open_in(pilot, "o")
         await kept_tab(pilot, screen, "oo-1")
@@ -2497,6 +2570,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "blocking": ["branch-freshness"],
             "claude_args": "",
             "ticket_url": "",
+            "messages": True,
             "auto_update": False,
             "update_method": "merge",
             "max_updates": 5,
@@ -2616,10 +2690,7 @@ def test_the_form_creates_an_environment_the_way_oo_new_does(world):
 
 
 def test_one_made_from_a_groups_heading_goes_in_that_group(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
+    grouped(world, "Inventory", "2222-idle")
 
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("up")
@@ -2630,37 +2701,31 @@ def test_one_made_from_a_groups_heading_goes_in_that_group(world, tmp_path):
         await pilot.press("enter")
         await settle(pilot)
         assert branches(pilot)[:3] == ["Inventory  2", "├─ main", "└─ sam/idle"]
-        assert "✓ Put main in Inventory" in logged(pilot)
-        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        assert saved["groups"][0]["environments"] == ["2222-idle", "9999-new"]
+        # Ona is given its group with its name, so it's in it from the moment it exists.
+        assert world.calls[0][:2] == ("environment", "create")
+        assert world.calls[0][-2:] == ("--name", "Inventory /")
+        assert world.envs[-1].group == "Inventory"
 
     drive(scenario)
 
 
-def slow_to_create(world, monkeypatch, first: str = "9999-new") -> threading.Event:
-    """Have Ona list `first` as soon as it's asked to create one, and only answer once let go."""
+def slow_to_create(world, monkeypatch) -> threading.Event:
+    """Have Ona list the new one as soon as it's asked to create it, and only answer once
+    let go."""
     done = threading.Event()
 
     def quietly(*args, failed, on_tick=None):
-        if args[:2] != ("environment", "create"):
-            return world.quietly(*args, failed=failed)
-        if first != "9999-new":
-            world.envs.append(Env.from_json(raw_env(first, "sam/other", "running", active=ago())))
-            done.wait(10)
-            return world.quietly(*args, failed=failed)
         answer = world.quietly(*args, failed=failed)
-        done.wait(10)
+        if args[:2] == ("environment", "create"):
+            done.wait(10)
         return answer
 
     monkeypatch.setattr(ona, "quietly", quietly)
     return done
 
 
-def test_one_ona_is_still_making_is_under_its_group_already(world, tmp_path, monkeypatch):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
+def test_one_ona_is_still_making_is_under_its_group_already(world, monkeypatch):
+    grouped(world, "Inventory", "2222-idle")
     done = slow_to_create(world, monkeypatch)
 
     async def scenario(pilot: Pilot) -> None:
@@ -2672,76 +2737,16 @@ def test_one_ona_is_still_making_is_under_its_group_already(world, tmp_path, mon
         await pilot.press("r")
         await until(pilot, lambda: "├─ main" in branches(pilot), "it to be listed")
         assert branches(pilot)[:4] == ["Inventory  2", "├─ main", "└─ sam/idle", "No group  3"]
-        assert "Put main in Inventory" not in logged(pilot)
         done.set()
         await settle(pilot)
         assert branches(pilot)[:4] == ["Inventory  2", "├─ main", "└─ sam/idle", "No group  3"]
-        assert "✓ Put main in Inventory" in logged(pilot)
-        assert fleet(pilot)._arriving == []
 
     drive(scenario)
-
-
-def test_another_made_alongside_doesnt_stay_in_the_group(world, tmp_path, monkeypatch):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
-    done = slow_to_create(world, monkeypatch, first="8888-other")
-
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("up")
-        await open_form(pilot)
-        await pilot.press("enter")
-        await until(pilot, lambda: world.envs[-1].id == "8888-other", "the other one")
-        await pilot.press("r")
-        # It's taken for the one being made, for now.
-        await until(pilot, lambda: "└─ sam/other" in branches(pilot), "it to be listed")
-        assert branches(pilot)[:3] == ["Inventory  2", "├─ sam/idle", "└─ sam/other"]
-        done.set()
-        await settle(pilot)
-        # Ona said which it made, and that's the one in the group.
-        assert branches(pilot)[:4] == ["Inventory  2", "├─ main", "└─ sam/idle", "No group  4"]
-        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        assert saved["groups"][0]["environments"] == ["2222-idle", "9999-new"]
-
-    drive(scenario)
-
-
-def test_one_on_its_way_follows_its_group_to_a_new_name(world, tmp_path, monkeypatch):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
-    done = slow_to_create(world, monkeypatch)
-
-    async def scenario(pilot: Pilot) -> None:
-        await pilot.press("up")
-        await open_form(pilot)
-        await pilot.press("enter")
-        await until(pilot, lambda: world.calls, "Ona to be asked")
-        await pilot.press("G")
-        await pilot.pause()
-        await pilot.press(*"Stock", "enter")  # typed over the name it had
-        await pilot.pause()
-        done.set()
-        await settle(pilot)
-        assert branches(pilot)[:3] == ["Stock  2", "├─ main", "└─ sam/idle"]
-
-    drive(scenario)
-
-
-TWO_GROUPS = {
-    "groups": [
-        {"name": "Stock [wip]", "environments": []},
-        {"name": "Inventory", "environments": ["2222-idle"]},
-    ]
-}
 
 
 def test_one_made_from_an_environment_in_a_group_starts_on_its_group(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(json.dumps(TWO_GROUPS))
+    grouped(world, "Inventory", "2222-idle")
+    grouped(world, "Stock [wip]", "4444-done")
 
     async def scenario(pilot: Pilot) -> None:
         assert chosen(pilot) == "2222-idle"  # on an environment in the group, not its heading
@@ -2759,25 +2764,22 @@ def test_one_made_from_an_environment_in_a_group_starts_on_its_group(world, tmp_
 
 
 def test_the_form_says_which_group_it_goes_in(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(json.dumps(TWO_GROUPS))
+    grouped(world, "Inventory", "2222-idle")
+    grouped(world, "Stock [wip]", "4444-done")
 
     async def scenario(pilot: Pilot) -> None:
         form = await open_form(pilot)
         form.query_one("#group", Select).value = "Stock [wip]"  # not the one it started on
         await pilot.press("enter")
         await settle(pilot)
-        assert branches(pilot)[:4] == ["Inventory  1", "└─ sam/idle", "Stock [wip]  1", "└─ main"]
-        assert "✓ Put main in Stock [wip]" in logged(pilot)
+        stock = ["Stock [wip]  2", "├─ main", "└─ sam/wrapped"]
+        assert branches(pilot)[:5] == ["Inventory  1", "└─ sam/idle", *stock]
 
     drive(scenario)
 
 
 def test_one_made_with_no_group_chosen_goes_in_none(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
+    grouped(world, "Inventory", "2222-idle")
 
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("up")  # on the group's heading, so that's what the form starts on
@@ -2786,17 +2788,13 @@ def test_one_made_with_no_group_chosen_goes_in_none(world, tmp_path):
         await pilot.press("enter")
         await settle(pilot)
         assert branches(pilot)[:4] == ["Inventory  1", "└─ sam/idle", "No group  4", "├─ main"]
-        saved = json.loads((tmp_path / "prompts" / "groups.json").read_text())
-        assert saved["groups"][0]["environments"] == ["2222-idle"]
+        assert "--name" not in world.calls[0]
 
     drive(scenario)
 
 
 def test_one_made_from_an_environment_in_no_group_starts_on_none(world, tmp_path):
-    (tmp_path / "prompts").mkdir(exist_ok=True)
-    (tmp_path / "prompts" / "groups.json").write_text(
-        json.dumps({"groups": [{"name": "Inventory", "environments": ["2222-idle"]}]})
-    )
+    grouped(world, "Inventory", "2222-idle")
 
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("down", "down")  # past the heading for what's in no group
@@ -2813,16 +2811,6 @@ def test_the_form_asks_for_no_group_when_you_have_none(world):
         assert not form.query("#group")
 
     drive(scenario)
-
-
-def test_create_tells_of_the_environment_before_setting_it_up(world):
-    heard: list[tuple[str, int]] = []
-    ops.create(
-        ops.NewRequest(project=WIDGETS),
-        Lines(),
-        lambda env: heard.append((env.id, len(world.calls))),
-    )
-    assert heard == [("9999-new", 1)]  # only the creating had been done
 
 
 def test_the_form_wont_take_a_branch_git_would_misread(world):
@@ -4488,10 +4476,14 @@ def test_sessions_that_cant_be_started_again_are_kept_and_r_tries_again(
         world.unreachable.clear()
         await pilot.press("r")
         await until(pilot, lambda: "Brought back 1 session" in logged(pilot), "it to be back")
-        assert left_behind(tmp_path)["1111-busy"] == (TODAY, [("oo-1", "abc-1", "idle")])
+        # What's kept is written a moment after the log says so.
+        now = (TODAY, [("oo-1", "abc-1", "idle")])
+        await until(pilot, lambda: left_behind(tmp_path).get("1111-busy") == now, "it to be kept")
         # What was kept for an environment that's gone went when oo looked for what's done with.
-        assert "9999-gone" not in left_behind(tmp_path)
-        assert "1 session of deleted environments" in logged(pilot)
+        await until(pilot, lambda: "9999-gone" not in left_behind(tmp_path), "the sweep")
+        await until(
+            pilot, lambda: "1 session of deleted environments" in logged(pilot), "it to say so"
+        )
 
     drive(scenario)
 
@@ -6341,3 +6333,315 @@ def test_oos_eyes_are_shut_while_its_asleep_and_open_when_its_up():
 def test_how_long_oo_has_been_asleep_is_said_as_youd_say_it_of_a_night():
     said = [asleep.lasted(seconds) for seconds in (0, 59, 60, 3599, 3600, 50_520, 172_800 + 7200)]
     assert said == ["just now", "just now", "1m", "59m", "1h 00m", "14h 02m", "2d 2h"]
+
+
+# The messages agents send each other (OOCP), under the list and in the log.
+
+
+def sent(world, env_id, session, text, when=None, n=[0]):  # noqa: B006
+    """A session in an environment is sent a message, which its watch tells of."""
+    n[0] += 1
+    when = when or datetime.now(UTC)
+    world.mail.setdefault(env_id, []).append(
+        tmux.Mailed(session, f"{when:%Y%m%dT%H%M%S}-1-{n[0]}", text)
+    )
+
+
+def from_agent(to, body, address="busy", session="oo-1", label="Exports"):
+    return agents.envelope(agents.Sender(address, session, label), to, body)
+
+
+def lines_of(pilot: Pilot, within=None) -> list[MessageLine]:
+    return list((within or fleet(pilot)).query(MessageLine))
+
+
+def going_to(panel: Messages) -> str:
+    """Who the next message written is for, as it says beside where it's written."""
+    return str(panel.query_one("#to", Static).content)
+
+
+def reads(line: MessageLine) -> str:
+    """What a message's line shows, as it's laid out."""
+    console = Console(width=line.size.width, color_system=None)
+    with console.capture() as capture:
+        console.print(line.content)
+    return "\n".join(each.rstrip() for each in capture.get().splitlines()).rstrip()
+
+
+def test_the_messages_agents_send_show_under_the_list_two_lines_each_until_clicked(world):
+    long = "Rebased onto main. " + "The export job now pages its results. " * 12 + "\n\nDone."
+
+    async def scenario(pilot: Pilot) -> None:
+        panel = fleet(pilot).query_one(Messages)
+        assert panel.display and panel.border_title == "OOCP · messages between agents"
+        # With none yet, it says so, and the line under them says how one is sent.
+        assert str(panel.query_one("#none-yet").render()) == "No messages yet."
+        write = panel.query_one(Write)
+        assert write.placeholder == "Message your agents: enter sends it, tab picks who it's to"
+        assert going_to(panel) == "<all>"
+        table = fleet(pilot).query_one(EnvTable)
+        assert panel.size.height * 2 <= table.size.height + 2  # the bottom third
+
+        sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, long))
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        assert not panel.query("#none-yet")
+        (line,) = lines_of(pilot)
+        await pilot.pause()
+        said = reads(line)
+        assert "busy oo-1 → idle oo-2  Rebased onto main." in said
+        assert line.size.height == 2 and said.endswith("…") and "Done." not in said
+
+        await pilot.click(MessageLine)
+        await pilot.pause()
+        said = reads(line)
+        assert line.size.height > 2 and said.endswith("  Done.") and "…" not in said
+        assert isinstance(pilot.app.focused, EnvTable)  # the keys are still the list's
+
+        await pilot.click(MessageLine)
+        await pilot.pause()
+        assert line.size.height == 2
+
+    drive(scenario)
+
+
+def test_a_short_message_is_a_line_and_one_from_you_says_so(world):
+    async def scenario(pilot: Pilot) -> None:
+        sent(
+            world, "1111-busy", "oo-1", agents.envelope(None, agents.EVERYONE, "Stop for the day.")
+        )
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        (line,) = lines_of(pilot)
+        await pilot.pause()
+        assert line.size.height == 1
+        assert reads(line).endswith("you → everyone  Stop for the day.")
+
+    drive(scenario)
+
+
+def test_a_message_to_several_agents_shows_once_and_says_who_has_it(world):
+    async def scenario(pilot: Pilot) -> None:
+        text = from_agent(agents.IN_GROUP + "Exports epic", "Main moved: rebase.", "work")
+        at = datetime.now(UTC)
+        sent(world, "1111-busy", "oo-1", text, at)
+        sent(world, "2222-idle", "oo-1", text, at + timedelta(seconds=1))
+        sent(world, "2222-idle", "oo-2", text, at + timedelta(seconds=2))
+        sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, "And you: push."), at)
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "both messages")
+        await pilot.pause(0.1)
+        first, second = sorted(lines_of(pilot), key=lambda line: line.said.to)
+        assert first.said.to == "group Exports epic"
+        assert sorted(first.said.reached) == ["busy oo-1", "idle oo-1", "idle oo-2"]
+        assert second.said.to == "idle oo-2"
+        first.toggle()
+        await pilot.pause()
+        assert "Given to 3 agents: " in reads(first)
+
+    drive(scenario)
+
+
+def test_messages_are_shown_in_the_order_they_were_sent_whichever_watch_tells_first(world):
+    async def scenario(pilot: Pilot) -> None:
+        at = datetime.now(UTC)
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Third."), at)
+        await until(pilot, lambda: len(lines_of(pilot)) == 1, "the first told")
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, "First."), at - timedelta(hours=30))
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, "Second."), at - timedelta(hours=1))
+        await until(pilot, lambda: len(lines_of(pilot)) == 3, "them all")
+        assert [line.said.body for line in lines_of(pilot)] == ["First.", "Second.", "Third."]
+        # One from another day says which.
+        await pilot.pause()
+        old = at.astimezone() - timedelta(hours=30)
+        assert f"{old:%b} {old.day} {old:%H:%M}" in reads(lines_of(pilot)[0])
+
+    drive(scenario)
+
+
+def test_shift_m_puts_the_messages_away_and_brings_them_back_and_its_remembered(world):
+    async def scenario(pilot: Pilot) -> None:
+        panel = fleet(pilot).query_one(Messages)
+        await pilot.press("M")
+        assert not panel.display and store.Settings.load().messages is False
+        # What's sent meanwhile is there when they're brought back.
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Still here."))
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        # Saving the settings leaves them away.
+        await pilot.press("comma")
+        await pilot.pause()
+        pilot.app.screen.query_one("#save", Button).press()
+        await until(pilot, lambda: pilot.app.screen is fleet(pilot), "the settings to close")
+        assert not panel.display and store.Settings.load().messages is False
+        await pilot.press("M")
+        assert panel.display and store.Settings.load().messages is True
+        # Put away while you're writing in them, the keys are the list's again.
+        await pilot.press("m")
+        assert panel.writing
+        fleet(pilot).action_messages()
+        await pilot.pause()
+        assert not panel.display and isinstance(pilot.app.focused, EnvTable)
+        # And m, to write one, brings them back.
+        await pilot.press("m")
+        assert panel.display and panel.writing and store.Settings.load().messages is True
+
+    drive(scenario)
+    # And oo opens next time the way it was left.
+    store.Settings(messages=False).save()
+
+    async def again(pilot: Pilot) -> None:
+        assert not fleet(pilot).query_one(Messages).display
+
+    drive(again)
+
+
+@pytest.fixture
+def agents_at_work(world):
+    """Sessions in the two running environments, one of which is in a group."""
+    grouped(world, "Exports epic", "2222-idle")
+    world.kept["1111-busy"] = [tmux.Kept("oo-1", "Fix the build", state="working")]
+    world.kept["2222-idle"] = [
+        tmux.Kept("oo-1", "Plan", state="idle"),
+        tmux.Kept("oo-2", "Notes", state="waiting"),
+    ]
+
+
+async def messaging(pilot: Pilot) -> Messages:
+    """Go to where a message is written, once the list knows of the sessions there are."""
+    await until(pilot, lambda: len(fleet(pilot).oo.found) == 2, "the sessions")
+    await pilot.press("m")
+    panel = fleet(pilot).query_one(Messages)
+    assert panel.writing
+    return panel
+
+
+def test_m_writes_a_message_to_every_agent_and_enter_sends_it(world, agents_at_work):
+    async def scenario(pilot: Pilot) -> None:
+        panel = await messaging(pilot)
+        assert keys(fleet(pilot)) == "enter send  ·  tab who it's to  ·  esc back to the list"
+        assert panel.query_one("#to").has_class("-on")
+        # What's typed is the message's, whatever the letters do in the list.
+        await pilot.press(*"stop, all of you? q")
+        assert pilot.app.screen is fleet(pilot) and not world.calls
+        assert panel.query_one(Write).value == "stop, all of you? q"
+        await pilot.press("enter")
+        await until(pilot, lambda: len(world.posted) == 2, "it to be sent")
+        text = agents.envelope(None, agents.EVERYONE, "stop, all of you? q")
+        assert sorted(world.posted) == [("1111-busy", text, ""), ("2222-idle", text, "")]
+        # The line is empty again, and still where you type, for the next one.
+        assert panel.query_one(Write).value == "" and panel.writing
+        await until(pilot, lambda: "Sent your message to 3 agents" in logged(pilot), "the log")
+        assert 'oo send --all "…"' in logged(pilot)
+        # It shows among the messages once the environments have it, as one message.
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        await pilot.pause(0.1)
+        (line,) = lines_of(pilot)
+        assert (line.said.by, line.said.to, len(line.said.reached)) == ("you", "everyone", 3)
+        # Nothing written is nothing sent.
+        await pilot.press("space", "enter")
+        await pilot.pause(0.1)
+        assert len(world.posted) == 2
+        # Esc goes back to the list, and its keys.
+        await pilot.press("escape")
+        assert isinstance(pilot.app.focused, EnvTable) and "m message" in keys(fleet(pilot))
+        assert not panel.query_one("#to").has_class("-on")
+
+    drive(scenario, size=(200, 40))
+
+
+def test_tab_lists_who_a_message_can_be_for_to_choose_from(world, agents_at_work):
+    async def scenario(pilot: Pilot) -> None:
+        panel = await messaging(pilot)
+        await pilot.press("tab")
+        picking = pilot.app.screen
+        assert isinstance(picking, ToScreen)
+        listed = picking.query_one(OptionList)
+        said = [str(listed.get_option_at_index(i).prompt) for i in range(listed.option_count)]
+        assert [" ".join(line.split()) for line in said] == [
+            "<all> 3 agents in 2 environments ✓",
+            "<group Exports epic> 2 agents",
+            "<busy> 1 agent",
+            "<busy oo-1> Fix the build · working",
+            "<idle> 2 agents",
+            "<idle oo-1> Plan · idle",
+            "<idle oo-2> Notes · waiting",
+        ]
+        # Esc leaves it going where it was.
+        await pilot.press("down", "escape")
+        assert pilot.app.screen is fleet(pilot) and panel.writing
+        assert going_to(panel) == "<all>"
+
+        # The arrows move over it, and so does Tab. Enter chooses.
+        await pilot.press("tab", "down", "tab", "up", "enter")
+        assert pilot.app.screen is fleet(pilot) and panel.writing
+        assert going_to(panel) == "<group Exports epic>"
+        await pilot.press(*"rebase", "enter")
+        await until(pilot, lambda: world.posted, "it to be sent")
+        text = agents.envelope(None, agents.IN_GROUP + "Exports epic", "rebase")
+        assert world.posted == [("2222-idle", text, "")]
+        await until(pilot, lambda: "oo send --group 'Exports epic'" in logged(pilot), "the log")
+
+        # The list opens on who it's going to now. One session is the last of them here.
+        await pilot.press("tab")
+        assert pilot.app.screen.query_one(OptionList).highlighted == 1
+        await pilot.press("end", "enter")
+        assert going_to(panel) == "<idle oo-2>"
+        await pilot.press(*"you?", "enter")
+        await until(pilot, lambda: len(world.posted) == 2, "it to be sent")
+        assert world.posted[1] == ("2222-idle", agents.envelope(None, agents.YOU, "you?"), "oo-2")
+        await until(pilot, lambda: 'oo send idle -s oo-2 "…"' in logged(pilot), "the log")
+        # And one environment.
+        await pilot.press("tab", "up", "up", "enter")
+        assert going_to(panel) == "<idle>"
+        await pilot.press(*"both", "enter")
+        await until(pilot, lambda: len(world.posted) == 3, "it to be sent")
+        text = agents.envelope(None, agents.IN + "idle", "both")
+        assert world.posted[2] == ("2222-idle", text, "")
+
+    drive(scenario)
+
+
+def test_a_message_nobody_can_be_given_says_so(world, agents_at_work):
+    async def scenario(pilot: Pilot) -> None:
+        panel = await messaging(pilot)
+        await pilot.press("tab", "end", "enter")
+        assert going_to(panel) == "<idle oo-2>"
+        # The session it was for hasn't begun, so it can't be given anything.
+        world.kept["2222-idle"][1] = tmux.Kept("oo-2", "Notes")
+        await pilot.press(*"hello", "enter")
+        await until(pilot, lambda: "Nobody got your message." in logged(pilot), "the log")
+        assert "idle oo-2 (Notes) didn't get your message" in logged(pilot)
+        # Its environment stops, and there's nothing to send to at all.
+        world.envs[1] = replace(world.envs[1], phase="stopped")
+        fleet(pilot).reload()
+        await until(pilot, lambda: not fleet(pilot).envs[1].running, "Ona's next answer")
+        await pilot.press(*"hello?", "enter")
+        said = "Nothing it's for is running, so there's no session to send your message to."
+        await until(pilot, lambda: said in logged(pilot), "the log")
+        assert len(world.posted) == 1
+
+    drive(scenario)
+
+
+def test_messages_sent_while_oo_is_open_are_in_the_log_and_open_on_a_click(world):
+    long = "Checks are red on the exports branch. " * 10 + "\n\nLast line."
+
+    async def scenario(pilot: Pilot) -> None:
+        before = datetime.now(UTC) - timedelta(hours=2)
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "From before."), before)
+        sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, long))
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "both messages")
+        assert "✉ busy oo-1 → idle oo-2: Checks are red" in logged(pilot)
+        assert "From before." not in logged(pilot)
+
+        await pilot.press("L")
+        log = pilot.app.screen
+        assert isinstance(log, LogScreen)
+        (line,) = lines_of(pilot, log)
+        await pilot.pause()
+        assert line.size.height == 2 and "Last line." not in reads(line)
+        await pilot.click(line)
+        await pilot.pause()
+        assert pilot.app.screen is log  # a click opens the message, and the log stays
+        assert line.size.height > 2 and "Last line." in reads(line)
+        await pilot.press("x")
+        assert pilot.app.screen is fleet(pilot)
+
+    drive(scenario)

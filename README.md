@@ -47,7 +47,7 @@ $ oo c login
 - **Just a wrapper.** Everything goes through the `ona` and `gh` CLIs you already have set up.
   oo has no config file of its own. The exceptions are `oo claude`, which writes SSH host
   entries (see [docs/claude-desktop.md](docs/claude-desktop.md) for what it changes and how to
-  undo it), and `oo ui`, which keeps your groups and settings beside your library.
+  undo it), and `oo ui`, which keeps your settings beside your library.
 
 ## Install
 
@@ -96,7 +96,7 @@ oo new -b adam/fde-123        # …switch to that branch, starting it if GitHub 
 oo new -t open,ssh            # …open it in your editor, then SSH into it
 oo new -t claude              # …open it in the Claude desktop app instead
 oo new -t none                # …just create it, and print its ID
-oo new -t none -g Billing     # …in a group of yours in oo ui
+oo new -t none -g Billing     # …in a group of yours
 oo ls --json                  # the list as JSON, with each pull request's checks and reviews
 oo sessions                   # the Claude Code sessions in every running one, and what each is doing
 oo run login "Fix the build"  # start a Claude Code session on adam/login-fix, and leave it running
@@ -131,6 +131,8 @@ oo tries these in order and stops at the first that matches anything, so `login`
 `adam/login` even when `adam/login-fix` exists too. If a name still matches more than one
 environment, oo lists them and asks which one you mean. In a script, with nobody to ask, it lists
 them and stops instead.
+
+An environment in a [group](#groups) is found by its own name, without the group's in front.
 
 When you have more than one environment on the same branch, lists also show when each was
 created and the last 6 characters of its ID. Type those characters to name one directly, like
@@ -213,7 +215,9 @@ And these don't need one:
 | --- | --- |
 | `n` | Create an environment, from a form with `oo new`'s options set to what you used last. You stay in the list while it's made. |
 | `r` | Ask Ona and GitHub again right now |
-| `L` | Show everything oo has done since it opened |
+| `m` | [Write a message](#messages-under-the-list) to your agents: all of them, or the ones you choose |
+| `M` | Hide the messages your agents send each other, or show them again |
+| `L` | Show everything oo has done since it opened, and the messages agents were sent in that time |
 | `,` | Open the [settings](#settings) |
 | `S` | [Shut down for the day](#shutting-down-for-the-day): end every session and stop every environment, until you start up again |
 | `q` | Quit. Claude Code sessions carry on in their environments. |
@@ -229,6 +233,39 @@ has done since it opened, where most lines end with the command that does the sa
 
 Anything oo shows that has an address opens it when clicked: a pull request's number or
 link, a check's name, a ticket, and links in what people wrote.
+
+#### Messages under the list
+
+The bottom third of the list is what the Claude Code sessions in your environments have sent
+each other with [`oo send`](#sessions-that-work-together), and what you've sent them: OOCP,
+the oo communication protocol. Each message is a line or two, of when it was sent, who it's
+from, who it's to, and how it starts:
+
+```
+▸ 10:42  fde-120 oo-1 → fde-121 oo-2  The export API is v2 now. Rebase onto main before you
+  push, and tell me when the migration is in…
+▸ 10:44  you → everyone  main is broken, don't rebase yet
+<all> █
+```
+
+Click a message to read all of it, and again to fold it away. The wheel scrolls. A message
+that went to several agents shows once, to "everyone", a branch, a group or an environment,
+and says who was given it when it's open. One you sent is from "you".
+
+The line under them is where you write one, as in a chat. `m` puts you on it, or a click
+does. What's in the angle brackets is who it's going to, `<all>` to begin with: every
+session in every running environment. `Tab` lists everyone it could go to instead, to move
+over with `↑` `↓` or `Tab` and choose with `Enter`: all of them, each group, each
+environment, and each session by itself, with how many agents that is right now. `Enter`
+sends what you've written and leaves you there to write the next, and `Esc` goes back to
+the list. It's sent as `oo send` from your machine would send it, so it reaches a session
+at its prompt at once and one that's at work within a step or two. The log says who got it.
+
+Messages arrive as they're sent, over the connection oo keeps to each running environment,
+whether the session they're for has read them yet or not. When oo opens, it shows the last
+20 each environment has from before. `M` puts the messages away and gives the list the room,
+and `M` again brings them back: oo remembers which you left it at. `L` has every message sent
+while oo was open, among what oo did, to click open in the same way.
 
 **oo asks before anything is lost.** Stopping and deleting an environment, ending
 a session, shutting down and quitting while agents are at work all ask first, and say what would go, like
@@ -449,7 +486,7 @@ your clicks and drags.
 #### Groups
 
 Groups are your own way of sorting the list, like "Server Driven Inventory" for the
-environments on that project. Ona knows nothing about them.
+environments on that project.
 
 - `G` on an environment puts it in a group: pick one you have, type the name of a new one, or
   choose no group. An environment is in one group at a time.
@@ -460,13 +497,26 @@ environments on that project. Ona knows nothing about them.
   it's new. An `oo ui` that's open shows it there the next time it asks Ona what you have.
 - The form for a new environment has a drop-down of your groups, and "No group". It starts on
   the group whose heading the cursor is on, or the one the environment under the cursor is in.
-  The new environment is under its group's heading from when Ona first lists it, while it's
-  still being made.
-- An environment you delete stays under its group while Ona is deleting it, and leaves the
-  group once it's gone.
+- An environment you delete stays under its group while Ona is deleting it.
 
-They're kept in `groups.json` in the same folder as your [library](#the-library), by
-environment ID, so an environment stays in its group when its branch changes.
+An environment's group is the start of its name on Ona: one named `Exports API` in the group
+`Billing` is `Billing / Exports API` there, and one with no name of its own is `Billing /`.
+So a group is the same wherever it's looked at from: `oo ui` on any machine, `oo ls`, Ona's
+own dashboard, and the Claude Code sessions in your environments, which can
+[see and change names and groups](#names-and-groups) with oo as you can. Nothing about
+groups is kept on your machine, and `oo ui` shows a change made anywhere else the next time
+it asks Ona what you have. That has a few consequences:
+
+- A name can't have ` / ` in it, and a `/` in a group's name becomes a `-`.
+- Ona's names stop at 80 characters, group included. `oo ui` shortens an environment's own
+  name to fit a group, and `oo group` and `oo new` say so and stop instead.
+- A group is its environments. One with nothing in it lasts for as long as the `oo ui` it
+  was made in is open.
+
+An oo from before this kept groups in `groups.json` beside your [library](#the-library).
+The first time this one lists your environments it renames each of those on Ona to put its
+group in front, says how many it moved, and sets the file aside as `groups.moved.json`.
+
 `ignored.json` beside it holds the review threads you've said to ignore, `judged.json` what
 Claude made of each bot's comment, and `manual.json` the pull requests you've left out of
 [automatic updates](#updating-a-branch).
@@ -478,8 +528,8 @@ anything on a pull request that's merged or closed. What GitHub won't tell of st
 files left by a write that was cut short go too, once they're an hour old. The log says what
 was forgotten, when anything was.
 
-An environment Ona no longer lists goes the same way: out of its group, and out of the
-Claude desktop app's SSH connections. One you delete from `oo ui` goes at once, and one
+An environment Ona no longer lists goes the same way: out of the Claude desktop app's SSH
+connections. One you delete from `oo ui` goes at once, and one
 deleted anywhere else goes at the next of these. If Ona lists nothing at all, nothing is
 dropped: that's likelier you signed in somewhere else than every environment gone.
 
@@ -1081,11 +1131,40 @@ oo send fde-121 -                      # …with the message read from stdin
 oo inbox                               # the messages this session has been sent
 ```
 
-An environment is named as it is everywhere in oo: by its branch, or the name it was
-created with, or any part that picks out just one. A session never has to know an ID.
+An environment is named as it is everywhere in oo: by its branch, or its name, or any part
+that picks out just one. A session never has to know an ID.
+
+#### Names and groups
+
+Sessions see how your environments are arranged, and can arrange them: an environment's
+name says what it's for, and its [group](#groups) which piece of work it's part of. Both are
+kept on Ona, so what a session changes shows in your `oo ui`, and what you change there is
+what a session sees.
+
+```sh
+oo ls --json                           # every environment: branch, name, group, phase…
+oo groups                              # every group, and the environments in each
+oo name "FDE-122 exports API"          # name the environment this is run in
+oo name fde-122 "FDE-122 exports API"  # …or another
+oo name fde-122 --none                 # take its name away
+oo group "Exports epic"                # put the environment this is run in in a group
+oo group fde-121 fde-122 "Exports epic"       # …or others. A new name makes the group
+oo group fde-122 --none                # take one out of its group
+oo group --rename "Exports epic" "Exports"    # rename a group, for everything in it
+oo send --group "Exports epic" "main moved"   # a message to every session in a group
+```
+
+A session can name and group any environment, its own or another, as you can from your own
+machine. When somebody else renames or regroups a running environment with `oo name` or
+`oo group`, its sessions are sent a message that says what it's called now and how to reach
+it. `oo me` says the name and group of the environment it's run in, and each of these takes
+`--json`. Regrouping with `G` in `oo ui` sends no message.
+
+#### Messages
 
 **`oo send`** gives each session the message with who it's from, who else got it, and the
-command that answers it:
+command that answers it. That wording, and how it gets there, is OOCP, the oo communication
+protocol:
 
 ```
 [oo message] From: fde-120, session oo-1 (Plan the epic). To: every agent in fde-121.
@@ -1099,18 +1178,22 @@ A session back at its prompt has it typed there and sent, so it starts a turn on
 the middle of a turn isn't typed at, since what's typed could land on a question it had
 stopped to ask you. The message is left in the environment instead, under `~/.oo/mail`, and
 the session's own hooks hand it to Claude after its next tool call, or as its turn ends:
-within a step or two, without interrupting it. `oo send` says which happened for each
-session, and with `--json` prints it. The session that sends is never sent its own message.
+within a step or two, without interrupting it. Several that are waiting are handed over
+together, oldest first. Claude Code takes about 10,000 characters from a hook at a time, so
+when more than that is waiting, the rest follow at the next tool call, and none is lost.
+`oo send` says which happened for each session, and with `--json` prints it. The session that sends is never sent its own message.
 A message can be 8,000 characters. One sent from your machine says so, and can't be
 answered. A session that an oo from before any of this started has no such hooks, so it's
 only reached at its prompt.
 
 **`oo me`** prints the environment and session it's run in, which is what a session tells
 another to answer it by. **`oo inbox`** prints the messages a session has had, and hands it
-any that were waiting.
+any that were waiting. You see every message as it's sent,
+[under the list in `oo ui`](#messages-under-the-list).
 
 Every session oo starts may run the commands that look and that pass messages without Claude
-Code judging each one first: `oo guide`, `me`, `ls`, `sessions`, `said`, `inbox` and `send`.
+Code judging each one first: `oo guide`, `me`, `ls`, `sessions`, `said`, `inbox`, `send`,
+`groups`, `group` and `name`.
 Without that, a session asked something by another takes answering for something nobody
 asked of it, and refuses. Creating, starting, stopping and deleting are judged like anything
 else it does.
@@ -1125,13 +1208,13 @@ time. To choose, use the options or set them in your shell profile:
 | --- | --- | --- | --- |
 | **Project** | `-p, --project` | `OO_PROJECT` | An ID or name from `ona project list` |
 | **Class** | `-c, --class` | `OO_CLASS` | An ID from `ona environment list-classes`, or words that pick one out, like `frankfurt` or `tokyo m7i` |
-| **Name** | `-n, --name` | | Up to 80 characters. oo finds it by this name, as it does by branch |
+| **Name** | `-n, --name` | | Up to 80 characters, with its group. oo finds it by this name, as it does by branch |
 | **GitHub CLI logins** | `--gh-hosts` | `OO_GH_HOSTS` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **pesterchum** | `--pesterchum` | `OO_PESTERCHUM` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **oo** | `--oo` | `OO_OO` | Nothing as an option, `1` as a variable. Off unless you ask, and ticked in `oo ui`'s form |
 | **Trust the repo** | `--trust` | `OO_TRUST` | Nothing as an option, `1` as a variable. Off unless you ask |
-| **Group** | `-g, --group` | | A [group](#groups) of yours in `oo ui`, by name. A new name makes the group |
+| **Group** | `-g, --group` | | A [group](#groups) of yours, by name. A new name makes the group |
 
 | **Branch** | `-b, --branch` | | A branch on GitHub, or a new one to start, like `adam/fde-123` |
 
@@ -1222,7 +1305,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_OO` | Set to `1` to have `oo new` install oo in each new environment, for [its sessions to reach the others](#sessions-that-work-together). Set to `0` to have the form in `oo ui` start with it unticked |
 | `OO_ONA_TOKEN` | Your Ona personal access token, for oo to be you with wherever it runs, [an environment included](#sessions-that-work-together). It's handed to each `ona` oo runs, and never written down |
 | `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, so its first session doesn't stop to ask |
-| `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
+| `OO_PROMPTS` | The folder your library is in, with `oo ui`'s settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add whenever oo runs Claude Code, like `--permission-mode acceptEdits`, in place of the auto mode it's otherwise in. `oo ui`'s settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
@@ -1364,6 +1447,7 @@ The tests fake both CLIs, so they run without Ona or GitHub.
 src/oo/
 ├── cli.py       # the commands
 ├── envs.py      # environments, and finding one from what you typed
+├── groups.py    # moving the groups an older oo kept on this machine into names on Ona
 ├── projects.py  # choosing a project and environment class for `oo new`
 ├── ona.py       # runs the ona CLI
 ├── github.py    # asks GitHub about branches through gh
@@ -1380,7 +1464,7 @@ src/oo/
 ├── summary.py   # what those changes are for, written by Claude Code here
 ├── judge.py     # whether what a bot said on a pull request wants anything of you, likewise
 ├── prompts.py   # your library of prompts and swarms, and the blanks in them
-├── store.py     # what `oo ui` keeps on this machine: your groups, settings, and what it ran
+├── store.py     # what `oo ui` keeps on this machine: your settings, and what it ran
 ├── render.py    # everything you see
 └── tui/         # `oo ui`
     ├── app.py       # the list, its keys, and what keeps it up to date
@@ -1388,6 +1472,7 @@ src/oo/
     ├── new.py       # the form for a new environment
     ├── details.py   # one environment's details: its changes, sessions and agents
     ├── help.py      # the keys, on ?
+    ├── oocp.py      # the messages agents send each other, under the list and in the log
     ├── pr.py        # a pull request, as a few words in the list and as its threads
     ├── threads.py   # its unresolved review threads, listed in the details
     ├── kept.py      # Claude Code itself in a tab

@@ -26,11 +26,12 @@ its sessions again when it next finds it running.
 
 from __future__ import annotations
 
+import base64
 import json
 import re
 import shlex
 import subprocess
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime
 
@@ -89,12 +90,21 @@ MAIL_HOOKS = (
     ("PostToolUse", '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:$m}}'),
     ("Stop", '{decision:"block",reason:$m}'),
 )
+# How much mail a hook hands over at once, in bytes. Claude Code takes up to 10,000
+# characters of what a hook adds, and what's over that would be lost. One message alone is
+# always handed over, and is no longer than that.
+AT_ONCE = 9000
+# What starts a line of a watch's that carries a message, and how many of the messages from
+# before it began a watch tells of.
+MAIL_LINE = "MAIL"
+BACKLOG = 20
 # The commands of oo's own that a session oo starts may run without Claude Code judging each
 # one first: the ones that look, and the ones that pass messages. A message from another
 # session asks for an answer, and Claude Code otherwise takes sending one for something
-# nobody asked of it, and refuses. Creating, starting, stopping and deleting environments
-# and sessions are still judged like anything else.
-MAY = ("guide", "me", "ls", "sessions", "said", "inbox", "send")
+# nobody asked of it, and refuses. So are naming and grouping environments, which is how
+# sessions sort themselves out, and is undone as easily as it's done. Creating, starting,
+# stopping and deleting environments and sessions are still judged like anything else.
+MAY = ("guide", "me", "ls", "sessions", "said", "inbox", "send", "groups", "group", "name")
 # What a message for a session came to: typed at its prompt, as it was back at it; left
 # for its hooks to hand it, as it was in the middle of a turn; not left, as it's in the
 # middle of one and has no such hooks; or not left, as it has no hooks to say what it's
@@ -242,18 +252,22 @@ def _keep(name: str, option: str, value: str) -> str:
 
 
 def _mail(name: str, says: str) -> str:
-    """The shell of a hook that hands the session `name` whatever mail is waiting for it,
+    """The shell of a hook that hands the session `name` the mail that's waiting for it,
     as the JSON `says`, in jq's words, with the mail as $m. No mail is nothing said.
 
     Each message is whole by the time it's in `new`, and is moved to `seen` as it's read,
-    so none is handed over twice. Without jq, it's said the way a hook says anything: on
-    stderr, with an exit code of 2.
+    so none is handed over twice. Several that are waiting go together, oldest first, as
+    far as AT_ONCE allows: the rest wait for the hook's next turn, which is a tool call
+    away. Without jq, it's said the way a hook says anything: on stderr, with an exit code
+    of 2.
     """
     box = f'"$HOME/{MAIL}/{name}"'
     return (
         f'd={box}; set -- "$d"/new/*.msg; [ -e "$1" ] || exit 0; mkdir -p "$d/seen"; '
-        'm=$(for f in "$@"; do cat "$f"; printf \'\\n\\n\'; done); '
-        'mv "$@" "$d/seen/"; '
+        'm=; n=0; for f in "$@"; do s=$(wc -c < "$f"); '
+        f'[ -n "$m" ] && [ $((n + s)) -gt {AT_ONCE} ] && break; '
+        """m="$m$(cat "$f"; printf '\\n\\n.')"; m="${m%.}"; n=$((n + s)); """
+        'mv "$f" "$d/seen/"; done; m=$(printf %s "$m"); '
         f'if command -v jq >/dev/null; then jq -n --arg m "$m" {shlex.quote(says)}; '
         'else printf %s "$m" >&2; exit 2; fi'
     )
@@ -384,19 +398,51 @@ def listing_script() -> str:
     return f"bash -lc {shlex.quote(f'command -v tmux >/dev/null || exit 0; {_listing()}; true')}"
 
 
+def _telling() -> str:
+    """The shell a watch tells of messages with: `mailed` lists every message any session
+    there has been sent, a line each of its session and its name, and `tell` sends one,
+    whether its session has had it yet or not. A message goes by the one name from the
+    moment it's left for a session to long after it has been read."""
+    box = f'"$HOME/{MAIL}"'
+    named = r"s|.*/\([^/]*\)/[a-z]*/\([^/]*\)\.msg$|\1/\2|p"
+    return (
+        f"mailed() {{ find {box} -name '*.msg' 2>/dev/null | sed -n {shlex.quote(named)} "
+        "| sort -u; }; "
+        f"tell() {{ s=${{1%%/*}}; i=${{1#*/}}; d={box}/$s; "
+        'b=$({ cat "$d/new/$i.msg" 2>/dev/null || cat "$d/seen/$i.msg" 2>/dev/null; } '
+        "| base64 | tr -d '\\n'); "
+        f"[ -n \"$b\" ] && printf '{MAIL_LINE}{DIVIDER}%s{DIVIDER}%s{DIVIDER}%s\\n' "
+        '"$s" "$i" "$b"; }; '
+    )
+
+
 def watching_script() -> str:
-    """The shell that goes on saying what oo's sessions in an environment are doing.
+    """The shell that goes on saying what oo's sessions in an environment are doing, and
+    what they're sent.
 
     It sends a listing, then END, and another whenever the listing has changed since. Without
-    tmux, or before any session has started, a listing is no lines. It stops when there's
-    nobody left to send to, which it finds out by sending something.
+    tmux, or before any session has started, a listing is no lines. Between listings it
+    sends each message a session there is sent, a line each, as it's sent: first the last
+    few there were before it began, so whoever is watching has something to go on, and then
+    every new one. It stops when there's nobody left to send to, which it finds out by
+    sending something.
     """
+    latest = f"sort -t/ -k2 | tail -n {BACKLOG}"
     script = (
-        f"{_filling()}; last=none; quiet=0; while :; do "
+        f"{_telling()}{_filling()}; last=none; quiet=0; "
+        f"known=$(mailed); for k in $(printf '%s\\n' \"$known\" | {latest}); do "
+        'tell "$k" || true; done; '
+        "while :; do "
         f"now=$({_listing()}); "
         'if [ "$now" != "$last" ]; then '
         f"last=$now; quiet=0; printf '%s\\n{END}\\n' \"$now\" || exit 0; "
         f"elif [ $quiet -ge {BEAT_AFTER} ]; then quiet=0; echo {shlex.quote(BEAT)} || exit 0; fi; "
+        'all=$(mailed); if [ "$all" != "$known" ]; then '
+        "for k in $(comm -13 <(printf '%s\\n' \"$known\") <(printf '%s\\n' \"$all\") "
+        "| sort -t/ -k2); do "
+        # One that can't be read yet, because it's still being written, is told of next time.
+        'tell "$k" || all=$(printf \'%s\\n\' "$all" | grep -vxF "$k"); done; '
+        "known=$all; fi; "
         f"quiet=$((quiet + 1)); sleep {WATCH_EVERY}; done"
     )
     return f"bash -lc {shlex.quote(script)}"
@@ -423,14 +469,51 @@ def parse(output: str) -> list[Kept]:
     return sorted(found, key=lambda kept: (number(kept.name), kept.name))
 
 
-def frames(lines: Iterable[str]) -> Iterator[list[Kept]]:
-    """The listings a watch sends, each as soon as all of it has arrived."""
+@dataclass(frozen=True, slots=True)
+class Mailed:
+    """A message a session in an environment was sent, as a watch on it tells of it."""
+
+    session: str  # the name of the session it was for
+    id: str  # the message's own name there, which starts with when it was sent
+    text: str  # all of it, as the session reads it
+
+    @property
+    def when(self) -> datetime | None:
+        try:
+            sent = datetime.strptime(self.id.split("-")[0], "%Y%m%dT%H%M%S")
+        except ValueError:
+            return None
+        return sent.replace(tzinfo=UTC)
+
+
+def mailed(line: str) -> Mailed | None:
+    """The message a line of a watch's tells of, if it tells of one."""
+    kind, _, rest = line.partition(DIVIDER)
+    session, _, rest = rest.partition(DIVIDER)
+    name, _, packed = rest.partition(DIVIDER)
+    if kind != MAIL_LINE or not session.startswith(PREFIX) or not name:
+        return None
+    try:
+        text = base64.b64decode(packed, validate=True).decode(errors="replace")
+    except ValueError:
+        return None
+    return Mailed(session, name, text) if text else None
+
+
+def frames(
+    lines: Iterable[str], mail: Callable[[Mailed], None] | None = None
+) -> Iterator[list[Kept]]:
+    """The listings a watch sends, each as soon as all of it has arrived. The messages it
+    tells of in between go to `mail`, each as it arrives."""
     held: list[str] = []
     for line in lines:
         line = line.rstrip("\r\n")
         if line == END:
             yield parse("\n".join(held))
             held = []
+        elif line.startswith(MAIL_LINE + DIVIDER):
+            if mail is not None and (told := mailed(line)) is not None:
+                mail(told)
         elif line != BEAT:
             held.append(line)
 
@@ -447,8 +530,9 @@ class Watch:
         self._process: subprocess.Popen[str] | None = None
         self._stopped = False
 
-    def listings(self) -> Iterator[list[Kept]]:
-        """The sessions there now, and again each time anything about them changes.
+    def listings(self, mail: Callable[[Mailed], None] | None = None) -> Iterator[list[Kept]]:
+        """The sessions there now, and again each time anything about them changes. Each
+        message a session there is sent goes to `mail`, as do the last few from before.
 
         It ends when the connection does, or on `stop`. Raises ssh.SshError if ssh isn't
         there to connect with.
@@ -468,7 +552,7 @@ class Watch:
         try:
             if self._stopped:  # it was stopped while it was starting
                 return
-            yield from frames(process.stdout)
+            yield from frames(process.stdout, mail)
         finally:
             if process.poll() is None:
                 process.kill()
@@ -737,7 +821,7 @@ command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 12
 only={shlex.quote(only)}; skip={shlex.quote(skip)}
 option() {{ {tmux} show-options -t "=$1:" -qv "$2" 2>/dev/null; }}
 type_it() {{
-  printf %s "$said" > "$box/seen/$id.msg"
+  printf %s "$said" > "$box/seen/.$id" && mv "$box/seen/.$id" "$box/seen/$id.msg"
   printf %s "$said" | {tmux} load-buffer -b "oo-mail-$s" - \\
     && {tmux} paste-buffer -p -d -b "oo-mail-$s" -t "=$s:" \\
     && sleep {TYPED} && {tmux} send-keys -t "=$s:" Enter
@@ -745,7 +829,7 @@ type_it() {{
 for s in $({tmux} list-sessions -F '#{{session_name}}' 2>/dev/null); do
   [ "$s" = "$skip" ] && continue
   [ -n "$only" ] && [ "$s" != "$only" ] && continue
-  state=$(option "$s" {STATE}); box="$HOME/{MAIL}/$s"; id="$(date +%Y%m%dT%H%M%S)-$$-$RANDOM"
+  state=$(option "$s" {STATE}); box="$HOME/{MAIL}/$s"; id="$(date -u +%Y%m%dT%H%M%S)-$$-$RANDOM"
   mkdir -p "$box/new" "$box/seen"
   how={BUSY}
   if [ "$state" = {IDLE} ]; then

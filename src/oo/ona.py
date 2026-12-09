@@ -123,6 +123,19 @@ def quietly(
     return time.monotonic() - started, output or ""
 
 
+def rename(env_id: str, title: str) -> None:
+    """Have Ona call an environment `title`, which is its group and its name together. An
+    empty one leaves it with no name."""
+    quietly(
+        "environment",
+        "update",
+        env_id,
+        "--name",
+        title,
+        failed="Ona couldn't rename the environment.",
+    )
+
+
 def run(*args: str) -> int:
     """Run an ona command that prints straight to the terminal, and return its exit code.
 

@@ -7,7 +7,7 @@ import os
 import threading
 import time
 from collections.abc import Callable, Collection, Iterable
-from dataclasses import dataclass, replace
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, ClassVar
@@ -24,14 +24,29 @@ from textual.theme import Theme
 from textual.timer import Timer
 from textual.widgets import DataTable, Static
 
-from .. import attention, claude, github, judge, ona, prompts, render, ssh, store, tmux, zippy
+from .. import (
+    agents,
+    attention,
+    claude,
+    github,
+    judge,
+    ona,
+    prompts,
+    render,
+    ssh,
+    store,
+    tmux,
+    zippy,
+)
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
-from ..envs import Env, branch_prefix, by_branch
+from ..envs import Env, branch_prefix, by_branch, clean_group
 from ..github import BranchStatus, GitHubError, NoGh, PullRequest
+from ..groups import fitted
+from ..groups import move as move_groups
 from ..ona import OnaError
 from ..store import Groups, Ran, Settings
-from . import clipboard, footer, help, links, ops, pr
+from . import clipboard, footer, help, links, oocp, ops, pr
 from .asleep import AsleepScreen, ShutDownScreen, Stake
 from .details import DetailsScreen
 from .help import HelpScreen
@@ -46,6 +61,7 @@ from .modals import (
     SettingsScreen,
 )
 from .new import NewScreen
+from .oocp import Heard, Messages, Said, ToScreen, recipients
 from .results import ResultsScreen
 from .terminal import TerminalScreen
 from .writing import tilde
@@ -59,6 +75,9 @@ QUEUED_EVERY = 30.0
 # it's done it goes on holding.
 SWEEP_EVERY = 15 * 60.0
 HISTORY = 2000
+# How long before oo opened a message can have been sent and still count as sent while it
+# was open, for the clocks of two machines never quite agree.
+RECENT = timedelta(seconds=30)
 # Seconds between the keeper's own looks at whether bk needs signing in anywhere, and how old
 # the list on screen can get before it asks Ona what's running for itself.
 KEEP_EVERY = REFRESH
@@ -98,15 +117,6 @@ BRANCH, LAST = "├─ ", "└─ "
 def ssh_command(env: Env) -> list[str]:
     """The command that connects to `env`. ona starts it first if it's stopped, and says so."""
     return ["ona", "environment", "ssh", env.id]
-
-
-@dataclass(slots=True, eq=False)
-class Arriving:
-    """An environment Ona is making, which is to go in a group of yours."""
-
-    group: str
-    known: frozenset[str]  # the ones that were listed when it was asked for
-    guess: str | None = None  # the one that's turned up since, taken for it until Ona says
 
 
 class EnvTable(DataTable):
@@ -159,6 +169,8 @@ class FleetScreen(Screen[None]):
         Binding("comma", "settings", show=False),
         Binding("question_mark", "help", show=False),
         Binding("L", "log", show=False),
+        Binding("m", "write", show=False),
+        Binding("M", "messages", show=False),
         Binding("r", "reload", show=False),
         Binding("S", "shut_down", show=False),
         Binding("q", "leave", show=False),
@@ -170,10 +182,8 @@ class FleetScreen(Screen[None]):
         self.github: dict[str, BranchStatus] | None = None  # None until GitHub has answered
         self.say = _Say(self)
         self.settings = Settings.load()
-        self.groups = Groups.load()
-        self._arriving: list[Arriving] = []
-        # The ones Ona has said it made, and put in a group, that it has yet to list.
-        self._unlisted: set[str] = set()
+        # Read off the environments' names on Ona, each time Ona lists them.
+        self.groups = Groups()
         self.keeper = Keeper()
         self.keeper.off = not self.settings.keep_bk
         self.threads: list[threading.Thread] = []
@@ -199,7 +209,10 @@ class FleetScreen(Screen[None]):
         self._shown: list[str] = []  # the IDs in the table, top to bottom
         self._bk_warned: set[str] = set()
         # Everything oo has said it did, a line each, oldest first. L shows the lot.
-        self.history: list[str] = []
+        self.history: list[str | Said] = []
+        # What the agents in your environments have sent each other, as the watches tell it.
+        self.heard = Heard()
+        self._opened = datetime.now(UTC)
         self._working: Text | None = None  # what's under way just now, if anything is
         self._deleting: set[str] = set()  # the environments you've had oo delete, till they go
         # The pull requests you've said to leave out when oo updates branches of its own
@@ -248,6 +261,9 @@ class FleetScreen(Screen[None]):
             yield Static("", id="strip")
             yield Static("", id="asking")
         yield EnvTable(id="envs", cursor_type="row")
+        messages = Messages(id="mail")
+        messages.display = self.settings.messages
+        yield messages
         yield Static("", id="detail")
         yield Static("", id="hints")
 
@@ -356,7 +372,7 @@ class FleetScreen(Screen[None]):
         try:
             with self.ssh_setup:
                 ops.ensure_ssh(env.id)
-            for found in watch.listings():
+            for found in watch.listings(partial(self.on_ui, self.message_heard, env.id)):
                 self.on_ui(self.sessions_heard, env, found)
         except ops.ERRORS:
             pass  # what was known about it stands
@@ -366,6 +382,76 @@ class FleetScreen(Screen[None]):
     def _watch_over(self, env_id: str, watch: tmux.Watch) -> None:
         if self._watches.get(env_id) is watch:
             del self._watches[env_id]
+
+    def message_heard(self, env_id: str, mailed: tmux.Mailed) -> None:
+        """Take in a message a session in an environment was sent: show it under the list,
+        and put it in the log if it was sent while oo was open."""
+        env = next((env for env in self.envs if env.id == env_id), None)
+        where = agents.address(env, self.envs, branch_prefix()) if env else env_id[:8]
+        said = self.heard.take(env_id, where, mailed)
+        if said is None:
+            return
+        self.query_one(Messages).add(said, self.heard)
+        if said.when >= self._opened - RECENT:
+            self.history.append(said)
+            del self.history[:-HISTORY]
+
+    def action_messages(self) -> None:
+        """Put the messages under the list away, or bring them back. It's remembered."""
+        self.settings = replace(self.settings, messages=not self.settings.messages)
+        self.settings.save()
+        messages = self.query_one(Messages)
+        if messages.writing:
+            self.query_one(EnvTable).focus()
+        messages.display = self.settings.messages
+        self._keys()
+
+    def action_write(self) -> None:
+        """Go to where a message to your agents is written, showing it if it's put away."""
+        if not self.settings.messages:
+            self.action_messages()
+        self.query_one(Messages).write()
+
+    def _called(self, env: Env) -> str:
+        return agents.address(env, self.envs, branch_prefix())
+
+    @on(Messages.Whom)
+    def _whom(self) -> None:
+        messages = self.query_one(Messages)
+        choices = recipients(self.envs, self.oo.found, self._called)
+        self.app.push_screen(ToScreen(choices, messages.to.to), messages.choose)
+
+    @on(Messages.Left)
+    def _written(self) -> None:
+        self.query_one(EnvTable).focus()
+
+    @on(Messages.Sent)
+    def _send(self, sent: Messages.Sent) -> None:
+        """Send what you wrote to whoever it's for, among the sessions that are running."""
+        to = sent.to
+        running = [env for env in self.envs if env.running]
+        targets, wording, only, command = running, agents.EVERYONE, "", "oo send --all"
+        if to.kind == oocp.GROUP:
+            targets = [env for env in running if env.group == to.name]
+            wording = f"{agents.IN_GROUP}{to.name}"
+            command = f"oo send --group {agents.quoted(to.name)}"
+        elif to.kind in (oocp.ENV, oocp.SESSION):
+            targets = [env for env in running if env.id == to.name]
+            where = self._called(targets[0]) if targets else ""
+            wording, command = f"{agents.IN}{where}", f"oo send {agents.quoted(where)}"
+            if to.kind == oocp.SESSION:
+                wording, only, command = agents.YOU, to.session, f"{command} -s {to.session}"
+        if not targets:
+            none = "Nothing is running" if to.kind == oocp.ALL else "Nothing it's for is running"
+            self.say.warn(f"{none}, so there's no session to send your message to.")
+            return
+        self.job(partial(ops.send, targets, wording, only, sent.said, self.say, f'{command} "…"'))
+
+    def on_descendant_focus(self) -> None:
+        self._keys()  # what the keys do depends on whether a message is being written
+
+    def on_descendant_blur(self) -> None:
+        self._keys()
 
     def sessions_heard(self, env: Env, found: list[tmux.Kept]) -> None:
         """Take in what `env` has just said of its sessions, and say so if one newly wants you."""
@@ -560,6 +646,10 @@ class FleetScreen(Screen[None]):
             except OnaError as e:
                 self.on_ui(self._load_failed, *ops.problem(e))
                 return
+            # The groups an earlier oo kept on this machine go into their names on Ona.
+            envs, moved, problems = move_groups(envs)
+            if moved or problems:
+                self.on_ui(self._groups_moved, moved, problems)
             self.on_ui(self._loaded, envs)
             self._ask_github(envs)
         finally:
@@ -629,23 +719,27 @@ class FleetScreen(Screen[None]):
             found = zippy.placed(envs, found)
         self.on_ui(self._github_answered, found, sent)
 
+    def _groups_moved(self, moved: int, problems: list[str]) -> None:
+        if moved:
+            these = "its name" if moved == 1 else "their names"
+            line = f"Moved the group of {moved} environment{'' if moved == 1 else 's'} into {these}"
+            self.log_line(render.success_line(line, "on Ona, where every oo of yours reads it"))
+        for problem in problems:
+            self.log_line(
+                render.warning_line("Couldn't move an environment's group to Ona"), problem
+            )
+
     def _loaded(self, envs: list[Env]) -> None:
         if self.asleep is not None:
             return  # asked before it shut down, and answered after
         self.envs = envs
-        self._unlisted -= {env.id for env in envs}
-        self._expect()
+        self.groups.take(envs)
         self._answered = True
         if self._problem:
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
         self.draw()
         self._tidy()
-        # `oo new --group` puts what it makes in a group from outside, while this is open. It
-        # comes after the tidying, which takes out of its group what Ona doesn't list: by
-        # the next time round, Ona has had a while to list a new one.
-        if self.groups.refresh():
-            self.draw()
         self._watch_sessions()
         self._settle_sessions()
         if self._no_gh or self._github_problem:
@@ -657,13 +751,10 @@ class FleetScreen(Screen[None]):
     def _tidy(self) -> None:
         """Put away the close-ups of environments that no longer exist, and their sessions."""
         here = {e.id for e in self.envs}
-        # Ones deleted from here leave their groups at once. The rest that Ona stops listing
-        # leave when oo next forgets what's done with.
         if gone := self._deleting - here:
             self._deleting -= gone
             for env_id in gone:
                 self.groups.forget(env_id)
-            self.groups.save()
             if gone & self.left.keys():
                 self.left = {k: v for k, v in self.left.items() if k not in gone}
                 store.save_left(self.left)
@@ -765,14 +856,8 @@ class FleetScreen(Screen[None]):
         # Ona listing nothing at all is likelier you signed in somewhere else than every
         # environment gone, so nothing is forgotten on the strength of that.
         here = {env.id for env in self.envs}
-        ungrouped = (self.groups.of.keys() - here - self._unlisted) if here else set()
-        for env_id in ungrouped:
-            self.groups.forget(env_id)
-        if ungrouped:
-            self.groups.save()
-            self.draw()
         # The sessions kept for an environment that's gone have nothing to come back in.
-        orphans = (self.left.keys() - here - self._unlisted) if here else set()
+        orphans = (self.left.keys() - here) if here else set()
         sessions = sum(len(self.left.pop(env_id).sessions) for env_id in orphans)
         if orphans:
             store.save_left(self.left)
@@ -785,19 +870,16 @@ class FleetScreen(Screen[None]):
             self._tries = {k: v for k, v in self._tries.items() if k in watched}
             strays = self.manual - watched
         ids = self.oo.ignored.keys() | self.oo.judged.keys() | self.oo.assumed.keys()
-        self.spawn(partial(self._sweep, set(ids), strays, here, len(ungrouped), sessions))
+        self.spawn(partial(self._sweep, set(ids), strays, here, sessions))
 
-    def _sweep(
-        self, ids: set[str], strays: set[str], here: set[str], ungrouped: int, sessions: int
-    ) -> None:
+    def _sweep(self, ids: set[str], strays: set[str], here: set[str], sessions: int) -> None:
         """Ask GitHub which review threads, comments and pull requests oo remembers are done
         with, take the environments Ona no longer lists out of the Claude desktop app, and
         clear away what writes that were cut short left behind. Runs off to one side.
 
         Only what GitHub says outright is done with is forgotten. If it won't say, that
-        waits for next time. `here` is every environment Ona lists, `ungrouped` how many
-        that it doesn't have just left their groups, and `sessions` how many sessions
-        were being kept to start again in ones it doesn't.
+        waits for next time. `here` is every environment Ona lists, and `sessions` how many
+        sessions were being kept to start again in ones it doesn't.
         """
         connections: list[str] = []
         if here:
@@ -809,14 +891,13 @@ class FleetScreen(Screen[None]):
             done = github.over(ids) if ids else done
             shut = github.closed(strays) if strays else shut
         cleared = store.tidy()
-        self.on_ui(self._forget, done, shut, cleared, ungrouped, len(connections), sessions)
+        self.on_ui(self._forget, done, shut, cleared, len(connections), sessions)
 
     def _forget(
         self,
         done: set[str],
         shut: set[str],
         cleared: int,
-        ungrouped: int,
         connections: int,
         sessions: int = 0,
     ) -> None:
@@ -844,7 +925,6 @@ class FleetScreen(Screen[None]):
             count(len(threads), "ignored thread"),
             count(len(comments), "judged comment"),
             count(len(pulls), "pull request left out of updates"),
-            count(ungrouped, "deleted environment") + " in a group" * bool(ungrouped),
             count(sessions, "session") + " of deleted environments" * bool(sessions),
             count(connections, "Claude app connection"),
             count(cleared, "leftover file"),
@@ -1703,10 +1783,15 @@ class FleetScreen(Screen[None]):
 
     def _keys(self) -> None:
         """Name, along the bottom, the keys that do something where the cursor is."""
+        if self.query_one(Messages).writing:
+            shown = [("enter", "send"), ("tab", "who it's to"), ("esc", "back to the list")]
+            self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
+            return
         env = self.selected
         results = ("b", "background") if self.ran else None
         down = ("S", "shut down") if any(e.phase in ACTIVE for e in self.envs) else None
-        rest = [("n", "new"), ("r", "refresh"), down, ("L", "log"), (",", "settings")]
+        mail = ("m", "message")
+        rest = [("n", "new"), ("r", "refresh"), down, mail, ("L", "log"), (",", "settings")]
         rest.append(("?", "keys"))
         if self.selected_group:
             shown = [
@@ -1908,13 +1993,37 @@ class FleetScreen(Screen[None]):
             ConfirmScreen(f"Delete {render.names([env])}?", caution, yes="Delete"), answered
         )
 
-    # Groups: your own, kept on this machine. Ona knows nothing about them.
+    # Groups: each environment's is the front of its name on Ona, so that every oo of yours
+    # has the same ones, a Claude Code session's in an environment included.
+
+    def _retitle(self, envs: list[Env], group: str) -> None:
+        """Have Ona put each of `envs` in `group`, or in none, by renaming it. The list
+        shows it at once, and goes back to what Ona has if Ona won't."""
+
+        def work() -> None:
+            for env in envs:
+                try:
+                    ona.rename(env.id, fitted(group, env.name))
+                except OnaError as e:
+                    self.on_ui(self._not_retitled, env, *ops.problem(e))
+            self.on_ui(self.reload)
+
+        if envs:
+            self.spawn(work)
+
+    def _not_retitled(self, env: Env, message: str, detail: str | None) -> None:
+        self.groups.settled(env.id)
+        said = f"Couldn't change the group of {render.names([env])}. {message}"
+        self.log_line(render.error_line(said), detail)
+        self.groups.take(self.envs)
+        self.draw()
 
     def _delete_group(self, group: str) -> None:
         def answered(yes: bool | None) -> None:
             if yes:
+                members = [e for e in self.envs if self.groups.of.get(e.id) == group]
                 self.groups.remove(group)
-                self.groups.save()
+                self._retitle(members, "")
                 self.draw()
 
         self.app.push_screen(
@@ -1933,16 +2042,15 @@ class FleetScreen(Screen[None]):
             def renamed(name: str | None) -> None:
                 if not name:
                     return
+                members = [e for e in self.envs if self.groups.of.get(e.id) == group]
                 if not self.groups.rename(group, name):
                     self.toast(f"There's already a group called {name.strip()}.", "warning")
                     return
-                self.groups.save()
-                for due in self._arriving:
-                    if due.group == group:
-                        due.group = name.strip()  # what's on its way goes where the group went
+                name = clean_group(name)
+                self._retitle(members, name)
                 self.draw()
                 # The heading has a new name, and the cursor stays on it.
-                heading = f"{GROUP}{name.strip()}"
+                heading = f"{GROUP}{name}"
                 if heading in self._shown:
                     self.query_one(EnvTable).move_cursor(row=self._shown.index(heading))
 
@@ -1964,9 +2072,9 @@ class FleetScreen(Screen[None]):
         """Choose which group `env` goes in."""
 
         def chosen(name: str | None) -> None:
-            if name is not None:
+            if name is not None and clean_group(name) != self.groups.of.get(env.id, ""):
                 self.groups.assign(env.id, name)
-                self.groups.save()
+                self._retitle([env], clean_group(name))
                 self.draw()
 
         current = self.groups.of.get(env.id)
@@ -2029,59 +2137,10 @@ class FleetScreen(Screen[None]):
         if request.env_class:
             line.append(f" · {request.env_class}", style=render.FAINT)
         self.log_line(line)
-        if not group:
-            self.job(partial(ops.create, request, self.say))
-            return
-        due = Arriving(group, frozenset(env.id for env in self.envs))
-        self._arriving.append(due)
-
-        def work() -> Env:
-            try:
-                return ops.create(request, self.say, partial(self.on_ui, self._joined, due))
-            finally:
-                self.on_ui(self._arrived, due)  # whether or not Ona made it
-
-        self.job(work)
-
-    def _expect(self) -> None:
-        """Take a newcomer to the list for the one Ona is making for a group.
-
-        Ona lists an environment well before it's done making it, and only says which one it
-        made once it's done. So that it isn't under "No group" in between, the only one that's
-        turned up since is put in the group now, and `_joined` puts that right if it's wrong.
-        """
-        for due in self._arriving:
-            if due.guess or due.group not in self.groups.names:
-                continue
-            new = [e.id for e in self.envs if e.id not in due.known | self.groups.of.keys()]
-            if len(new) == 1:
-                due.guess = new[0]
-                self.groups.assign(due.guess, due.group)
-                self.groups.save()
-
-    def _arrived(self, due: Arriving) -> None:
-        if due in self._arriving:
-            self._arriving.remove(due)
-
-    def _joined(self, due: Arriving, env: Env) -> None:
-        """Ona has said which environment it made: it goes in the group chosen for it.
-
-        That's as soon as it exists, not once it's set up. A group deleted meanwhile is left
-        deleted.
-        """
-        self._arrived(due)
-        if due.guess != env.id and due.guess and self.groups.of.get(due.guess) == due.group:
-            self.groups.forget(due.guess)  # something else's, made alongside
-        for other in self._arriving:
-            if other.guess == env.id:
-                other.guess = None  # not theirs after all, so they keep looking
-        if due.group in self.groups.names:
-            self.groups.assign(env.id, due.group)
-            self._unlisted.add(env.id)  # until Ona lists it, which it may not have yet
-            self.log_line(render.success_line(f"Put {render.names([env])} in {due.group}"))
-        self.groups.save()
-        self.draw()
-        self.reload()
+        if group and group not in self.groups.names:
+            self.groups.names.append(group)  # its heading is there for it to arrive under
+        # Its group is in the name Ona is given for it, so it's listed in it from the first.
+        self.job(partial(ops.create, request, self.say))
 
     def action_library(self) -> None:
         self.open_library(self.selected)
@@ -2314,7 +2373,9 @@ class OoApp(App[None]):
     #top { height: 1; background: $panel; }
     #strip { width: 1fr; }
     #asking { width: auto; padding: 0 1; }
-    #envs { height: 1fr; }
+    /* The messages have the bottom third of where the list is, while they're showing. */
+    #envs { height: 2fr; }
+    #mail { height: 1fr; }
     #detail {
         height: auto; max-height: 8; padding: 0 1; border-top: solid $panel;
         border-title-align: right; border-title-color: $text-muted;

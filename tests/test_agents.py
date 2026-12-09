@@ -66,6 +66,25 @@ def test_a_message_says_who_its_from_who_else_got_it_and_how_to_answer():
     assert agents.Sender("feat-10", "oo-2").answer == 'oo send feat-10 -s oo-2 "…"'
 
 
+def test_a_message_can_be_taken_back_apart_into_who_its_from_who_its_to_and_what_it_says():
+    sender = agents.Sender("FDE-120 planning", "oo-1", "Plan the epic (again)")
+    body = "The API changed.\n\n[See the notes]. To: nobody.\n\n[And this]"
+    read = agents.read(agents.envelope(sender, "every agent in feat-10", body))
+    assert read == agents.Read(
+        "FDE-120 planning", "oo-1", "Plan the epic (again)", "every agent in feat-10", body
+    )
+    assert read.by == "FDE-120 planning oo-1"
+    # One from an environment, and no session in it.
+    read = agents.read(agents.envelope(agents.Sender("feat-10"), agents.YOU, "Hello."))
+    assert read == agents.Read("feat-10", "", "", "you", "Hello.") and read.by == "feat-10"
+    # One from the person's own machine is from you.
+    read = agents.read(agents.envelope(None, agents.EVERYONE, "Stop for the day."))
+    assert (read.sender, read.by, read.to) == ("", "you", "every agent in every environment")
+    assert read.body == "Stop for the day."
+    # What isn't a message isn't read as one.
+    assert agents.read("Hello.") is None and agents.read("[oo message] From: nobody") is None
+
+
 def test_an_inbox_is_what_a_session_has_had_and_then_whats_waiting_which_it_then_has(tmp_path):
     box = tmp_path / tmux.MAIL / "oo-1"
     (box / "seen").mkdir(parents=True)
@@ -80,7 +99,7 @@ def test_an_inbox_is_what_a_session_has_had_and_then_whats_waiting_which_it_then
         ("old 2", False),
         ("waiting", True),
     ]
-    assert found[0].when == "2026-12-02T10:15:00"
+    assert found[0].when == "2026-12-02T10:15:00+00:00"
     # What was waiting has been had, and what's half written is left to be finished.
     again = agents.inbox("oo-1", most=1, home=tmp_path)
     assert [(m.text, m.waiting) for m in again] == [("waiting", False)]
