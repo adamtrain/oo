@@ -36,10 +36,10 @@ PR_LABELS = {"changes requested": "changes req."}  # keeps the table inside 80 c
 
 PHASE_LOOKS = {
     "running": ("●", GREEN),
-    "starting": ("◐", AMBER),
-    "creating": ("◐", AMBER),
-    "updating": ("◐", AMBER),
-    "stopping": ("◑", AMBER),
+    "starting": ("◔", AMBER),
+    "creating": ("◔", AMBER),
+    "updating": ("◔", AMBER),
+    "stopping": ("◕", AMBER),
     "stopped": ("○", FAINT),
     "deleting": ("✕", ERROR),
     "deleted": ("✕", FAINT),
