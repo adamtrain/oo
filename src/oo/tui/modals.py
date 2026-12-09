@@ -150,22 +150,50 @@ class OpenScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
-class GitHubScreen(ModalScreen[str | None]):
+class Aim:
+    """One pull request the GitHub menu can be aimed at: what it's called there, what each
+    thing would do to it that goes either way, and why any can't be done."""
+
+    def __init__(
+        self,
+        label: str,
+        doing: Mapping[str, str] | None = None,
+        missing: Mapping[str, str] | None = None,
+    ):
+        self.label = label
+        self.doing = doing or {}
+        self.missing = missing or {}
+
+
+class GitHubScreen(ModalScreen[tuple[str, int | None] | None]):
     """What to do about an environment's pull request on GitHub: move to one and press
-    Enter, or press its key.
+    Enter, or press its key. Gives back what's to be done, and to which of `aims`.
 
     `doing` says what each would do as things stand, for the ones that go either way. One
     that can't be done is listed all the same, greyed out, with why not from `missing`, and
     can't be chosen.
+
+    Where its pull request is one of a stack there's one of `aims` for each in the stack,
+    starting `at` its own: ← and → move between them, or a number picks one. Each key in
+    capitals does its thing to the whole stack, by `whole`, and gives back no aim.
     """
 
     # What it gives back for each.
     MERGE, UPDATE, LEAVE, OPEN = "merge", "update", "leave", "open"
+    # How the ones for the whole stack are told apart from the rest.
+    ALL = "+all"
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("a", f"choose('{MERGE}')", show=False),
         Binding("m", f"choose('{UPDATE}')", show=False),
         Binding("u", f"choose('{LEAVE}')", show=False),
         Binding("o,p", f"choose('{OPEN}')", show=False),
+        Binding("A", f"choose('{MERGE}{ALL}')", show=False),
+        Binding("M", f"choose('{UPDATE}{ALL}')", show=False),
+        Binding("U", f"choose('{LEAVE}{ALL}')", show=False),
+        Binding("O,P", f"choose('{OPEN}{ALL}')", show=False),
+        Binding("left", "aim(-1)", show=False),
+        Binding("right", "aim(1)", show=False),
+        *(Binding(str(n), f"aim_at({n - 1})", show=False) for n in range(1, 10)),
         Binding("escape,g,q", "cancel", show=False),
     ]
 
@@ -174,13 +202,31 @@ class GitHubScreen(ModalScreen[str | None]):
         what: str,
         doing: Mapping[str, str] | None = None,
         missing: Mapping[str, str] | None = None,
+        *,
+        aims: list[Aim] | None = None,
+        at: int = 0,
+        whole: Aim | None = None,
     ):
         super().__init__()
         self.what = what
-        self.missing = missing or {}
-        doing = doing or {}
-        # The key for each, and what it does.
-        self.things: list[tuple[str, str, str]] = [
+        self.aims = aims or [Aim("", doing, missing)]
+        self.at = at
+        self.whole = whole if len(self.aims) > 1 else None
+
+    @property
+    def doing(self) -> Mapping[str, str]:
+        return self.aims[self.at].doing
+
+    @property
+    def missing(self) -> Mapping[str, str]:
+        return self.aims[self.at].missing
+
+    @property
+    def things(self) -> list[tuple[str, str, str]]:
+        """The key for each, the thing, and what it does, to the one it's aimed at and
+        then, for a stack, to the whole of it."""
+        doing = self.doing
+        things = [
             ("a", self.MERGE, doing.get(self.MERGE) or "Have GitHub merge it once it can"),
             ("m", self.UPDATE, "Update its branch from its base"),
             (
@@ -190,15 +236,48 @@ class GitHubScreen(ModalScreen[str | None]):
             ),
             ("o p", self.OPEN, "Open it on GitHub, in your browser"),
         ]
+        if self.whole is not None:
+            all, n = self.whole.doing, len(self.aims)
+            things += [
+                ("A", self.MERGE + self.ALL, all.get(self.MERGE) or "Have GitHub merge them all"),
+                ("M", self.UPDATE + self.ALL, "Update each failing one's branch"),
+                (
+                    "U",
+                    self.LEAVE + self.ALL,
+                    all.get(self.LEAVE) or "Stop oo updating their branches",
+                ),
+                ("O P", self.OPEN + self.ALL, f"Open all {n} on GitHub"),
+            ]
+        return things
+
+    def _why_not(self, thing: str) -> str:
+        if thing.endswith(self.ALL):
+            return self.whole.missing.get(thing.removesuffix(self.ALL), "") if self.whole else ""
+        return self.missing.get(thing, "")
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box fit"):
             yield Label(self.what, classes="title", markup=False)
-            yield OptionList(*(self._option(*thing) for thing in self.things), id="things")
-            yield Static(footer.line([("enter", "do it"), ("esc", "cancel")]), classes="keys")
+            if self.whole is not None:
+                yield Static(self._aims(), id="aims")
+            yield OptionList(*self._options(), id="things")
+            keys = [("enter", "do it"), ("esc", "cancel")]
+            if self.whole is not None:
+                keys = [("← →", "another"), ("capitals", "the whole stack"), *keys]
+            yield Static(footer.line(keys), classes="keys")
+
+    def _aims(self) -> Text:
+        """The stack, bottom first, with the one the lower-case keys are for picked out."""
+        return Text("  ").join(
+            Text(f"[{aim.label}]", "bold") if i == self.at else Text(f" {aim.label} ", render.FAINT)
+            for i, aim in enumerate(self.aims)
+        )
+
+    def _options(self) -> list[Option]:
+        return [self._option(*thing) for thing in self.things]
 
     def _option(self, key: str, thing: str, label: str) -> Option:
-        why = self.missing.get(thing, "")
+        why = self._why_not(thing)
         said = Text.assemble(
             (f"{key:<5}", render.FAINT if why else "bold"),
             (label, render.FAINT if why else ""),
@@ -208,18 +287,37 @@ class GitHubScreen(ModalScreen[str | None]):
 
     def on_mount(self) -> None:
         # The cursor starts on the first thing that can be done.
-        able = [i for i, (_, thing, _) in enumerate(self.things) if thing not in self.missing]
+        able = [i for i, (_, thing, _) in enumerate(self.things) if not self._why_not(thing)]
         self.query_one(OptionList).highlighted = able[0] if able else None
+
+    def action_aim(self, by: int) -> None:
+        self.action_aim_at(self.at + by)
+
+    def action_aim_at(self, at: int) -> None:
+        if self.whole is None or not 0 <= at < len(self.aims):
+            self.app.bell()
+            return
+        self.at = at
+        self.query_one("#aims", Static).update(self._aims())
+        options = self.query_one(OptionList)
+        was = options.highlighted
+        options.clear_options()
+        options.add_options(self._options())
+        options.highlighted = was
 
     @on(OptionList.OptionSelected)
     def _picked(self, event: OptionList.OptionSelected) -> None:
-        self.dismiss(event.option.id)
+        self.action_choose(event.option.id or "")
 
     def action_choose(self, thing: str) -> None:
-        if thing in self.missing:
+        if thing.endswith(self.ALL) and self.whole is None:
+            thing = thing.removesuffix(self.ALL)  # with no stack, a capital is the same
+        if self._why_not(thing):
             self.app.bell()  # it can't be done as things stand
+        elif thing.endswith(self.ALL):
+            self.dismiss((thing.removesuffix(self.ALL), None))
         else:
-            self.dismiss(thing)
+            self.dismiss((thing, self.at))
 
     def action_cancel(self) -> None:
         self.dismiss(None)

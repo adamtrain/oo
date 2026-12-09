@@ -109,7 +109,7 @@ def environment(stopped: bool) -> tuple[tuple[str, str], ...]:
         ("l", "Your library: send it a prompt or a swarm, or write them"),
         ("s", "Start it" if stopped else "Stop it"),
         ("d", "Delete it"),
-        ("g", "Its pull request on GitHub: auto-merge it, update its branch, open it"),
+        ("g", "Its pull request or stack on GitHub: auto-merge, update branches, open"),
         ("G", "Put it in a group of yours"),
     )
 

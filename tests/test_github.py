@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from datetime import UTC, datetime
 
@@ -959,7 +960,7 @@ def test_only_comments_in_threads_that_are_unresolved_and_not_ignored_are_new():
 
 def test_lookup_asks_for_more_only_when_told_to(gh):
     brief = {"number": 7, "state": "OPEN", "url": "u"}
-    gh.answer = {"data": {"repository": {"p0": {"nodes": [brief]}, "q0": {**MORE, "number": 7}}}}
+    gh.answer = {"data": {"repository": {"p0": {"nodes": [brief]}, "q7": {**MORE, "number": 7}}}}
     env = Env.from_json(raw_env("1", "sam/feat"))
     found = github.lookup([env])["1"].pr
     assert found is not None and found.checks is None and len(gh.calls) == 1
@@ -969,7 +970,7 @@ def test_lookup_asks_for_more_only_when_told_to(gh):
     assert found is not None and found.checks is not None
     assert "statusCheckRollup" not in " ".join(gh.calls[1])
     asked = " ".join(gh.calls[2])
-    assert "q0: pullRequest(number: 7)" in asked and "isRequired(pullRequestNumber: 7)" in asked
+    assert "q7: pullRequest(number: 7)" in asked and "isRequired(pullRequestNumber: 7)" in asked
 
 
 def test_lookup_says_how_long_the_merge_queue_is(gh):
@@ -1098,3 +1099,124 @@ def test_detail_says_when_github_wont(gh):
         github.detail("https://github.com/acme/widgets.git", 99)
     with pytest.raises(GitHubError, match="isn't on GitHub"):
         github.detail("https://gitlab.com/acme/widgets.git", 1)
+
+
+class FakeRepo:
+    """A repository of pull requests on GitHub, answering what oo asks of it: each is its
+    number, its branch, the branch it's to merge into, and its state."""
+
+    def __init__(self, *pulls: tuple[int, str, str, str], main: str = "main"):
+        self.pulls = pulls
+        self.main = main
+        self.calls: list[str] = []
+
+    def node(self, pull: tuple[int, str, str, str]) -> dict:
+        n, head, base, state = pull
+        url = f"https://github.com/acme/widgets/pull/{n}"
+        return {"number": n, "headRefName": head, "baseRefName": base, "state": state, "url": url}
+
+    def run(self, args, **kwargs):
+        query = next(a for a in args if a.startswith("query="))
+        self.calls.append(query)
+        values = dict(a.split("=", 1) for a in args if "=" in a and not a.startswith("query="))
+        repository: dict = {}
+        for alias, field, var in re.findall(r"(\w+): pullRequests\((\w+): \$(\w+)", query):
+            branch = values[var]
+            if field == "headRefName":
+                found = [p for p in self.pulls if p[1] == branch][-1:]
+            else:
+                found = [p for p in self.pulls if p[2] == branch and p[3] != "CLOSED"]
+            repository[alias] = {"nodes": [self.node(p) for p in found]}
+        for alias, n in re.findall(r"(\w+): pullRequest\(number: (\d+)\)", query):
+            found = [p for p in self.pulls if p[0] == int(n)]
+            repository[alias] = self.node(found[0]) if found else None
+        if "defaultBranchRef" in query:
+            repository["defaultBranchRef"] = {"name": self.main}
+        return subprocess.CompletedProcess(
+            args, 0, json.dumps({"data": {"repository": repository}}), ""
+        )
+
+
+@pytest.fixture
+def repo(monkeypatch):
+    def make(*pulls, main="main"):
+        fake = FakeRepo(*pulls, main=main)
+        monkeypatch.setattr(github.shutil, "which", lambda name: "/usr/bin/gh")
+        monkeypatch.setattr(github.subprocess, "run", fake.run)
+        return fake
+
+    return make
+
+
+def widgets(branch: str, env_id: str = "e0") -> Env:
+    return Env.from_json(raw_env(env_id, branch, repo="https://github.com/acme/widgets"))
+
+
+def numbers(status) -> list[int]:
+    return [pull.number for pull in status.stack]
+
+
+def test_a_branch_at_the_top_of_a_stack_finds_the_ones_under_it_bottom_first(repo):
+    repo((1, "a", "main", "OPEN"), (2, "b", "a", "OPEN"), (3, "c", "b", "OPEN"))
+    status = github.lookup([widgets("c")], stacked={})["e0"]
+    assert status.pr is not None and status.pr.number == 3
+    assert numbers(status) == [1, 2, 3] and status.indents == (0, 0, 0)
+    assert status.pr in status.stack
+
+
+def test_a_branch_at_the_bottom_of_a_stack_finds_the_ones_on_it(repo):
+    repo(
+        (1, "a", "main", "OPEN"),
+        (2, "b", "a", "OPEN"),
+        (3, "c", "b", "OPEN"),
+        (4, "d", "c", "CLOSED"),
+    )
+    assert numbers(github.lookup([widgets("a")], stacked={})["e0"]) == [1, 2, 3]
+
+
+def test_a_pull_request_on_its_own_has_no_stack_and_nothing_more_is_asked(repo):
+    fake = repo((1, "a", "main", "OPEN"))
+    status = github.lookup([widgets("a")], stacked={})["e0"]
+    assert status.stack == () and len(fake.calls) == 1
+
+
+def test_without_being_asked_to_stacks_arent_looked_for(repo):
+    fake = repo((1, "a", "main", "OPEN"), (2, "b", "a", "OPEN"))
+    assert github.lookup([widgets("b")])["e0"].stack == ()
+    assert "baseRefName:" not in fake.calls[0]
+
+
+def test_a_fork_comes_straight_after_where_it_forked_set_in(repo):
+    repo(
+        (1, "a", "main", "OPEN"),
+        (2, "b", "a", "OPEN"),
+        (3, "c", "b", "OPEN"),
+        (4, "fork", "a", "OPEN"),
+        (5, "fork2", "fork", "OPEN"),
+    )
+    status = github.lookup([widgets("c")], stacked={})["e0"]
+    assert numbers(status) == [1, 4, 5, 2, 3]
+    assert status.indents == (0, 1, 1, 0, 0)
+
+
+def test_a_merged_one_stays_in_its_stack_by_what_was_seen_before(repo):
+    # Once 1 merged and its branch went, GitHub had 2 merge into main instead.
+    repo((1, "a", "main", "MERGED"), (2, "b", "main", "OPEN"), (3, "c", "b", "OPEN"))
+    url = "https://github.com/acme/widgets/pull/%d"
+    assert numbers(github.lookup([widgets("c")], stacked={})["e0"]) == [2, 3]
+    status = github.lookup([widgets("c")], stacked={url % 2: url % 1})["e0"]
+    assert numbers(status) == [1, 2, 3]
+    assert status.stack[0].state == "merged"
+    assert github.links([status]) == {url % 3: url % 2}
+
+
+def test_a_stack_thats_all_merged_is_done_with(repo):
+    repo((1, "a", "main", "MERGED"), (2, "b", "a", "MERGED"))
+    assert github.lookup([widgets("b")], stacked={})["e0"].stack == ()
+
+
+def test_instances_on_one_stack_each_have_all_of_it(repo):
+    repo((1, "a", "main", "OPEN"), (2, "b", "a", "OPEN"), (3, "c", "b", "OPEN"))
+    found = github.lookup([widgets("a", "e0"), widgets("c", "e1")], stacked={})
+    assert numbers(found["e0"]) == numbers(found["e1"]) == [1, 2, 3]
+    assert [found[e].pr for e in ("e0", "e1")] == [found["e0"].stack[0], found["e0"].stack[2]]

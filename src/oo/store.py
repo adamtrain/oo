@@ -27,6 +27,7 @@ MOVED_GROUPS = "groups.moved.json"  # what that file is called once they're on O
 IGNORED = "ignored.json"
 JUDGED = "judged.json"
 MANUAL = "manual.json"
+STACKED = "stacked.json"
 RAN = "ran.json"
 ASLEEP = "asleep.json"
 SESSIONS = "sessions.json"
@@ -248,6 +249,19 @@ def load_manual() -> set[str]:
 
 def save_manual(manual: set[str]) -> None:
     _write(MANUAL, {"pulls": sorted(manual)})
+
+
+def load_stacked() -> dict[str, str]:
+    """What each pull request seen in a stack was stacked on, both by address: what keeps
+    one that's merged in its stack after GitHub has had the next merge into main instead."""
+    kept = _read(STACKED).get("pulls")
+    if not isinstance(kept, dict):
+        return {}
+    return {upper: lower for upper, lower in kept.items() if isinstance(lower, str)}
+
+
+def save_stacked(stacked: dict[str, str]) -> None:
+    _write(STACKED, {"pulls": dict(sorted(stacked.items()))})
 
 
 # How something run in the background stands: still at it, finished, ended badly, or cut

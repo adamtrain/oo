@@ -53,6 +53,13 @@ def flags(
 
     `threads` is what its pull request's unresolved review threads are to you.
     """
+    pr = status.pr if status else None
+    return instance(env, status, now) + (review(pr, threads) if pr is not None else [])
+
+
+def instance(env: Env, status: BranchStatus | None, now: datetime | None = None) -> list[Flag]:
+    """What's worth knowing about `env` itself, and not how its pull request is getting on:
+    whether it's idle, holding work, or done with now its pull request is merged."""
     found = []
     work = unpushed(env, status)
     quiet = (now or datetime.now(UTC)) - env.last_active if env.last_active else None
@@ -84,7 +91,7 @@ def flags(
         )
     elif env.phase == "stopped" and work:
         found.append(Flag("unpushed", "not pushed", f"Stopped with {work}, not yet pushed."))
-    return found + (review(pr, threads) if pr is not None else [])
+    return found
 
 
 def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:

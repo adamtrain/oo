@@ -523,6 +523,8 @@ class PullRequest:
     id: str = ""  # what GitHub knows it by, which is what it takes to change anything about it
     head: str = ""  # the latest commit on its branch
     base: str = ""  # the latest commit on the branch it's to be merged into
+    branch: str = ""  # its branch's name
+    onto: str = ""  # the name of the branch it's to be merged into
     mine: bool = False  # whether you opened it
     automerge: bool = False  # whether GitHub is to merge it itself, once it can
     # Where the merge queue isn't GitHub's own: the comment on it that has the box to tick
@@ -638,6 +640,8 @@ class PullRequest:
             id=data.get("id") or "",
             head=data.get("headRefOid") or "",
             base=_dig(data, "baseRef", "target", "oid") or "",
+            branch=data.get("headRefName") or "",
+            onto=data.get("baseRefName") or "",
             mine=data.get("viewerDidAuthor") is True,
             automerge=isinstance(data.get("autoMergeRequest"), dict),
             box=box[0]["id"] if box else "",
@@ -654,6 +658,11 @@ class BranchStatus:
     pr: PullRequest | None = None
     pushed: bool | None = None  # is the environment's latest commit on GitHub? None if unknown
     queue: int | None = None  # how many are in its repository's merge queue. None if it has none
+    # The pull requests stacked with its own, its own among them, bottom first: each is to be
+    # merged into the branch of one above it in the list. Nothing where it's on its own.
+    stack: tuple[PullRequest, ...] = ()
+    # How far each of those is set in: past the first of a fork, one more than where it forked.
+    indents: tuple[int, ...] = ()
 
 
 def _repo(url: str) -> tuple[str, str] | None:
@@ -685,7 +694,8 @@ REST = (
 # checks and reviews stand. That takes its number, so it's asked once that's known.
 # Its latest reviews say whether a request for changes still stands: see `_asked`.
 BRIEF = (
-    "number state isDraft reviewDecision url standing: latestReviews(first: 30) { nodes { state } }"
+    "number state isDraft reviewDecision url headRefName baseRefName"
+    " standing: latestReviews(first: 30) { nodes { state } }"
 )
 # The last few commits come too, to tell an approval of the work as it stands from an older one.
 MORE = (
@@ -764,6 +774,149 @@ def _repository(query: str, repo: tuple[str, str], **values: str) -> dict[str, A
     return repository
 
 
+# How many rounds of asking oo goes to for the pull requests stacked with one: each finds
+# those one further up and down.
+TALLEST = 10
+# The pull requests stacked on a branch, the oldest first. A closed one isn't in the stack.
+ON = (
+    "pullRequests(baseRefName: %s, first: 20, states: [OPEN, MERGED],"
+    " orderBy: {field: CREATED_AT, direction: ASC}) { nodes { " + BRIEF + " } }"
+)
+UNDER = (
+    "pullRequests(headRefName: %s, first: 1,"
+    " orderBy: {field: CREATED_AT, direction: DESC}) { nodes { " + BRIEF + " } }"
+)
+
+
+# What each round asks for is called: the ones under or on a branch, and one by its number.
+ROUND, ONE = re.compile(r"[du]\d+"), re.compile(r"n\d+")
+
+
+def _numbered(repo: tuple[str, str], address: str) -> int | None:
+    """The number of the pull request at `address`, if it's one in `repo`."""
+    match = PULL_URL.search(address)
+    return int(match[3]) if match and (match[1], match[2]) == repo else None
+
+
+def _gather(
+    repo: tuple[str, str],
+    found: dict[int, dict[str, Any]],
+    fresh: list[dict[str, Any]],
+    main: str,
+    stacked: Mapping[str, str],
+) -> None:
+    """Add to `found`, by number, the pull requests stacked with those in it: ones to be
+    merged into their branches, and the ones theirs are to be merged into, as far as
+    that goes. `fresh` is ones already found stacked on their branches. `stacked` is
+    what's been seen stacked on what before, by address, which finds one that's merged
+    after GitHub has had the one stacked on it merge into `main` instead.
+    """
+    asked_on = {pr.get("headRefName") for pr in found.values()}
+    asked_under: set[str] = set()
+    asked: set[int] = set(found)
+    for _ in range(TALLEST):
+        for pr in fresh:
+            if isinstance(n := pr.get("number"), int) and pr.get("state") != "CLOSED":
+                found.setdefault(n, pr)
+        heads = {pr.get("headRefName") for pr in found.values()}
+        known = {pr.get("url") for pr in found.values()}
+        under = {
+            base
+            for pr in found.values()
+            if (base := pr.get("baseRefName")) and base != main and base not in heads
+        } - asked_under
+        on = {head for pr in found.values() if (head := pr.get("headRefName"))} - asked_on
+        # The ones seen stacked with these before, whether on them or under them.
+        seen = {
+            n
+            for upper, lower in stacked.items()
+            for address in (upper, lower)
+            if (upper in known or lower in known) and address not in known
+            if (n := _numbered(repo, address)) is not None
+        } - asked
+        if not (under or on or seen):
+            return
+        asked_under |= under
+        asked_on |= on
+        asked |= seen
+        params, fields, values = ["$owner: String!", "$name: String!"], [], {}
+        for k, branch in enumerate(sorted(under)):
+            params.append(f"$d{k}: String!")
+            values[f"d{k}"] = branch
+            fields.append(f"d{k}: {UNDER % f'$d{k}'}")
+        for k, branch in enumerate(sorted(on)):
+            params.append(f"$u{k}: String!")
+            values[f"u{k}"] = branch
+            fields.append(f"u{k}: {ON % f'$u{k}'}")
+        fields += [f"n{n}: pullRequest(number: {n}) {{ {BRIEF} }}" for n in sorted(seen)]
+        query = "query(%s) { repository(owner: $owner, name: $name) { %s } }"
+        repository = _repository(query % (", ".join(params), " ".join(fields)), repo, **values)
+        fresh = [
+            *(pr for key in repository if ROUND.fullmatch(key) for pr in _nodes(repository, key)),
+            *(pr for key, pr in repository.items() if ONE.fullmatch(key) and isinstance(pr, dict)),
+        ]
+
+
+def _stacks(
+    pulls: Mapping[int, PullRequest], stacked: Mapping[str, str]
+) -> dict[int, tuple[tuple[PullRequest, ...], tuple[int, ...]]]:
+    """The stack each of `pulls` is in, by number, with how far each in it is set in. One
+    on its own is left out.
+
+    Each is stacked on the one whose branch it's to be merged into, or failing that the one
+    it's been seen stacked on before, in `stacked`. They go bottom first, and where two are
+    stacked on the same one, the newer comes straight after it, set in further, and the
+    older follows once that's done with. A stack with nothing in it open is left out too.
+    """
+    by_branch: dict[str, PullRequest] = {}
+    for pull in sorted(pulls.values(), key=lambda p: (p.open, p.number)):
+        if pull.branch:
+            by_branch[pull.branch] = pull  # an open one over a merged one on the same branch
+    by_url = {pull.url: pull for pull in pulls.values() if pull.url}
+    under: dict[int, PullRequest] = {}
+    for pull in pulls.values():
+        below = by_branch.get(pull.onto) or by_url.get(stacked.get(pull.url, ""))
+        if below is not None and below.number != pull.number:
+            under[pull.number] = below
+    on: dict[int, list[PullRequest]] = {}
+    for n, below in under.items():
+        on.setdefault(below.number, []).append(pulls[n])
+    stacks: dict[int, tuple[tuple[PullRequest, ...], tuple[int, ...]]] = {}
+    for pull in sorted(pulls.values(), key=lambda p: p.number):
+        if pull.number in stacks:
+            continue
+        bottom, seen = pull, {pull.number}
+        while (below := under.get(bottom.number)) is not None and below.number not in seen:
+            bottom = below
+            seen.add(below.number)
+        order: list[tuple[PullRequest, int]] = []
+        _climb(bottom, 0, on, order)
+        # Once it's all merged it's done with, and each is on its own again.
+        if len(order) > 1 and any(p.open for p, _ in order):
+            stack = (tuple(p for p, _ in order), tuple(i for _, i in order))
+            for p, _ in order:
+                stacks[p.number] = stack
+    return stacks
+
+
+def _climb(
+    at: PullRequest,
+    indent: int,
+    on: Mapping[int, list[PullRequest]],
+    order: list[tuple[PullRequest, int]],
+) -> None:
+    """Add `at` to `order`, set in `indent` far, and then what's stacked on it, by `on`:
+    the newer of a fork first and set in further, then the oldest, as far in as `at`."""
+    if any(pull.number == at.number for pull, _ in order):
+        return
+    order.append((at, indent))
+    above = sorted(on.get(at.number, []), key=lambda pull: pull.number)
+    for later in reversed(above[1:]):
+        _climb(later, indent + 1, on, order)
+    if above:
+        _climb(above[0], indent, on, order)
+
+
 def _ask(
     repo: tuple[str, str],
     envs: list[Env],
@@ -771,10 +924,12 @@ def _ask(
     ignored: Mapping[str, int],
     blocking: Collection[str],
     judged: Judged | None = None,
+    stacked: Mapping[str, str] | None = None,
 ) -> dict[str, BranchStatus]:
     """One GraphQL query per repository, covering every environment in it.
 
-    With `more`, a second follows for the pull requests the first one found.
+    With `more`, a second follows for the pull requests the first one found. With
+    `stacked`, more follow for the pull requests stacked with them: see `_gather`.
     """
     params = ["$owner: String!", "$name: String!"]
     fields = []
@@ -786,40 +941,55 @@ def _ask(
             f"p{i}: pullRequests(headRefName: $b{i}, first: 1, "
             f"orderBy: {{field: CREATED_AT, direction: DESC}}) {{ nodes {{ {BRIEF} }} }}"
         )
+        if stacked is not None:
+            fields.append(f"u{i}: {ON % f'$b{i}'}")
         if SHA.fullmatch(env.commit):
             params.append(f"$c{i}: GitObjectID!")
             values[f"c{i}"] = env.commit
             fields.append(f"c{i}: object(oid: $c{i}) {{ oid }}")
     if more:
         fields.append("queue: mergeQueue { entries { totalCount } }")
+    if stacked is not None:
+        fields.append("defaultBranchRef { name }")
     query = "query(%s) { repository(owner: $owner, name: $name) { %s } }"
     repository = _repository(query % (", ".join(params), " ".join(fields)), repo, **values)
 
-    pulls: dict[int, dict[str, Any]] = {}
+    # Each environment's pull request by number, and every one found by its number.
+    mine: dict[int, int] = {}
+    found: dict[int, dict[str, Any]] = {}
     for i in range(len(envs)):
         nodes = (repository.get(f"p{i}") or {}).get("nodes") or []
-        if nodes and isinstance(nodes[0], dict):
-            pulls[i] = nodes[0]
-    numbered = {i: n for i, pr in pulls.items() if isinstance(n := pr.get("number"), int)}
-    if more and numbered:
+        if nodes and isinstance(nodes[0], dict) and isinstance(n := nodes[0].get("number"), int):
+            mine[i] = n
+            found[n] = nodes[0]
+    if stacked is not None:
+        main = _dig(repository, "defaultBranchRef", "name") or "main"
+        ups = [pr for i in range(len(envs)) for pr in _nodes(repository, f"u{i}")]
+        _gather(repo, found, ups, main, stacked)
+    if more and found:
         fields = [
-            f"q{i}: pullRequest(number: {n}) {{ {BRIEF}{MORE.replace('@number', str(n))} }}"
-            for i, n in numbered.items()
+            f"q{n}: pullRequest(number: {n}) {{ {BRIEF}{MORE.replace('@number', str(n))} }}"
+            for n in sorted(found)
         ]
         full = _repository(query % (", ".join(params[:2]), " ".join(fields)), repo)
-        for i in numbered:
-            if isinstance(found := full.get(f"q{i}"), dict):
-                pulls[i] = found
-                _rest_of_checks(repo, found)
+        for n in found:
+            if isinstance(pr := full.get(f"q{n}"), dict):
+                found[n] = pr
+                _rest_of_checks(repo, pr)
+    pulls = {n: PullRequest.from_json(pr, ignored, blocking, judged) for n, pr in found.items()}
+    stacks = _stacks(pulls, stacked) if stacked is not None else {}
 
     statuses = {}
     queue = _dig(repository, "queue", "entries", "totalCount")
     for i, env in enumerate(envs):
         pushed = repository[f"c{i}"] is not None if f"c{i}" in repository else None
+        stack, indents = stacks.get(mine[i], ((), ())) if i in mine else ((), ())
         statuses[env.id] = BranchStatus(
-            pr=PullRequest.from_json(pulls[i], ignored, blocking, judged) if i in pulls else None,
+            pr=pulls[mine[i]] if i in mine else None,
             pushed=pushed,
             queue=queue if isinstance(queue, int) else None,
+            stack=stack,
+            indents=indents,
         )
     return statuses
 
@@ -830,6 +1000,7 @@ def lookup(
     ignored: Mapping[str, int] | None = None,
     blocking: Collection[str] = (),
     judged: Judged | None = None,
+    stacked: Mapping[str, str] | None = None,
 ) -> dict[str, BranchStatus]:
     """Each environment's pull request and push status, keyed by environment ID.
 
@@ -838,7 +1009,9 @@ def lookup(
     in `ignored` aren't counted, until more is said in them. Only the checks its merge
     waits on are: the required ones, and any named in `blocking`. With `judged`, what
     programs have said only counts once it's been judged to want something of you, and
-    each pull request comes with what of theirs hasn't been judged yet.
+    each pull request comes with what of theirs hasn't been judged yet. With `stacked`,
+    each comes with the pull requests stacked with it: `stacked` is what's been seen
+    stacked on what before, each by its address, which keeps a merged one in its stack.
     """
     if not shutil.which("gh"):
         raise NoGh("gh isn't installed.")
@@ -848,11 +1021,26 @@ def lookup(
             by_repo.setdefault(repo, []).append(env)
     statuses: dict[str, BranchStatus] = {}
     with ThreadPoolExecutor() as pool:
-        ask = lambda repo: _ask(repo, by_repo[repo], more, ignored or {}, blocking, judged)  # noqa: E731
+        ask = lambda repo: _ask(  # noqa: E731
+            repo, by_repo[repo], more, ignored or {}, blocking, judged, stacked
+        )
         asked = pool.map(ask, by_repo)
         for found in asked:
             statuses.update(found)
     return statuses
+
+
+def links(statuses: Iterable[BranchStatus]) -> dict[str, str]:
+    """What each pull request in a stack among `statuses` is stacked on, by address: the one
+    whose branch it's to be merged into."""
+    found = {}
+    for status in statuses:
+        by_branch = {pull.branch: pull for pull in status.stack if pull.branch}
+        for pull in status.stack:
+            below = by_branch.get(pull.onto)
+            if below is not None and below.url and pull.url and below is not pull:
+                found[pull.url] = below.url
+    return found
 
 
 @dataclass(frozen=True, slots=True)

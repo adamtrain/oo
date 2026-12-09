@@ -317,6 +317,15 @@ def test_pull_requests_left_out_of_updates_are_kept_by_address(folder):
     }
 
 
+def test_what_each_pull_request_was_stacked_on_is_kept_by_address(folder):
+    assert store.load_stacked() == {}
+    url = "https://github.com/acme/widgets/pull/%d"
+    store.save_stacked({url % 3: url % 2, url % 2: url % 1})
+    assert store.load_stacked() == {url % 3: url % 2, url % 2: url % 1}
+    (folder / "stacked.json").write_text('{"pulls": {"a": 7}}')
+    assert store.load_stacked() == {}
+
+
 def test_what_shutting_down_stopped_is_kept_until_oo_starts_up_again(folder):
     assert store.load_asleep() is None
     cut = tmux.Kept("oo-2", "Self-review", None, "working", "abc-2", ("--model", "opus"))

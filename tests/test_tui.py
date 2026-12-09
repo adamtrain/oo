@@ -17,6 +17,7 @@ import textual.app
 import textual.pilot
 from conftest import raw_env
 from rich.console import Console
+from textual.coordinate import Coordinate
 from textual.pilot import Pilot
 from textual.widgets import (
     Button,
@@ -528,6 +529,13 @@ def rows(pilot: Pilot) -> list[list[str]]:
     return [[str(cell) for cell in table.get_row_at(i)] for i in range(table.row_count)]
 
 
+def cells(pilot: Pilot, row: int = 0) -> dict[str, str]:
+    """What a row of the list says, by the name of each column."""
+    table = fleet(pilot).query_one(EnvTable)
+    keys = [str(key.value) for key in table.columns]
+    return dict(zip(keys, (str(cell) for cell in table.get_row_at(row)), strict=True))
+
+
 def chosen(pilot: Pilot) -> str:
     """The ID of the environment under the cursor."""
     env = fleet(pilot).selected
@@ -552,14 +560,15 @@ def shown(widget: Static) -> str:
 def test_lists_environments_with_what_wants_a_look(world):
     async def scenario(pilot: Pilot) -> None:
         table = pilot.app.screen.query_one(EnvTable)
+        # What's about the environment, then what's about its pull request.
         assert [str(c.label) for c in table.columns.values()] == [
-            "", "Branch", "Status", "Active", "PR", "Changes", "Attention",
+            "", "Branch", "Status", "Active", "Changes", "Attention", "", "PR",
         ]  # fmt: skip
         assert rows(pilot) == [
-            ["", "sam/busy", "● running", "4m ago", "#7 open", "", ""],
-            ["▲", "sam/idle", "● running", "3h ago", "-", "", "idle 3h"],
-            ["▲", "sam/work", "○ stopped", "2d ago", "-", "1 uncommitted", "not pushed"],
-            ["▲", "sam/wrapped", "○ stopped", "9d ago", "#3 merged", "", "merged"],
+            ["", "sam/busy", "● running", "4m ago", "", "", "│", "#7 open"],
+            ["▲", "sam/idle", "● running", "3h ago", "", "idle 3h", "│", "-"],
+            ["▲", "sam/work", "○ stopped", "2d ago", "1 uncommitted", "not pushed", "│", "-"],
+            ["▲", "sam/wrapped", "○ stopped", "9d ago", "", "merged", "│", "#3 merged"],
         ]
         assert pilot.app.sub_title == "4 environments · 2 running · 3 to look at"
 
@@ -830,15 +839,14 @@ def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
     async def scenario(pilot: Pilot) -> None:
         table = fleet(pilot).query_one(EnvTable)
         assert [str(c.label) for c in table.columns.values()] == [
-            "", "Branch", "Status", "Active", "PR", "CI", "Review", "Changes", "Attention",
+            "", "Branch", "Status", "Active", "Changes", "Attention",
+            "", "PR", "CI", "Review", "Attention",
         ]  # fmt: skip
         busy, idle, work, wrapped = rows(pilot)
-        assert busy[4:7] == ["#7", "✕ 1", "in review · 2 open"]
-        assert busy[0] == "▲" and busy[-1] == "CI failing"
+        assert busy[7:] == ["#7", "✕ 1", "in review · 2 open", "CI failing"] and busy[0] == "▲"
         # Good news isn't something to act on, so it gets no flag of its own.
-        assert idle[4:7] == ["#8", "✓", "approved"]
-        assert idle[-1] == "idle 3h, ready to merge"
-        assert work[4:7] == ["-", "", ""] and wrapped[4:7] == ["#3 merged", "", ""]
+        assert idle[5:] == ["idle 3h", "│", "#8", "✓", "approved", "ready to merge"]
+        assert work[7:] == ["-", "", "", ""] and wrapped[7:] == ["#3 merged", "", "", ""]
 
     drive(scenario, size=(140, 40))
 
@@ -849,7 +857,7 @@ def test_a_narrow_pane_drops_the_columns_that_say_least_first(world):
     async def scenario(pilot: Pilot) -> None:
         table = fleet(pilot).query_one(EnvTable)
         assert [str(c.label) for c in table.columns.values()] == [
-            "", "Branch", "Status", "Active", "PR", "CI", "Changes",
+            "", "Branch", "Status", "Active", "Changes", "", "PR", "CI",
         ]  # fmt: skip
         assert rows(pilot)[0][0] == "▲"  # the flag still shows, and the detail says why
         assert "1 of 27 checks on #7 failed" in shown(fleet(pilot).query_one("#detail", Static))
@@ -975,7 +983,7 @@ def test_unresolved_threads_only_flag_a_pull_request_once_you_say_they_block(wor
     reviewed(world)
 
     async def scenario(pilot: Pilot) -> None:
-        assert rows(pilot)[0][-1] == "CI failing"
+        assert cells(pilot)["PR attention"] == "CI failing"
         await pilot.press("comma")
         await pilot.pause()
         settings = pilot.app.screen
@@ -985,7 +993,7 @@ def test_unresolved_threads_only_flag_a_pull_request_once_you_say_they_block(wor
         choice.value = attention.BLOCK
         settings.query_one("#save", Button).press()
         await pilot.pause()
-        assert rows(pilot)[0][-1] == "CI failing, 2 threads"
+        assert cells(pilot)["PR attention"] == "CI failing, 2 threads"
 
     drive(scenario, size=(140, 40))
 
@@ -999,9 +1007,9 @@ def test_comments_new_to_you_are_flagged_unless_threads_are_only_counted(world):
     )
 
     async def scenario(pilot: Pilot) -> None:
-        busy = rows(pilot)[0]
-        assert busy[0] == "▲" and busy[-1] == "3 new comments"
-        assert busy[6] == "in review · 2 open"
+        busy = cells(pilot)
+        assert busy["flag"] == "▲" and busy["PR attention"] == "3 new comments"
+        assert busy["Review"] == "in review · 2 open"
         await pilot.press("comma")
         await pilot.pause()
         settings = pilot.app.screen
@@ -1009,9 +1017,9 @@ def test_comments_new_to_you_are_flagged_unless_threads_are_only_counted(world):
         settings.query_one("#review-threads", Select).value = attention.COUNT
         settings.query_one("#save", Button).press()
         await pilot.pause()
-        busy = rows(pilot)[0]
-        assert busy[0] == "" and busy[-1] == ""
-        assert busy[6] == "in review · 2 open"
+        busy = cells(pilot)
+        assert busy["flag"] == "" and busy.get("PR attention", "") == ""
+        assert busy["Review"] == "in review · 2 open"
 
     drive(scenario, size=(140, 40))
 
@@ -1158,8 +1166,9 @@ def test_in_the_merge_queue_a_pull_request_shows_its_place_not_its_checks(world)
     world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
 
     async def scenario(pilot: Pilot) -> None:
-        busy = rows(pilot)[0]
-        assert busy[5:7] == ["queued 3", "queued"] and busy[0] == "" and busy[-1] == ""
+        busy = cells(pilot)
+        assert [busy["CI"], busy["Review"]] == ["queued 3", "queued"] and busy["flag"] == ""
+        assert busy["Attention"] == "" and "PR attention" not in busy
         # How long the queue is stays in the corner under the list, whatever the cursor is on.
         assert fleet(pilot).query_one("#detail", Static).border_title == ""
         waiting = BranchStatus(pr=queued, pushed=True, queue=22)
@@ -3014,7 +3023,7 @@ def test_sessions_left_running_are_found_and_only_connected_to_when_shown(world)
 
     async def scenario(pilot: Pilot) -> None:
         # The list knows about them before you've opened anything.
-        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "2 sessions", "the list to say so")
         screen = await open_details(pilot)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
         assert tab_names(screen) == ["Overview", "Self-review", "oo-5"]
@@ -3076,7 +3085,7 @@ def test_sessions_lost_when_their_environment_stopped_are_resumed_once_its_runni
     ]
 
     async def yesterday(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "1 working", "the list to say so")
         # What it has going is kept as it's heard, with nothing asked of you.
         assert left_behind(tmp_path) == {
             "1111-busy": (
@@ -3106,7 +3115,7 @@ def test_sessions_lost_when_their_environment_stopped_are_resumed_once_its_runni
         said = "✓ Brought back 2 sessions in sam/busy Fix was in the middle of a turn, "
         assert said + "and told to carry on" in logged(pilot)
         assert "! An earlier oo's didn't come back in sam/busy." in logged(pilot)
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "1 working", "the list to say so")
         # They have their tabs back, and are kept as of this start: not brought back twice.
         screen = await open_details(pilot)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
@@ -3165,7 +3174,7 @@ def test_a_sessions_hooks_say_what_its_doing_on_its_tab_and_in_the_list(world):
             return [notification.message for notification in pilot.app._notifications]
 
         # The list goes by what the hooks say, before you've opened anything.
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "1 working", "the list to say so")
         fleet = pilot.app.screen
         assert isinstance(fleet, FleetScreen)
         screen = await open_details(pilot)
@@ -3180,12 +3189,15 @@ def test_a_sessions_hooks_say_what_its_doing_on_its_tab_and_in_the_list(world):
         await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
         assert rows(pilot)[0][0] == "▲"
-        assert rows(pilot)[0][-2:] == ["1 waiting", "Claude needs you"]
+        assert [cells(pilot)[c] for c in ("Agents", "Attention")] == [
+            "1 waiting",
+            "Claude needs you",
+        ]
 
         # Back at its prompt, it's one more session, and nothing that wants a look.
         world.kept["1111-busy"] = kept("idle")
-        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
-        assert rows(pilot)[0][0] != "▲" and rows(pilot)[0][-1] == "" and len(told()) == 1
+        await until(pilot, lambda: cells(pilot).get("Agents") == "2 sessions", "the list to say so")
+        assert rows(pilot)[0][0] != "▲" and cells(pilot)["Attention"] == "" and len(told()) == 1
         assert tab_names(screen) == ["Overview", "Self-review", "Claude 2"]
         assert fleet is pilot.app.screen
 
@@ -3213,7 +3225,7 @@ def test_each_running_environment_has_one_watch_on_its_sessions_for_as_long_as_i
         await until(pilot, lambda: len(world.watches) == len(running) + 1, "another")
         assert world.watches[-1].env_id == "1111-busy"
         world.kept["1111-busy"] = [tmux.Kept("oo-1", "Claude 1", state="working")]
-        await until(pilot, lambda: rows(pilot)[0][-2] == "1 working", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "1 working", "the list to say so")
 
     drive(scenario)
     # Quitting hangs them all up.
@@ -3279,11 +3291,11 @@ def test_agents_carry_on_while_youre_elsewhere_and_the_list_says_so(world):
         assert tab_names(screen) == ["Overview", "» bugs"]
         await pilot.press("escape")
         await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "the list")
-        assert rows(pilot)[0][-2] == "1 working"
+        assert cells(pilot).get("Agents") == "1 working"
 
         world.sessions[0].go.set()
         await answered(pilot, pane)
-        assert rows(pilot)[0][-2] == "done"
+        assert cells(pilot).get("Agents") == "done"
         # It's the same screen to come back to, with everything as it was left.
         assert await open_details(pilot) is screen
         assert "Looked into: Fix it" in said_in(pane)
@@ -3630,7 +3642,8 @@ def test_the_pilots_wait_is_still_the_one_these_tests_shorten():
 
 def blue(pilot: Pilot, row: int = 0) -> bool:
     """Whether the pull request's number in a row of the list is blue."""
-    number = fleet(pilot).query_one(EnvTable).get_row_at(row)[4]
+    table = fleet(pilot).query_one(EnvTable)
+    number = table.get_row_at(row)[[str(key.value) for key in table.columns].index("PR")]
     color = number.get_style_at_offset(Console(), 0).color
     return color is not None and color.name == render.BLUE
 
@@ -3648,7 +3661,7 @@ def test_g_then_a_has_github_merge_a_pull_request_itself_and_its_number_goes_blu
         assert world.merging == [("PR_7", True)]
         assert "✓ GitHub will merge #7 on sam/busy itself once it can" in logged(pilot)
         # The number says so there and then, and goes on saying so once GitHub does.
-        assert blue(pilot) and rows(pilot)[0][4] == "#7 open"  # the colour is all that says so
+        assert blue(pilot) and cells(pilot)["PR"] == "#7 open"  # the colour is all that says so
         world.github["1111-busy"] = BranchStatus(pr=replace(waiting, automerge=True), pushed=True)
         await asked_again(pilot)
         assert blue(pilot)
@@ -3719,10 +3732,10 @@ def test_g_then_a_takes_a_pull_request_out_of_the_merge_queue_once_you_mean_it(w
         await settle(pilot)
         assert world.dequeued == ["PR_7"] and world.merging == []
         assert "✓ Took #7 on sam/busy out of the merge queue" in logged(pilot)
-        assert rows(pilot)[0][5] == ""  # it's no longer queued 3
+        assert cells(pilot).get("CI", "") == ""  # it's no longer queued 3
         # An answer GitHub was already putting together doesn't put it back.
         fleet(pilot)._github_answered(dict(world.github), time.monotonic() - 60)
-        assert rows(pilot)[0][5] == ""
+        assert cells(pilot).get("CI", "") == ""
         assert "out of the merge queue\n" not in logged(pilot).replace("✓ Took", "")
 
     drive(scenario)
@@ -3822,7 +3835,7 @@ def test_zippy_is_asked_after_github_for_the_place_and_how_long_the_line_is(worl
     monkeypatch.setattr(zippy, "ask", ask)
 
     async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][5] == "queued 3", "Zippy's answer")
+        await until(pilot, lambda: cells(pilot)["CI"] == "queued 3", "Zippy's answer")
         apps.append(pilot.app)
         await pilot.press("r")
         await until(pilot, lambda: asked and asked[-1][3], "Zippy to be asked again")
@@ -3882,7 +3895,7 @@ def test_the_settings_say_where_zippy_is_for_when_its_comment_doesnt(world, tmp_
         await pilot.press("r")
         await until(pilot, lambda: corner() == "mq length 40", "Zippy's answer")
         assert asked[-1] == "https://zippy.example.com"
-        assert rows(pilot)[0][5] == "✓"  # it isn't in the queue, so it's its checks as ever
+        assert cells(pilot)["CI"] == "✓"  # it isn't in the queue, so it's its checks as ever
 
     drive(scenario, size=(140, 40))
 
@@ -3998,7 +4011,7 @@ def test_shift_s_shuts_down_for_the_day_and_enter_starts_it_all_up_again(world, 
     ]
 
     async def scenario(pilot: Pilot) -> None:
-        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "2 sessions", "the list to say so")
         assert "S shut down" in keys(fleet(pilot))
         asked = await shutting_down(pilot)
         assert shown(asked.query_one("#question", Label)) == "Shut down for the day?"
@@ -4058,7 +4071,7 @@ def test_shift_s_shuts_down_for_the_day_and_enter_starts_it_all_up_again(world, 
         assert "✓ Started sam/busy 2 sessions back" in logged(pilot)
         assert "✓ Started up 2 environments started, 2 sessions back" in logged(pilot)
         # The list is kept up to date again, and finds them there.
-        await until(pilot, lambda: rows(pilot)[0][-2] == "2 sessions", "the list to say so")
+        await until(pilot, lambda: cells(pilot).get("Agents") == "2 sessions", "the list to say so")
         assert world.listed > asked_ona
         screen = await open_details(pilot)
         await until(pilot, lambda: len(screen.kept) == 2, "their tabs")
@@ -4545,3 +4558,155 @@ def test_c_clears_the_log_and_the_messages_and_what_was_sent_before_stays_out(wo
         assert not panel.query("#none-yet") and "From before." not in logged(pilot)
 
     drive(scenario)
+
+
+# Stacks of pull requests.
+
+STACK_URL = "https://github.com/acme/widgets/pull/%d"
+
+
+def stacked(world: World, *, idle: bool = False) -> tuple[PullRequest, PullRequest, PullRequest]:
+    """Put sam/busy on the middle of a stack of three, with the bottom one merged, and
+    sam/idle on the top of it too, if `idle`."""
+    passed = github.Checks("passing", passed=3)
+    bottom = PullRequest(5, "merged", STACK_URL % 5, title="Lay the ground", branch="sam/ground")
+    middle = PullRequest(
+        7, "approved", PR_URL, title="Build on it", branch="sam/busy", onto="sam/ground",
+        id="PR_7", mine=True, checks=passed,
+    )  # fmt: skip
+    top = PullRequest(
+        9, "open", STACK_URL % 9, title="Finish it", branch="sam/idle", onto="sam/busy",
+        id="PR_9", mine=True, checks=passed,
+    )  # fmt: skip
+    stack = (bottom, middle, top)
+    world.github["1111-busy"] = BranchStatus(pr=middle, pushed=True, stack=stack, indents=(0, 0, 0))
+    if idle:
+        world.github["2222-idle"] = BranchStatus(
+            pr=top, pushed=True, stack=stack, indents=(0, 0, 0)
+        )
+    return stack
+
+
+def test_an_environment_on_a_stack_has_a_row_for_each_of_its_pull_requests(world):
+    stacked(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        table = fleet(pilot).query_one(EnvTable)
+        at = [str(key.value) for key in table.columns].index("PR")
+        assert [row[1] for row in rows(pilot)] == [
+            "",
+            "sam/busy",
+            "",
+            "sam/idle",
+            "sam/work",
+            "sam/wrapped",
+        ]
+        # Bottom first, and the environment beside the one its branch is on.
+        assert [row[at] for row in rows(pilot)[:3]] == ["#5 merged", "#7 ◂", "#9"]
+        assert [row[2] for row in rows(pilot)[:3]] == ["", "● running", ""]
+        # The cursor starts on it, not the row above with only a pull request.
+        assert chosen(pilot) == "1111-busy" and table.cursor_row == 1
+        # It covers the environment's cells and its own pull request's, and the rest of
+        # the stack's more faintly.
+        on = table.cursor_coordinate
+        assert table._should_highlight(on, Coordinate(1, 1), "row")
+        assert table._should_highlight(on, Coordinate(1, at), "row")
+        assert not table._should_highlight(on, Coordinate(0, 1), "row")
+        assert not table._should_highlight(on, Coordinate(0, at), "row")
+        assert table.spans[0] == range(0, 3) and table.split is not None
+        # Moving goes from one environment to the next, past rows with none.
+        await pilot.press("down")
+        assert chosen(pilot) == "2222-idle" and table.cursor_row == 3
+        await pilot.press("up")
+        assert chosen(pilot) == "1111-busy" and table.cursor_row == 1
+        await pilot.press("up")
+        assert chosen(pilot) == "1111-busy"
+        # Under the list goes every one in the stack, its own in bold.
+        detail = fleet(pilot).query_one("#detail", Static)
+        said = shown(detail)
+        assert (
+            "#5 Lay the ground" in said and "#7 Build on it  ✓" in said and "#9 Finish it" in said
+        )
+        assert said.index("#5 Lay") < said.index("#7 Build") < said.index("#9 Finish")
+        line = next(line for line in detail.render().split("\n") if "Build on it" in line.plain)
+        assert any(
+            "bold" in str(span.style)
+            for span in line.spans
+            if "Build" in line.plain[span.start : span.end]
+        )
+
+    drive(scenario, size=(140, 40))
+
+
+def test_environments_on_one_stack_share_its_rows(world):
+    stacked(world, idle=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        table = fleet(pilot).query_one(EnvTable)
+        at = [str(key.value) for key in table.columns].index("PR")
+        assert [row[1] for row in rows(pilot)] == [
+            "",
+            "sam/busy",
+            "sam/idle",
+            "sam/work",
+            "sam/wrapped",
+        ]
+        assert [row[at] for row in rows(pilot)[:3]] == ["#5 merged", "#7 ◂", "#9 ◂"]
+        await pilot.press("down")
+        assert chosen(pilot) == "2222-idle"
+        # Its own cells and its own pull request's, with the rest of the stack fainter.
+        on = table.cursor_coordinate
+        assert table._should_highlight(on, Coordinate(2, at), "row")
+        assert not table._should_highlight(on, Coordinate(1, at), "row")
+        assert not table._should_highlight(on, Coordinate(1, 1), "row")
+        # A click on the row with no environment goes to the nearest one.
+        table.move_cursor(row=0)
+        await pilot.pause()
+        assert chosen(pilot) == "1111-busy" and table.cursor_row == 1
+
+    drive(scenario, size=(140, 40))
+
+
+def test_the_github_menu_aims_at_any_in_the_stack_or_the_whole_of_it(world):
+    stacked(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        menu = await on_github(pilot, "right")
+        assert menu.at == 2 and pilot.app.screen is menu  # from its own, #7, to #9
+        await pilot.press("o")
+        await settle(pilot)
+        assert world.opened == [STACK_URL % 9]
+        # O opens them all, bottom first.
+        await on_github(pilot, "O")
+        await settle(pilot)
+        assert world.opened[1:] == [STACK_URL % 5, PR_URL, STACK_URL % 9]
+        # Nothing in it merges until all of it that's open is approved: #9 isn't.
+        menu = await on_github(pilot, "a")
+        assert pilot.app.screen is menu and world.merging == []
+        assert menu.missing[GitHubScreen.MERGE] == "#9 isn't approved yet"
+        await pilot.press("A")
+        assert pilot.app.screen is menu
+        await pilot.press("escape")
+        await settle(pilot)
+        world.github["1111-busy"] = replace(
+            world.github["1111-busy"],
+            stack=(
+                *world.github["1111-busy"].stack[:2],
+                replace(world.github["1111-busy"].stack[2], state="approved"),
+            ),
+        )
+        await asked_again(pilot)
+        await on_github(pilot, "A")
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen)
+        assert asked.question == "Have GitHub merge all 2 in the stack on sam/busy?"
+        await pilot.press("y")
+        await until(pilot, lambda: len(world.merging) == 2, "GitHub to be asked")
+        await settle(pilot)
+        assert sorted(world.merging) == [("PR_7", True), ("PR_9", True)]
+        # One at a time is still there too, to turn off.
+        menu = await on_github(pilot, "1")
+        assert menu.at == 0 and menu.missing[GitHubScreen.MERGE] == "it's merged"
+        await pilot.press("escape")
+
+    drive(scenario, size=(140, 40))

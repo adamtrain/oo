@@ -87,7 +87,7 @@ def pull_request(status: BranchStatus | None) -> Text:
     pr = status.pr
     # Blue while GitHub is to merge it itself or it's in the merge queue, which only the
     # full-screen list asks about.
-    blue = BLUE if pr.merging else ""
+    blue = BLUE if pr.merging else PURPLE if pr.state == "merged" else ""
     number_style = f"{blue} link {pr.url}".strip() if pr.url else blue
     return Text.assemble(
         (f"#{pr.number}", number_style),

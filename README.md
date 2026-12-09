@@ -293,6 +293,8 @@ A place it can't be opened is greyed out, and says why: it has no pull request, 
 
 A `▲` marks an environment that wants something of you, and the Attention column says what.
 A pane too narrow for that column leaves it out, and the reason shows under the list instead.
+What's about the environment goes left of a `│`, and what's about its pull request goes to
+the right, with an Attention column of its own: a `▲` is for either.
 
 | | |
 | --- | --- |
@@ -377,8 +379,27 @@ finished, an approval, one gone stale, a request for changes, going into or comi
 the merge queue, GitHub no longer being set to merge it itself, and new comments or
 review threads. While a pull request is in the merge queue, GitHub is asked every 30 seconds.
 
-A narrow pane drops columns in this order, so that the list still fits: Agents, Attention,
-Review, Active, CI, Changes.
+A narrow pane drops columns in this order, so that the list still fits: Agents, the
+environment's Attention, the pull request's, Review, Active, CI, Changes.
+
+#### Stacks
+
+A pull request is in a stack when it's to be merged into another's branch, or another into
+its own. An environment on one has a row for each pull request in the stack, bottom first,
+with the environment's own on the row of the one its branch is on, marked `◂`. What's about
+the environment isn't repeated: the other rows have only their pull request. Environments
+on the same stack share its rows, each beside its own pull request. Where two pull
+requests are stacked on the same one, the newer comes straight after it, set in, and the
+older follows once that's done with.
+
+The cursor is still on one environment: up and down go from one to the next, past rows with
+none. It covers the environment and its own pull request, and the rest of the stack more
+faintly. Under the list goes every pull request in the stack, a line each, with the
+environment's own in bold.
+
+A merged pull request stays in its stack, in purple, until the whole stack has merged, even
+once GitHub has had the next one merge into main instead: oo keeps what it's seen stacked
+on what in `stacked.json`, until each is done with.
 
 ##### On GitHub
 
@@ -391,6 +412,14 @@ press its key. What can't be done as things stand is greyed out, and says why.
 | `m` | [Update its branch](#updating-a-branch) from its base, once checks have failed, to have them run again |
 | `u` | Leave it out when oo updates branches itself, or put it back |
 | `o` or `p` | Open it on GitHub, in your browser, as `o` then `p` does |
+
+For a pull request in a [stack](#stacks), the menu starts on the environment's own, and
+`←` and `→`, or `1` to `9`, aim it at another. The same keys in capitals act on the whole
+stack: `A` has GitHub merge every open one in it once it can, or stops it merging any of
+them, `M` updates the branches of those whose checks have failed, `U` leaves them all out
+of oo's updates or puts them back, and `O` opens them all. Nothing in a stack is set to
+merge until all of it that's open is approved, one at a time or all at once: `a` and `A`
+say which aren't yet. Turning it off is never held up.
 
 `a` is GitHub's own **Enable auto-merge**: the pull request merges once it's approved and
 everything required of it has passed, the way you last merged in that repository, or the

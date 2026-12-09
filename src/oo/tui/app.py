@@ -12,11 +12,14 @@ from datetime import UTC, datetime, timedelta
 from functools import partial
 from typing import Any, ClassVar
 
+from rich.style import Style
 from rich.text import Text
 from textual import on
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
+from textual.color import Color
 from textual.containers import Horizontal
+from textual.coordinate import Coordinate
 from textual.message import Message
 from textual.notifications import SeverityLevel
 from textual.screen import Screen
@@ -52,6 +55,7 @@ from .details import DetailsScreen
 from .help import HelpScreen
 from .library import BACKGROUND, COPY, DESKTOP, RUN, Chosen, LibraryScreen
 from .modals import (
+    Aim,
     ConfirmScreen,
     GitHubScreen,
     GroupScreen,
@@ -111,7 +115,13 @@ ON, OFF, OUT = "on", "off", "out"
 # in which it ticks the box again, if the queue unticks it for the new commit.
 RETICK_FOR = 5 * 60.0
 # The columns a narrow pane does without, in the order they go.
-SPARE = ("Agents", "Attention", "Review", "Active", "CI", "Changes")
+SPARE = ("Agents", "Attention", "PR attention", "Review", "Active", "CI", "Changes")
+# What the columns whose headings aren't their names are headed. The divider has what's
+# about an environment to its left, and what's about a pull request to its right.
+LABELS = {"flag": "", "divider": "", "PR attention": "Attention"}
+DIVIDER = "│"
+# What marks a pull request in a stack as the one an environment's branch is on.
+OWN = " ◂"
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
 BRANCH, LAST = "├─ ", "└─ "
 
@@ -122,9 +132,109 @@ def ssh_command(env: Env) -> list[str]:
 
 
 class EnvTable(DataTable):
-    """The list itself. Enter is its own key, so this is where the footer learns what it does."""
+    """The list itself. Enter is its own key, so this is where the footer learns what it does.
+
+    Environments on one stack of pull requests share rows: theirs down the left, a row
+    each, and the stack's pull requests down the right. The cursor is on one environment
+    all the same. It covers that environment's cells and its own pull request's, and the
+    rest of the stack's more faintly. It never stops on a row with no environment.
+    """
 
     BINDINGS: ClassVar[list[BindingType]] = [Binding("enter", "select_cursor", show=False)]
+
+    def __init__(self, *args: Any, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.split: int | None = None  # the divider's column, past which is a pull request's
+        self.owns: dict[int, int] = {}  # each environment's row in a stack, to its own's
+        self.spans: dict[int, range] = {}  # each row in a stack, to the stack's rows
+        self.lands: dict[int, int] = {}  # each row with no environment, to the one it stands for
+
+    def lay_out(
+        self,
+        split: int | None,
+        owns: dict[int, int],
+        spans: dict[int, range],
+        lands: dict[int, int],
+    ) -> None:
+        """Say how the rows go together, as `draw` has laid them out."""
+        if (split, owns, spans, lands) != (self.split, self.owns, self.spans, self.lands):
+            self.split, self.owns, self.spans, self.lands = split, owns, spans, lands
+            self._clear_caches()
+            self.refresh()
+
+    def _should_highlight(
+        self, cursor: Coordinate, target_cell: Coordinate, type_of_cursor: Any
+    ) -> bool:
+        own = self.owns.get(cursor.row)
+        if type_of_cursor != "row" or own is None or self.split is None:
+            return super()._should_highlight(cursor, target_cell, type_of_cursor)
+        row, column = target_cell
+        return row == (cursor.row if column <= self.split else own)
+
+    def _render_cell(
+        self,
+        row_index: int,
+        column_index: int,
+        base_style: Style,
+        width: int,
+        cursor: bool = False,
+        hover: bool = False,
+    ) -> Any:
+        rows = self.spans.get(self.cursor_row)
+        right = self.split is not None and column_index > self.split
+        if rows and right and not cursor and row_index in rows and self.cursor_row in self.owns:
+            base_style = base_style + self._faint()
+        return super()._render_cell(row_index, column_index, base_style, width, cursor, hover)
+
+    def _faint(self) -> Style:
+        """The cursor's colour, most of the way back to the table's."""
+        under = self.background_colors[1]
+        cursor = self.get_component_rich_style("datatable--cursor").bgcolor
+        if cursor is None:
+            return Style()
+        return Style(bgcolor=Color.from_rich_color(cursor).blend(under, 0.65).rich_color)
+
+    def watch_cursor_coordinate(
+        self, old_coordinate: Coordinate, new_coordinate: Coordinate
+    ) -> None:
+        to = self.lands.get(new_coordinate.row)
+        if to is not None and to < self.row_count and to not in self.lands:
+            self.cursor_coordinate = Coordinate(to, new_coordinate.column)
+            return
+        super().watch_cursor_coordinate(old_coordinate, new_coordinate)
+        if self.spans:
+            self.refresh()  # more rows than the two the cursor moved between
+
+    def _step(self, by: int) -> None:
+        row = self.cursor_row + by
+        while row in self.lands:
+            row += by
+        if 0 <= row < self.row_count:
+            self._set_hover_cursor(False)
+            self.cursor_coordinate = Coordinate(row, self.cursor_column)
+            if row in self.spans:
+                self.call_after_refresh(self._show_stack, row)
+
+    def _show_stack(self, row: int) -> None:
+        """Scroll the stack the environment on `row` is on into view, where there's room."""
+        if (rows := self.spans.get(row)) and rows[-1] < self.row_count:
+            whole = self._get_row_region(row).union(self._get_row_region(rows[-1]))
+            self.scroll_to_region(
+                whole, animate=False, spacing=self._get_fixed_offset(), force=True
+            )
+            self._scroll_cursor_into_view()
+
+    def action_cursor_up(self) -> None:
+        if self.lands and self.show_cursor and self.cursor_type == "row":
+            self._step(-1)
+        else:
+            super().action_cursor_up()
+
+    def action_cursor_down(self) -> None:
+        if self.lands and self.show_cursor and self.cursor_type == "row":
+            self._step(1)
+        else:
+            super().action_cursor_down()
 
 
 class Tended(Message):
@@ -210,6 +320,9 @@ class FleetScreen(Screen[None]):
         self._github_problem = ""
         self._headings: list[str] = []
         self._shown: list[str] = []  # the IDs in the table, top to bottom
+        # What each row stands for: an environment's ID, or a group's heading. A row of a
+        # stack with no environment stands for the one the cursor goes to from it.
+        self._stands: list[str] = []
         self._bk_warned: set[str] = set()
         # Everything oo has said it did, a line each, oldest first. L shows the lot.
         self.history: list[str | Said] = []
@@ -1073,13 +1186,14 @@ class FleetScreen(Screen[None]):
                 continue
             self.update_branch(env, auto=True)
 
-    def update_branch(self, env: Env, auto: bool = False) -> None:
+    def update_branch(self, env: Env, auto: bool = False, pull: PullRequest | None = None) -> None:
         """Bring `env`'s pull request up to date with its base, as GitHub's Update branch
         button does, which has its checks run again. Only once some have failed.
 
         `auto` is oo doing it of its own accord, which it says less about when it can't.
+        `pull` is another in its stack, to update instead.
         """
-        pull = self._pull(env)
+        pull = pull or self._pull(env)
         if pull is None or not pull.open:
             self.toast(f"{render.names([env])} has no open pull request.", "warning")
         elif pull.in_queue:
@@ -1203,17 +1317,19 @@ class FleetScreen(Screen[None]):
         """The key that asks what to do about `env`'s pull request, once it has one."""
         return ("g", "GitHub") if self._pull(env) else None
 
-    def _left_out(self, env: Env) -> bool:
-        """Whether `env`'s pull request is one oo would update itself, had you not said to
-        leave it out. That only means anything while those updates are on."""
-        pull = self._pull(env)
+    def _left_out(self, env: Env, pull: PullRequest | None = None) -> bool:
+        """Whether `env`'s pull request, or `pull` in its stack, is one oo would update
+        itself, had you not said to leave it out. That only means anything while those
+        updates are on."""
+        pull = self._pull(env) if pull is None else pull
         reached = self.settings.auto_update and pull is not None and pull.open and pull.mine
         return bool(reached and pull and self._address(env, pull) in self.manual)
 
-    def auto_update(self, env: Env) -> None:
-        """Leave `env`'s pull request out of the updates oo makes of its own accord, or put
-        it back. It's remembered until the pull request is merged or closed."""
-        pull = self._pull(env)
+    def auto_update(self, env: Env, pull: PullRequest | None = None) -> None:
+        """Leave `env`'s pull request, or `pull` in its stack, out of the updates oo makes of
+        its own accord, or put it back. It's remembered until the pull request is merged or
+        closed."""
+        pull = pull or self._pull(env)
         if not self.settings.auto_update:
             self.toast("oo isn't updating branches of its own accord: see the settings.", "warning")
         elif pull is None or not pull.open:
@@ -1238,11 +1354,66 @@ class FleetScreen(Screen[None]):
     # What's done about a pull request on GitHub, all from the one menu.
 
     def github_menu(self, env: Env) -> None:
-        """Ask what to do about `env`'s pull request on GitHub, and do it."""
+        """Ask what to do about `env`'s pull request on GitHub, or another in its stack, or
+        the whole stack, and do it."""
         pull = self._pull(env)
         if pull is None:
             self.toast(f"{render.names([env])} has no pull request.", "warning")
             return
+        menu = GitHubScreen
+        stack = self._stack(env)
+        ours = self._address(env, pull)
+        at = next((i for i, p in enumerate(stack) if self._address(env, p) == ours), 0)
+        aims = [Aim(f"#{p.number}", *self._aimed(env, p)) for p in stack]
+        whole = Aim("the stack", *self._whole(env, stack)) if len(stack) > 1 else None
+        things = {
+            menu.MERGE: self.auto_merge,
+            menu.UPDATE: self.update_branch,
+            menu.LEAVE: self.auto_update,
+            menu.OPEN: self.pull_request,
+        }
+        wholes = {
+            menu.MERGE: self.merge_stack,
+            menu.UPDATE: self.update_stack,
+            menu.LEAVE: self.leave_stack,
+            menu.OPEN: self.open_stack,
+        }
+
+        def chosen(answer: tuple[str, int | None] | None) -> None:
+            if answer is None:
+                return
+            thing, aimed = answer
+            if aimed is None:
+                wholes[thing](env)
+            else:
+                things[thing](env, pull=stack[aimed])
+
+        name = render.names([env])
+        what = f"GitHub: #{pull.number} on {name}"
+        if len(stack) > 1:
+            what = f"GitHub: the stack of {len(stack)} on {name}"
+        self.app.push_screen(GitHubScreen(what, aims=aims, at=at, whole=whole), chosen)
+
+    def _stack(self, env: Env) -> list[PullRequest]:
+        """`env`'s pull request and the rest of its stack, bottom first, or just its own."""
+        status = self._status(env)
+        if status is not None and status.stack:
+            return list(status.stack)
+        return [status.pr] if status is not None and status.pr is not None else []
+
+    def _unapproved(self, env: Env) -> str:
+        """Why nothing in `env`'s stack is to merge yet, if it isn't: which of it that's open
+        hasn't been approved. Nothing in a stack merges until all of it is."""
+        stack = self._stack(env)
+        waiting = [f"#{p.number}" for p in stack if p.open and p.state != "approved"]
+        if len(stack) < 2 or not waiting:
+            return ""
+        listed = waiting[0] if len(waiting) == 1 else f"{', '.join(waiting[:-1])} and {waiting[-1]}"
+        return f"{listed} {'isn' if len(waiting) == 1 else 'aren'}'t approved yet"
+
+    def _aimed(self, env: Env, pull: PullRequest) -> tuple[dict[str, str], dict[str, str]]:
+        """What each thing in the GitHub menu would do to `pull`, in `env`'s stack, where it
+        goes either way, and why any can't be done."""
         menu = GitHubScreen
         doing: dict[str, str] = {}
         missing: dict[str, str] = {}
@@ -1260,6 +1431,8 @@ class FleetScreen(Screen[None]):
                 doing[menu.MERGE] = stop if pull.ticked else f"{start} once it can"
             elif pull.automerge:
                 doing[menu.MERGE] = "Stop GitHub merging it once it can"
+            if not pull.asked and (held := self._unapproved(env)):
+                missing[menu.MERGE] = held
             if not pull.failing:
                 missing[menu.UPDATE] = "its checks haven't failed"
         if not self.settings.auto_update:
@@ -1268,25 +1441,128 @@ class FleetScreen(Screen[None]):
             missing[menu.LEAVE] = ended
         elif not pull.mine:
             missing[menu.LEAVE] = "it isn't yours"
-        elif self._left_out(env):
+        elif self._left_out(env, pull):
             doing[menu.LEAVE] = "Have oo update its branch again when its checks fail"
         if not pull.url:
             missing[menu.OPEN] = "it has no address yet"
-        things = {
-            menu.MERGE: self.auto_merge,
-            menu.UPDATE: self.update_branch,
-            menu.LEAVE: self.auto_update,
-            menu.OPEN: self.pull_request,
-        }
+        return doing, missing
 
-        def chosen(thing: str | None) -> None:
-            if thing:
-                things[thing](env)
+    def _whole(self, env: Env, stack: list[PullRequest]) -> tuple[dict[str, str], dict[str, str]]:
+        """What each thing in the GitHub menu would do to the whole of `env`'s stack, where it
+        goes either way, and why any can't be done."""
+        menu = GitHubScreen
+        doing: dict[str, str] = {}
+        missing: dict[str, str] = {}
+        open_ = [p for p in stack if p.open]
+        if not open_:
+            missing[menu.MERGE] = missing[menu.UPDATE] = missing[menu.LEAVE] = "it's all merged"
+        elif any(p.merging for p in open_):
+            doing[menu.MERGE] = "Stop merging any of them"
+        else:
+            doing[menu.MERGE] = f"Have GitHub merge all {len(open_)} once they can"
+            if held := self._unapproved(env):
+                missing[menu.MERGE] = held
+        if open_ and not any(p.failing for p in open_):
+            missing[menu.UPDATE] = "none have failed"
+        mine = [p for p in open_ if p.mine]
+        if not self.settings.auto_update:
+            missing[menu.LEAVE] = "that's off in the settings"
+        elif open_ and not mine:
+            missing[menu.LEAVE] = "none of them are yours"
+        elif mine and all(self._left_out(env, p) for p in mine):
+            doing[menu.LEAVE] = "Have oo update their branches again"
+        if not any(p.url for p in stack):
+            missing[menu.OPEN] = "they have no addresses yet"
+        return doing, missing
 
-        what = f"GitHub: #{pull.number} on {render.names([env])}"
-        self.app.push_screen(GitHubScreen(what, doing, missing), chosen)
+    def merge_stack(self, env: Env) -> None:
+        """Have GitHub merge every open pull request in `env`'s stack once it can, or stop it
+        merging any of them, taking them out of the merge queue too. It's turned on for none
+        of them until all of them are approved, and asks first either way."""
+        open_ = [p for p in self._stack(env) if p.open]
+        name = render.names([env])
+        if any(p.merging for p in open_):
+            # A box the queue has unticked itself is one it's finishing with.
+            finishing = lambda p: p.box and p.in_queue and not p.ticked  # noqa: E731
+            stopping = [p for p in open_ if p.merging and not finishing(p)]
+            queued = sum(p.in_queue for p in stopping)
+            caution = ""
+            if queued == 1:
+                caution = "One of them is in the merge queue, and loses its place there."
+            elif queued:
+                caution = f"{queued} of them are in the merge queue, and lose their places there."
+            asked = ConfirmScreen(f"Stop merging the stack on {name}?", caution, yes="Stop it")
 
-    def auto_merge(self, env: Env) -> None:
+            def stop(yes: bool | None) -> None:
+                for pull in stopping if yes else ():
+                    change = OUT if pull.queued is not None else OFF
+                    self.spawn(partial(self._merge, env, pull, change))
+
+            self.app.push_screen(asked, stop)
+            return
+        if held := self._unapproved(env):
+            self.toast(f"Nothing in the stack merges until it's all approved: {held}.", "warning")
+            return
+        if not open_:
+            self.toast(f"The stack on {name} is all merged.", "warning")
+            return
+        asked = ConfirmScreen(
+            f"Have GitHub merge all {len(open_)} in the stack on {name}?",
+            note="They're all approved, so any that are passing may go in the merge queue now.",
+            yes="Merge them",
+        )
+
+        def start(yes: bool | None) -> None:
+            for pull in open_ if yes else ():
+                if not pull.asked:
+                    self.spawn(partial(self._merge, env, pull, ON))
+
+        self.app.push_screen(asked, start)
+
+    def update_stack(self, env: Env) -> None:
+        """Update the branch of each pull request in `env`'s stack whose checks have failed."""
+        failing = [p for p in self._stack(env) if p.failing]
+        if not failing:
+            self.toast("None of the stack's checks have failed.", "warning")
+        for pull in failing:
+            self.update_branch(env, pull=pull)
+
+    def leave_stack(self, env: Env) -> None:
+        """Leave every pull request of yours in `env`'s stack out of the updates oo makes of
+        its own accord, or put them all back if they're all left out already."""
+        mine = [p for p in self._stack(env) if p.open and p.mine]
+        if not self.settings.auto_update:
+            self.toast("oo isn't updating branches of its own accord: see the settings.", "warning")
+            return
+        if not mine:
+            self.toast("None of the stack is yours, so oo leaves its branches alone as they are.")
+            return
+        keys = {self._address(env, p) for p in mine}
+        back = keys <= self.manual
+        self.manual = self.manual - keys if back else self.manual | keys
+        store.save_manual(self.manual)
+        where = f"{len(mine)} in the stack on {render.names([env])}"
+        if back:
+            said = f"Updating the branches of {where} again when their checks fail"
+            for key in keys:
+                self._tries.pop(key, None)
+        else:
+            said = f"No longer updating the branches of {where} when their checks fail"
+        self.log_line(render.success_line(said))
+        self.toast(f"{said}.", title="Pull request")
+        self._keep_up()
+        self.draw()
+
+    def open_stack(self, env: Env) -> None:
+        """Open every pull request in `env`'s stack on GitHub, bottom first."""
+        stack = [p for p in self._stack(env) if p.url]
+        for pull in stack:
+            self.app.open_url(pull.url)
+        if stack:
+            numbers = ", ".join(f"#{p.number}" for p in stack)
+            self.log_line(render.success_line(f"Opened pull requests {numbers}"))
+
+    def auto_merge(self, env: Env, pull: PullRequest | None = None) -> None:
         """Have GitHub merge `env`'s pull request itself once it can, as its Enable auto-merge
         button does, or stop it doing that. One in the merge queue is taken out of it.
 
@@ -1298,11 +1574,15 @@ class FleetScreen(Screen[None]):
         queue that isn't GitHub's says what's in it only in its comment, so where that
         can't be read, one that's ready with its box ticked is taken to be.
         """
-        pull, status = self._pull(env), self._status(env)
+        pull, status = pull or self._pull(env), self._status(env)
         if pull is None or not pull.open:
             self.toast(f"{render.names([env])} has no open pull request.", "warning")
             return
         where = f"#{pull.number} on {render.names([env])}"
+        held = self._unapproved(env)
+        if held and not pull.asked and not pull.in_queue:
+            self.toast(f"Nothing in the stack merges until it's all approved: {held}.", "warning")
+            return
         if pull.queued is not None:
             place = pr.queued(pull.queued, pull.queue).removeprefix("queued ")
             change = OUT
@@ -1343,7 +1623,7 @@ class FleetScreen(Screen[None]):
             self.spawn(partial(self._merge, env, pull, OFF if pull.asked else ON))
             return
 
-        def answered(yes: bool | None) -> None:
+        def answered(yes: bool | None, pull: PullRequest = pull) -> None:
             if yes:
                 self.spawn(partial(self._merge, env, pull, change))
 
@@ -1456,7 +1736,9 @@ class FleetScreen(Screen[None]):
 
             stack = tuple(mended(pull) for pull in status.stack)
             # Its own is the one in the stack, so the two stay the same.
-            own = next((p for p, q in zip(stack, status.stack) if q is status.pr), None)
+            own = next(
+                (p for p, q in zip(stack, status.stack, strict=True) if q is status.pr), None
+            )
             pr = own or (mended(status.pr) if status.pr else None)
             if pr is not status.pr or stack != status.stack:
                 fixed[env_id] = replace(status, pr=pr, stack=stack)
@@ -1532,7 +1814,7 @@ class FleetScreen(Screen[None]):
     def _under_cursor(self) -> str:
         """What the row the cursor is on stands for: an environment's ID, or a group's heading."""
         row = self.query_one(EnvTable).cursor_row
-        return self._shown[row] if 0 <= row < len(self._shown) else ""
+        return self._stands[row] if 0 <= row < len(self._stands) else ""
 
     @property
     def selected(self) -> Env | None:
@@ -1555,58 +1837,117 @@ class FleetScreen(Screen[None]):
         now = datetime.now(UTC)
         sections = self.groups.sections(self.envs)
         envs = [env for _, members in sections for env in members]
-        flagged = {e.id: self.wants(e, self._status(e), now) for e in envs}
         headings, cells = render.env_cells(envs, branch_prefix(), github=self.github)
         at = headings.index("Branch")
         for env, row in zip(envs, cells, strict=True):
             if env.branch == "main" and env.created and now - env.created < NEW_FOR:
                 row[at] = Text.assemble(row[at], (NEW, render.FAINT))
-        headings, cells = self._with_reviews(envs, headings, cells)
+        # What's about a pull request goes to the right of what's about the environment.
+        pulled = "PR" in headings
+        if pulled:
+            gone = headings.index("PR")
+            headings = [h for h in headings if h != "PR"]
+            cells = [[cell for i, cell in enumerate(row) if i != gone] for row in cells]
         if "Changes" in headings:
             at = headings.index("Changes")
             cells = [[*row[:at], Text(row[at].plain), *row[at + 1 :]] for row in cells]
         # What Claude Code is up to gets a column of its own, once it's up to anything anywhere.
         agents = {env.id: self._agents(env) for env in envs}
         going = any(cell.plain for cell in agents.values())
-        headings = ["flag", *headings, *(["Agents"] if going else []), "Attention"]
-        by_id = {
-            env.id: [
-                Text(FLAG if self._wants_you(env, flagged[env.id]) else "", style=render.AMBER),
-                *row,
-                *([agents[env.id]] if going else []),
-                self._attention(env, flagged[env.id]),
-            ]
+        own = {env.id: attention.instance(env, self._status(env), now) for env in envs}
+        lefts = {
+            env.id: [*row, *([agents[env.id]] if going else []), self._attention(env, own[env.id])]
             for env, row in zip(envs, cells, strict=True)
         }
+        left = ["flag", *headings, *(["Agents"] if going else []), "Attention"]
+        laid = [(name, members, self._blocks(members)) for name, members in sections]
+        pulls = [
+            (block[0][0], pull) for _, _, blocks in laid for block in blocks for pull in block[1]
+        ]
+        needs = {
+            self._address(env, pull): attention.review(pull, self.settings.threads)
+            for env, pull in pulls
+            if pull
+        }
+        reviewed = any(pull and (pull.checks or pull.reviews) for _, pull in pulls)
+        right = [
+            "PR",
+            *(["CI", "Review"] if reviewed else []),
+            *(["PR attention"] if any(needs.values()) else []),
+        ]
+        headings = [*left, *(["divider", *right] if pulled else [])]
         # With groups, each gets a heading of its own, and so does what's in none.
         keys: list[str] = []
+        stands: list[str] = []
         rows: list[list[Text]] = []
-        for name, members in sections:
+        owns: dict[int, int] = {}
+        spans: dict[int, range] = {}
+        lands: dict[int, int] = {}
+        flagged = 0
+        for name, members, blocks in laid:
             if self.groups.names:
-                keys.append(f"{GROUP}{name or ''}")
+                keys.append(key := f"{GROUP}{name or ''}")
+                stands.append(key)
                 heading = Text.assemble(
                     (name or "No group", f"bold {render.ACCENT}" if name else render.FAINT),
                     (f"  {len(members)}", render.FAINT),
                 )
                 rows.append([Text(""), heading, *(Text("") for _ in headings[2:])])
-            for i, env in enumerate(members):
-                keys.append(env.id)
-                row = by_id[env.id]
-                if self.groups.names:
-                    # A line from each environment back up to its group's heading.
-                    # Only the line is dim: the name keeps the look it has anywhere else.
-                    line = LAST if i == len(members) - 1 else BRANCH
-                    row = [row[0], Text.assemble((line, render.FAINT), row[1]), *row[2:]]
-                rows.append(row)
+            left_to_go = len(members)
+            for block_envs, block_pulls, indents in blocks:
+                seats, theirs = self._seats(block_envs, block_pulls)
+                height = max(len(block_pulls), max(seats) + 1)
+                first = len(rows)
+                worked = set(theirs.values())
+                for r in range(height):
+                    env = seats.get(r)
+                    pull = block_pulls[r] if r < len(block_pulls) else None
+                    row = lefts[env.id] if env else [Text("") for _ in left[1:]]
+                    if self.groups.names:
+                        # A line from each environment back up to its group's heading.
+                        # Only the line is dim: the name keeps the look it has anywhere else.
+                        left_to_go -= env is not None
+                        on_it = LAST if not left_to_go else BRANCH
+                        line = on_it if env else ("│  " if left_to_go else "   ")
+                        row = [Text.assemble((line, render.FAINT), row[0]), *row[1:]]
+                    if pulled:
+                        cells_right = [Text("") for _ in right]
+                        if r < len(block_pulls):
+                            indent = indents[r] if r < len(indents) else 0
+                            fork = indent and (r == 0 or indents[r - 1] < indent)
+                            set_in = ("  " * (indent - 1) + ("└ " if fork else "  ")) * bool(indent)
+                            mark = OWN if height > 1 and r in worked else ""
+                            env_for = env or block_envs[0]
+                            cells_right = self._pull_cells(env_for, pull, right, set_in, mark)
+                        row = [*row, Text(DIVIDER, style=render.FAINT), *cells_right]
+                    troubled = pull is not None and any(
+                        not flag.good for flag in needs.get(self._address(block_envs[0], pull), [])
+                    )
+                    wants = bool(env and self._wants_you(env, own[env.id])) or troubled
+                    flagged += wants
+                    rows.append([Text(FLAG if wants else "", style=render.AMBER), *row])
+                    if env:
+                        keys.append(env.id)
+                        stands.append(env.id)
+                    else:
+                        # It stands for the nearest environment in its stack.
+                        near = min(seats, key=lambda seat, r=r: (abs(seat - r), seat))
+                        keys.append(f"{block_envs[0].id}:{r}")
+                        stands.append(seats[near].id)
+                        lands[first + r] = first + near
+                    if height > 1:
+                        spans[first + r] = range(first, first + height)
+                if height > 1:
+                    owns.update({first + seat: first + row for seat, row in theirs.items()})
         # Each column is as wide as its widest cell, with a space either side. In a pane too
         # narrow for them all, the ones that say least go first: the flag still shows, and
         # what's under the list explains it.
         for extra in SPARE:
-            needs = [
-                max(len(heading) * (heading != "flag"), *(row[i].cell_len for row in rows), 1) + 2
+            needs_width = [
+                max(len(LABELS.get(heading, heading)), *(row[i].cell_len for row in rows), 1) + 2
                 for i, heading in enumerate(headings)
             ]
-            if sum(needs) <= self.size.width:
+            if sum(needs_width) <= self.size.width:
                 break
             if extra in headings:
                 gone = headings.index(extra)
@@ -1619,8 +1960,10 @@ class FleetScreen(Screen[None]):
         if headings != self._headings:
             table.clear(columns=True)
             for heading in headings:
-                table.add_column("" if heading == "flag" else heading, key=heading)
+                table.add_column(LABELS.get(heading, heading), key=heading)
             self._headings, self._shown = headings, []
+        split = headings.index("divider") if "divider" in headings else None
+        self._stands = stands
         if keys == self._shown:
             for key, row in zip(keys, rows, strict=True):
                 for heading, cell in zip(headings, row, strict=True):
@@ -1637,38 +1980,85 @@ class FleetScreen(Screen[None]):
             elif chosen and keys:
                 # What the cursor was on has gone. It stays where it was, not back at the top.
                 table.move_cursor(row=min(was_at, len(keys) - 1))
-        self._title(sum(1 for env in envs if self._wants_you(env, flagged[env.id])))
+        table.lay_out(split, owns, spans, lands)
+        if table.cursor_row in lands:
+            table.move_cursor(row=lands[table.cursor_row])  # onto an environment, always
+        self._title(flagged)
         self.describe()
 
-    def _with_reviews(
-        self, envs: list[Env], headings: list[str], cells: list[list[Text]]
-    ) -> tuple[list[str], list[list[Text]]]:
-        """Give the list a CI and a Review column beside PR, once GitHub has said how they stand.
-
-        A branch with no pull request gets a dash under PR, so that the column never reads
-        as something still on its way.
-        """
-        if "PR" not in headings:
-            return headings, cells
-        at = headings.index("PR")
-        pulls = [status.pr if (status := self._status(env)) else None for env in envs]
-        cells = [
-            row if pull else [*row[:at], Text(NO_PR, style=render.FAINT), *row[at + 1 :]]
-            for pull, row in zip(pulls, cells, strict=True)
-        ]
-        if not any(p and (p.checks or p.reviews) for p in pulls):
-            return headings, cells
-        headings = [*headings[: at + 1], "CI", "Review", *headings[at + 1 :]]
-        rows = []
-        for env, pull, row in zip(envs, pulls, cells, strict=True):
-            if pull is None:
-                rows.append([*row[: at + 1], Text(""), Text(""), *row[at + 1 :]])
+    def _blocks(
+        self, members: list[Env]
+    ) -> list[tuple[list[Env], list[PullRequest | None], tuple[int, ...]]]:
+        """`members` as they go in the list: each on its own beside its pull request, or
+        those on one stack together, beside the whole of it, each in the order of where
+        its branch is in the stack. Each comes with how far each pull request is set in."""
+        blocks: list[tuple[list[Env], list[PullRequest | None], tuple[int, ...]]] = []
+        at: dict[tuple[str, ...], int] = {}
+        for env in members:
+            status = self._status(env)
+            if status is None or not status.stack:
+                blocks.append(([env], [status.pr if status else None], ()))
                 continue
+            key = tuple(self._address(env, pull) for pull in status.stack)
+            if key in at:
+                blocks[at[key]][0].append(env)
+            else:
+                at[key] = len(blocks)
+                blocks.append(([env], list(status.stack), status.indents))
+        for block_envs, block_pulls, _ in blocks:
+            if len(block_pulls) > 1:
+                where = {self._address(block_envs[0], p): i for i, p in enumerate(block_pulls) if p}
+
+                def place(env: Env, where: dict[str, int] = where) -> int:
+                    pull = self._pull(env)
+                    return where.get(self._address(env, pull), 0) if pull else 0
+
+                block_envs.sort(key=place)
+        return blocks
+
+    def _seats(
+        self, block_envs: list[Env], block_pulls: list[PullRequest | None]
+    ) -> tuple[dict[int, Env], dict[int, int]]:
+        """Which of a stack's rows each of `block_envs` goes on: its own pull request's,
+        where that's free, or else the next one that is. Then the row of each one's own
+        pull request, by the row it's on."""
+        where = {self._address(block_envs[0], p): i for i, p in enumerate(block_pulls) if p}
+        seats: dict[int, Env] = {}
+        theirs: dict[int, int] = {}
+        for env in block_envs:
+            pull = self._pull(env)
+            mine = where.get(self._address(env, pull)) if pull else None
+            seat = mine if mine is not None else 0
+            while seat in seats:
+                seat += 1
+            seats[seat] = env
+            theirs[seat] = mine if mine is not None else seat
+        return seats, theirs
+
+    def _pull_cells(
+        self, env: Env, pull: PullRequest | None, right: list[str], set_in: str, mark: str
+    ) -> list[Text]:
+        """What the list says of `pull`, one of `env`'s stack, under the headings in `right`.
+        `set_in` goes before it, for one past a fork, and `mark` after, for one an
+        environment's branch is on. No pull request at all gets a dash under PR, so that
+        the column never reads as something still on its way."""
+        if pull is None:
+            return [Text(NO_PR, style=render.FAINT), *(Text("") for _ in right[1:])]
+        reviewed = "CI" in right
+        number = pr.number(pull) if reviewed else render.pull_request(BranchStatus(pr=pull))
+        cells = [Text.assemble((set_in, render.FAINT), number, (mark, render.FAINT))]
+        if reviewed:
             blocking = self.settings.threads_block
-            checks = pr.checks(pull, manual=self._left_out(env))
-            shown = [pr.number(pull), checks, pr.reviews(pull, blocking)]
-            rows.append([*row[:at], *shown, *row[at + 1 :]])
-        return headings, rows
+            cells += [pr.checks(pull, manual=self._left_out(env, pull)), pr.reviews(pull, blocking)]
+        if "PR attention" in right:
+            flags = attention.review(pull, self.settings.threads)
+            cells.append(
+                Text(", ").join(
+                    Text(flag.short, style=render.GREEN if flag.good else render.AMBER)
+                    for flag in flags
+                )
+            )
+        return cells
 
     def wants(
         self, env: Env, status: BranchStatus | None, now: datetime | None = None
@@ -1777,25 +2167,41 @@ class FleetScreen(Screen[None]):
             listed = ", ".join(env.changes[:4]) + (f" and {more} more" if more > 0 else "")
             lines.append(Text(f"Uncommitted: {listed}", style=render.FAINT))
         pull = status.pr if status else None
-        if pull is not None and pull.title:
-            look = render.BLUE if pull.merging else render.FAINT
-            number = (f"#{pull.number}", links.to(pull.url, look) if pull.url else "")
-            lines.append(Text.assemble(number, " ", pull.title))
-            # In the merge queue its place there is all there is to say of it.
-            reviews = pr.reviews(pull, self.settings.threads_block)
-            reviews = Text("") if pull.open and pull.in_queue else reviews
-            stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
-            if self._left_out(env):
-                stands.append(
-                    Text("oo won't update its branch when checks fail", style=render.FAINT)
-                )
-            if stands:
+        if status is not None and status.stack:
+            # Each in the stack gets a line, bottom first, with the one its branch is on in bold.
+            ours = self._address(env, pull) if pull else ""
+            for each, indent in zip(status.stack, status.indents, strict=True):
+                mine = self._address(env, each) == ours
+                stands = self._stands_of(env, each) if each.open else []
+                title = Text(each.title, style="bold" if mine else "")
+                said = Text.assemble("  " * indent, self._numbered(each, mine), " ", title)
+                lines.append(Text("  ").join([said, *stands]))
+        elif pull is not None and pull.title:
+            lines.append(Text.assemble(self._numbered(pull), " ", pull.title))
+            if stands := self._stands_of(env, pull):
                 lines.append(Text("  ").join(stands))
         if env.ticket:
             url = self.ticket_url(env)
             ticket = links.to(url, render.FAINT) if url else render.FAINT
             lines.append(Text.assemble(("Ticket ", render.FAINT), (env.ticket, ticket)))
         detail.update(Text("\n").join(lines))
+
+    @staticmethod
+    def _numbered(pull: PullRequest, bold: bool = False) -> Text:
+        """A pull request's number as it starts its line under the list, linked."""
+        look = render.BLUE if pull.merging else render.PURPLE if pull.state == "merged" else ""
+        look = f"{look or render.FAINT}{' bold' if bold else ''}"
+        return Text(f"#{pull.number}", style=links.to(pull.url, look) if pull.url else look)
+
+    def _stands_of(self, env: Env, pull: PullRequest) -> list[Text]:
+        """How `pull`'s checks and reviews stand, for under the list. In the merge queue its
+        place there is all there is to say of it."""
+        reviews = pr.reviews(pull, self.settings.threads_block)
+        reviews = Text("") if pull.open and pull.in_queue else reviews
+        stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
+        if self._left_out(env, pull):
+            stands.append(Text("oo won't update its branch when checks fail", style=render.FAINT))
+        return stands
 
     def _queues(self) -> str:
         """How long the merge queue is, like `mq length 37`, whatever the cursor is on.
@@ -1955,11 +2361,12 @@ class FleetScreen(Screen[None]):
         editor = os.environ.get("OO_EDITOR") or None
         self.job(partial(ops.open_editor, env, editor, self.say))
 
-    def pull_request(self, env: Env) -> None:
-        status = self._status(env)
-        if status and status.pr and status.pr.url:
-            self.app.open_url(status.pr.url)
-            self.log_line(render.success_line(f"Opened pull request #{status.pr.number}"))
+    def pull_request(self, env: Env, pull: PullRequest | None = None) -> None:
+        """Open `env`'s pull request on GitHub, or `pull` in its stack."""
+        pull = pull or self._pull(env)
+        if pull and pull.url:
+            self.app.open_url(pull.url)
+            self.log_line(render.success_line(f"Opened pull request #{pull.number}"))
         else:
             self.toast(f"{render.names([env])} has no pull request.", "warning")
 
@@ -2415,7 +2822,7 @@ class OoApp(App[None]):
     #envs { height: 2fr; }
     #mail { height: 1fr; }
     #detail {
-        height: auto; max-height: 8; padding: 0 1; border-top: solid $panel;
+        height: auto; max-height: 12; padding: 0 1; border-top: solid $panel;
         border-title-align: right; border-title-color: $text-muted;
     }
     #hints { height: 1; padding: 0 1; }
