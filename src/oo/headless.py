@@ -27,6 +27,11 @@ from . import ssh
 # Extra arguments for `claude` in the environment, e.g. `--permission-mode acceptEdits`.
 ARGS_VAR = "OO_CLAUDE_ARGS"
 NOT_INSTALLED = "Claude Code isn't installed there."
+# How every `claude` oo runs decides what it may do without asking you: Claude Code's auto
+# mode, which lets through what's safe and asks about the rest. It goes before every other
+# argument, so that a mode in $OO_CLAUDE_ARGS, your settings or a prompt's own arguments is
+# the one that counts.
+MODE = ("--permission-mode", "auto")
 # The tool Claude asks you things with. Its questions come to oo the way requests to use any
 # other tool do, and the answers go back inside what the tool was asked.
 QUESTIONS = "AskUserQuestion"
@@ -70,7 +75,7 @@ def command(checkout: str = "", *, resume: str = "", extra: list[str] | None = N
     claude = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json"]
     # --verbose is what makes it say each thing as it happens. The last sends anything that
     # needs your say-so to whatever is on its stdin and stdout, which is oo.
-    claude += ["--verbose", "--permission-prompt-tool", "stdio"]
+    claude += ["--verbose", "--permission-prompt-tool", "stdio", *MODE]
     if resume:
         claude += ["--resume", resume]
     claude += extra_args() if extra is None else extra

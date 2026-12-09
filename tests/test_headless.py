@@ -18,7 +18,7 @@ def line(**data) -> str:
 # What every turn runs: Claude Code talking JSON both ways, with oo to ask for say-so.
 CLAUDE = (
     "claude -p --input-format stream-json --output-format stream-json --verbose "
-    "--permission-prompt-tool stdio"
+    "--permission-prompt-tool stdio --permission-mode auto"
 )
 
 INIT = line(type="system", subtype="init", session_id="s-1", model="claude-fable-5-2")

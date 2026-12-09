@@ -75,6 +75,31 @@ HOOKS = (
 )
 # Seconds a hook gets to tell tmux, so that one that hangs can't hold Claude Code up.
 HOOK_TIMEOUT = 5
+# Where a session's messages from other sessions are kept, under home in its environment,
+# in a folder of its name: `new` for the ones its hooks have yet to hand its Claude, and
+# `seen` for the ones it's had.
+MAIL = ".oo/mail"
+# Set on a session whose hooks hand it its mail, so that whoever writes to it knows a
+# message left for it in the middle of a turn will reach it.
+MAILED = "@oo_mail"
+# The hooks that hand a session its mail, and how each says it to Claude Code: after a
+# tool, as something more for Claude to read, and at the end of a turn, as a reason not to
+# end it yet. Between them a session at work has a message within a step or two.
+MAIL_HOOKS = (
+    ("PostToolUse", '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:$m}}'),
+    ("Stop", '{decision:"block",reason:$m}'),
+)
+# The commands of oo's own that a session oo starts may run without Claude Code judging each
+# one first: the ones that look, and the ones that pass messages. A message from another
+# session asks for an answer, and Claude Code otherwise takes sending one for something
+# nobody asked of it, and refuses. Creating, starting, stopping and deleting environments
+# and sessions are still judged like anything else.
+MAY = ("guide", "me", "ls", "sessions", "said", "inbox", "send")
+# What a message for a session came to: typed at its prompt, as it was back at it; left
+# for its hooks to hand it, as it was in the middle of a turn; not left, as it's in the
+# middle of one and has no such hooks; or not left, as it has no hooks to say what it's
+# doing at all.
+TYPED_IN, QUEUED, BUSY = "typed", "queued", "busy"
 # What finds a conversation's ID in what Claude Code hands a hook, and in the file it keeps on
 # each of its running processes. Either way it's JSON, and the ID has nothing in it to escape.
 ID_IN_HOOK = r's/.*"session_id"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p'
@@ -198,9 +223,28 @@ def _keep(name: str, option: str, value: str) -> str:
     return _tmux(f"set -t {_pane(name)} {option} {value}") + " >/dev/null 2>&1"
 
 
+def _mail(name: str, says: str) -> str:
+    """The shell of a hook that hands the session `name` whatever mail is waiting for it,
+    as the JSON `says`, in jq's words, with the mail as $m. No mail is nothing said.
+
+    Each message is whole by the time it's in `new`, and is moved to `seen` as it's read,
+    so none is handed over twice. Without jq, it's said the way a hook says anything: on
+    stderr, with an exit code of 2.
+    """
+    box = f'"$HOME/{MAIL}/{name}"'
+    return (
+        f'd={box}; set -- "$d"/new/*.msg; [ -e "$1" ] || exit 0; mkdir -p "$d/seen"; '
+        'm=$(for f in "$@"; do cat "$f"; printf \'\\n\\n\'; done); '
+        'mv "$@" "$d/seen/"; '
+        f'if command -v jq >/dev/null; then jq -n --arg m "$m" {shlex.quote(says)}; '
+        'else printf %s "$m" >&2; exit 2; fi'
+    )
+
+
 def hooks(name: str) -> str:
     """The settings that have Claude Code keep tmux told of the state of the session `name`,
-    and of which conversation is in it.
+    and of which conversation is in it, hand it its mail, and let it look and pass messages
+    with oo without asking.
 
     They go to `claude` on its command line, so they add to whatever hooks the environment
     has of its own, and nothing in the environment is changed.
@@ -218,7 +262,13 @@ def hooks(name: str) -> str:
     found["SessionStart"].append(
         {"hooks": [{"type": "command", "command": noted, "timeout": HOOK_TIMEOUT}]}
     )
-    return json.dumps({"hooks": found}, separators=(",", ":"))
+    for event, says in MAIL_HOOKS:
+        found[event].append(
+            {"hooks": [{"type": "command", "command": _mail(name, says), "timeout": HOOK_TIMEOUT}]}
+        )
+    allowed = [f"Bash(oo {command}:*)" for command in MAY]
+    settings = {"hooks": found, "permissions": {"allow": allowed}}
+    return json.dumps(settings, separators=(",", ":"))
 
 
 def _runs(name: str, prompt: str = "", args: Iterable[str] = (), resume: str = "") -> str:
@@ -230,8 +280,10 @@ def _runs(name: str, prompt: str = "", args: Iterable[str] = (), resume: str = "
     args = list(args)
     again = ["--resume", resume] if resume else []
     asked = [prompt] if prompt else []
-    claude = ["claude", "--settings", hooks(name), *again, *headless.extra_args(), *args, *asked]
-    return f"{_keep(name, ARGS, shlex.quote(pack(args)))}; exec {shlex.join(claude)}"
+    mode, more = headless.MODE, headless.extra_args()
+    claude = ["claude", "--settings", hooks(name), *mode, *again, *more, *args, *asked]
+    kept = f"{_keep(name, ARGS, shlex.quote(pack(args)))}; {_keep(name, MAILED, '1')}"
+    return f"{kept}; exec {shlex.join(claude)}"
 
 
 def attach(checkout: str, name: str, label: str, prompt: str = "", args: Iterable[str] = ()) -> str:
@@ -244,7 +296,8 @@ def attach(checkout: str, name: str, label: str, prompt: str = "", args: Iterabl
     """
     args = list(args)
     # Without tmux there's nowhere for its hooks to keep the state, so it goes without them.
-    bare = shlex.join(["claude", *headless.extra_args(), *args, *([prompt] if prompt else [])])
+    asked = [prompt] if prompt else []
+    bare = shlex.join(["claude", *headless.MODE, *headless.extra_args(), *args, *asked])
     where = f"-c {shlex.quote(checkout)} " if checkout else ""
     session = shlex.quote(name)
     start = _tmux(
@@ -586,6 +639,86 @@ def tell(
         failed="Couldn't tell the session in the environment.",
         timeout=timeout + max(wait, 0),
     ).strip()
+
+
+@dataclass(frozen=True, slots=True)
+class Posted:
+    """What a message for one session came to: TYPED_IN, QUEUED, BUSY or UNKNOWN."""
+
+    name: str
+    how: str
+    label: str = ""
+
+    @property
+    def reached(self) -> bool:
+        return self.how in (TYPED_IN, QUEUED)
+
+
+def posting_script(only: str = "", skip: str = "") -> str:
+    """The shell that gives what's on its stdin to oo's sessions in an environment, as a
+    message for each, and says what came of it: a line a session, of its name, how, and
+    its label.
+
+    That's every session, or just the one called `only`, and never the one called `skip`.
+    One back at its prompt has it typed there and sent, as `oo tell` would. One in the
+    middle of a turn can stop for a person's say-so at any moment, and what was typed would
+    answer that instead, so nothing is typed: the message is left where the session's hooks
+    find it, and they hand it to Claude after its next tool, or as its turn ends. A session
+    that ends its turn in the moment the message is being left has it typed after all.
+    """
+    tmux = f"tmux -L {SERVER} -f /dev/null"
+    script = f"""said=$(cat)
+command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}
+only={shlex.quote(only)}; skip={shlex.quote(skip)}
+option() {{ {tmux} show-options -t "=$1:" -qv "$2" 2>/dev/null; }}
+type_it() {{
+  printf %s "$said" > "$box/seen/$id.msg"
+  printf %s "$said" | {tmux} load-buffer -b "oo-mail-$s" - \\
+    && {tmux} paste-buffer -p -d -b "oo-mail-$s" -t "=$s:" \\
+    && sleep {TYPED} && {tmux} send-keys -t "=$s:" Enter
+}}
+for s in $({tmux} list-sessions -F '#{{session_name}}' 2>/dev/null); do
+  [ "$s" = "$skip" ] && continue
+  [ -n "$only" ] && [ "$s" != "$only" ] && continue
+  state=$(option "$s" {STATE}); box="$HOME/{MAIL}/$s"; id="$(date +%Y%m%dT%H%M%S)-$$-$RANDOM"
+  mkdir -p "$box/new" "$box/seen"
+  how={BUSY}
+  if [ "$state" = {IDLE} ]; then
+    type_it && how={TYPED_IN}
+  elif [ -z "$state" ]; then
+    how={UNKNOWN}
+  elif [ -n "$(option "$s" {MAILED})" ]; then
+    printf %s "$said" > "$box/new/.$id" && mv "$box/new/.$id" "$box/new/$id.msg" && how={QUEUED}
+    sleep 1
+    if [ "$(option "$s" {STATE})" = {IDLE} ] && [ -e "$box/new/$id.msg" ]; then
+      rm -f "$box/new/$id.msg"; type_it && how={TYPED_IN}
+    fi
+  fi
+  printf '%s{DIVIDER}%s{DIVIDER}%s\\n' "$s" "$how" "$(option "$s" @oo_label)"
+done
+"""
+    return f"bash -lc {shlex.quote(script)}"
+
+
+def post(
+    env_id: str, said: str, *, only: str = "", skip: str = "", timeout: float = 120
+) -> list[Posted]:
+    """Give `said` to oo's sessions in an environment as a message, and say what came of it
+    for each. See `posting_script`."""
+    found = ssh.capture(
+        env_id,
+        posting_script(only, skip),
+        data=said.encode(),
+        failed="Couldn't leave the message in the environment.",
+        timeout=timeout,
+    )
+    posted = []
+    for line in found.splitlines():
+        name, _, rest = line.partition(DIVIDER)
+        how, _, label = rest.partition(DIVIDER)
+        if name:
+            posted.append(Posted(name, how, label))
+    return posted
 
 
 def reviving_script(checkout: str, sessions: Sequence[tuple[Kept, str]]) -> str:

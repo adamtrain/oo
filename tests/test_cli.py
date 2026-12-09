@@ -2,13 +2,15 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
+from pathlib import Path
 
 import pytest
 from conftest import raw_env
 from typer.testing import CliRunner
 
-from oo import buildkite, claude, cli, github, ona, ssh, store, tmux, transcript
+from oo import agents, buildkite, claude, cli, github, ona, ssh, store, tmux, transcript
 from oo.buildkite import BuildkiteError, Login
 from oo.envs import Env
 from oo.github import BranchStatus, GitHubError, PullRequest
@@ -37,6 +39,7 @@ PULL = in_the_new_one("git pull origin main", "600")
 CHECK_OUT = in_the_new_one(cli.check_out_script("pr-123-branch"), "600")
 INSTALL = in_the_new_one("cd && uv tool install git+https://github.com/adamtrain/pesterchum", "600")
 TRUST = in_the_new_one(cli.TRUST, "120")
+INSTALL_OO = in_the_new_one(cli.INSTALL_OO, "600")
 CONNECT = ("environment", "ssh", "99999999-new")
 
 
@@ -1275,6 +1278,7 @@ class Box:
         }
         self.started: list[tuple] = []
         self.told: list[tuple] = []
+        self.posted: list[tuple] = []
         self.starts = True  # whether Claude Code stays up once it's started
         self.comes = tmux.SENT  # what telling a session comes to
 
@@ -1297,9 +1301,199 @@ def box(monkeypatch, tmp_path, calls):
     monkeypatch.setattr(github, "lookup", lambda envs, **how: {})
     monkeypatch.setattr(tmux, "sessions", lambda env_id: list(box.sessions.get(env_id, [])))
     monkeypatch.setattr(tmux, "start", start)
+
+    def post(env_id, said, *, only="", skip=""):
+        box.posted.append((env_id, said, only, skip))
+        how = {"idle": tmux.TYPED_IN, "working": tmux.QUEUED, "": tmux.UNKNOWN}
+        return [
+            tmux.Posted(kept.name, how[kept.state], kept.label)
+            for kept in box.sessions.get(env_id, [])
+            if kept.name != skip and only in ("", kept.name)
+        ]
+
     monkeypatch.setattr(tmux, "tell", tell)
+    monkeypatch.setattr(tmux, "post", post)
     monkeypatch.setattr(transcript, "said", lambda env_id, session: f"What {session} said.")
     return box
+
+
+def test_oo_is_you_wherever_it_has_your_ona_token(calls, monkeypatch):
+    # An environment's own ona is signed in as the environment, and lists only itself.
+    monkeypatch.setenv("OO_ONA_TOKEN", " a-token\n")
+    assert oo("id", "docs").exit_code == 0
+    assert os.environ["ONA_TOKEN"] == "a-token"
+
+
+def test_oo_leaves_ona_as_it_is_without_a_token_of_yours(calls, monkeypatch):
+    assert oo("id", "docs").exit_code == 0
+    assert "ONA_TOKEN" not in os.environ
+
+
+OUTSIDE = "[oo message] From: oo on your person's own machine, outside any environment. To: "
+
+
+def test_send_gives_every_session_in_an_environment_a_message(box):
+    result = oo("send", "feat-10", "The API changed.", "--json")
+    assert result.exit_code == 0, result.output
+    [(env_id, said, only, skip)] = box.posted
+    assert (env_id, only, skip) == ("11111111-aaaa", "", "")
+    assert said.startswith(OUTSIDE + "every agent in feat-10.\n\nThe API changed.\n\n[")
+    assert json.loads(result.stdout) == [
+        {
+            "environment": "feat-10",
+            "branch": "sam/feat-10",
+            "session": "oo-1",
+            "label": "Claude 1",
+            "delivery": "queued",
+        },
+        {
+            "environment": "feat-10",
+            "branch": "sam/feat-10",
+            "session": "oo-2",
+            "label": "Self-review",
+            "delivery": "typed",
+        },
+    ]
+    said = " ".join(result.stderr.split())
+    assert "✓ feat-10 oo-1 (Claude 1): queued: it'll have it within a step or two" in said
+    assert "✓ feat-10 oo-2 (Self-review): typed at its prompt" in said
+
+
+def test_send_can_be_for_one_session_and_read_from_stdin(box):
+    result = oo("send", "feat-10", "-", "-s", "self-review", input="Line one.\nLine two.\n")
+    assert result.exit_code == 0, result.output
+    [(_, said, only, _)] = box.posted
+    assert only == "oo-2"
+    assert said.startswith(OUTSIDE + "you.\n\nLine one.\nLine two.\n\n[")
+
+
+def test_send_to_a_branch_is_for_every_environment_on_exactly_it(box, monkeypatch):
+    box.sessions["22222222-bbbb"] = [Kept("oo-1", "Docs", state="idle")]
+    result = oo("send", "--branch", "feat-10", "Rebase, please.")
+    assert result.exit_code == 0, result.output
+    # feat-10-2 is another branch, and what's on it isn't asked.
+    [(env_id, said, _, _)] = box.posted
+    assert env_id == "11111111-aaaa"
+    assert said.startswith(OUTSIDE + "every agent on the branch sam/feat-10.")
+    assert oo("send", "--branch", "feat", "Rebase, please.").exit_code == 1
+
+
+def test_send_to_everyone_is_for_every_environment_thats_running(box):
+    result = oo("send", "--all", "main is broken.")
+    assert result.exit_code == 0, result.output
+    # The other two are stopped, so nothing is running in them to be sent anything.
+    assert [(env_id, skip) for env_id, _, _, skip in box.posted] == [("11111111-aaaa", "")]
+    assert box.posted[0][1].startswith(OUTSIDE + "every agent in every environment.")
+
+
+def test_a_session_that_sends_says_who_it_is_and_isnt_sent_its_own_message(box, monkeypatch):
+    monkeypatch.setenv("ONA_ID", "11111111-aaaa")
+    monkeypatch.setattr(agents, "session_here", lambda: ("oo-1", "Claude 1"))
+    result = oo("send", "--all", "main is broken.")
+    assert result.exit_code == 0, result.output
+    [(_, said, _, skip)] = box.posted
+    assert skip == "oo-1"
+    assert said.startswith("[oo message] From: feat-10, session oo-1 (Claude 1). To: every agent")
+    assert said.endswith('[To answer: oo send feat-10 -s oo-1 "…"   `oo guide` explains oo.]')
+    assert "oo-1" not in result.stderr and "oo-2" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (["feat-10"], "Say who it's for, and then the message."),
+        (["--all", "feat-10", "Hello."], "--branch and --all each take just the message"),
+        (["--all", "-s", "oo-1", "Hello."], "--branch and --all each take just the message"),
+        (["--all", "--branch", "main", "Hello."], "--branch and --all each take just the message"),
+        (["feat-10", "  "], "There's nothing to send."),
+        (["feat-10", "x" * 8001], "That's 8,001 characters, and a message can be 8,000."),
+        (["docs", "Hello."], "Nothing it's for is running"),
+    ],
+)
+def test_send_says_whats_wrong_with_what_it_was_given(box, args, says):
+    result = oo("send", *args)
+    assert result.exit_code == 1
+    assert says in " ".join(result.output.split())
+    assert box.posted == []
+
+
+def test_send_fails_when_nobody_got_it(box):
+    box.sessions["11111111-aaaa"] = [Kept("oo-1", "An earlier oo's")]
+    result = oo("send", "feat-10", "Hello.")
+    assert result.exit_code == 1
+    said = " ".join(result.output.split())
+    assert "feat-10 oo-1 (An earlier oo's): not reached: oo can't tell what it's doing" in said
+    assert "Nobody got it." in said
+    box.sessions["11111111-aaaa"] = []
+    assert "There's no session there to get it." in oo("send", "feat-10", "Hello.").output
+
+
+def test_me_is_the_environment_and_session_oo_is_run_in(box, monkeypatch):
+    outside = oo("me")
+    assert outside.exit_code == 1 and "This isn't one of your environments" in outside.output
+    assert json.loads(oo("me", "--json").stdout) is None
+    monkeypatch.setenv("ONA_ID", "11111111-aaaa")
+    monkeypatch.setattr(agents, "session_here", lambda: ("oo-2", "Self-review"))
+    result = oo("me")
+    assert result.exit_code == 0
+    assert result.stdout == "feat-10, session oo-2 (Self-review)\n"
+    assert 'Others answer you with: oo send feat-10 -s oo-2 "…"' in result.stderr
+    assert json.loads(oo("me", "--json").stdout) == {
+        "environment": "feat-10",
+        "branch": "sam/feat-10",
+        "name": "",
+        "session": "oo-2",
+        "label": "Self-review",
+    }
+
+
+def test_inbox_prints_what_a_session_has_been_sent(box, monkeypatch, tmp_path):
+    assert "isn't run in a session oo started" in oo("inbox").output
+    monkeypatch.setattr(agents, "session_here", lambda: ("oo-2", "Self-review"))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
+    assert "No messages yet." in oo("inbox").output
+    mail = tmp_path / tmux.MAIL / "oo-2"
+    (mail / "seen").mkdir(parents=True)
+    (mail / "new").mkdir()
+    (mail / "seen" / "20261209T090000-1-1.msg").write_text("First.")
+    (mail / "new" / "20261209T100000-2-2.msg").write_text("Second.")
+    assert oo("inbox").stdout == "First.\n\nSecond.\n"
+    assert json.loads(oo("inbox", "--json", "-n", "1").stdout) == [
+        {"received": "2026-12-09T10:00:00", "new": False, "message": "Second."}
+    ]
+
+
+def test_the_guide_is_for_a_session_and_names_only_commands_oo_has():
+    result = oo("guide")
+    assert result.exit_code == 0 and result.stdout.startswith("oo, for agents\n")
+    has = {command.name or command.callback.__name__ for command in cli.app.registered_commands}
+    named = set(re.findall(r"^  oo ([a-z]+)", result.stdout, flags=re.M))
+    assert {"me", "ls", "sessions", "send", "new", "run", "said", "tell", "stop"} <= named
+    assert named <= has
+    # Every command a session may run unasked is in it, and is one oo has.
+    assert set(tmux.MAY) <= has and set(tmux.MAY) - {"guide", "inbox"} <= named
+    # The top of oo's own help sends a session there.
+    assert "oo guide" in " ".join(oo("--help").output.split())
+
+
+def test_new_installs_oo_when_asked(calls):
+    result = oo("new", "--oo", "--trust")
+    assert "✓ Installed oo in 3s" in result.output
+    assert calls == [CREATE, PULL, INSTALL_OO, TRUST, CONNECT]
+
+
+def test_new_connects_anyway_when_oo_wont_install(calls, monkeypatch):
+    failing(calls, monkeypatch, cli.INSTALL_OO, "sh: 1: uv: not found")
+    result = oo("new", "--oo")
+    assert "Couldn't install oo in the environment" in result.output
+    assert "Installed oo" not in result.output
+    assert calls == [CREATE, PULL, INSTALL_OO, CONNECT]
+
+
+def test_new_installs_oo_every_time_once_the_variable_is_set(calls, monkeypatch):
+    monkeypatch.setenv("OO_OO", "1")
+    oo("new")
+    assert calls == [CREATE, PULL, INSTALL_OO, CONNECT]
 
 
 def library(tmp_path, name: str, text: str) -> None:

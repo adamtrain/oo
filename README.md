@@ -103,6 +103,9 @@ oo run login "Fix the build"  # start a Claude Code session on adam/login-fix, a
 oo run login -p work/ticket -s task="Add the export"  # …on a prompt from your library
 oo tell login 2 "Rebase onto main"  # tell its session oo-2 something, once it's at its prompt
 oo said login 2               # what Claude last said in it
+oo send login "The API changed"  # a message to every session in it, even ones mid-turn
+oo send --all "main is broken"   # …to every session in every environment
+oo guide                      # what a Claude Code session needs to know to use all this
 oo gh-hosts login             # sign gh in on it, with your GitHub CLI logins from this machine
 oo gh-hosts --all             # …on every running one
 oo bk-token login             # sign bk in on it, with your Buildkite CLI token from this machine
@@ -1004,6 +1007,75 @@ in it stay put, where a table's columns wouldn't.
 What each of these has to say to a person goes to stderr. Only the answer goes to stdout:
 the JSON, a session's name, or what Claude said.
 
+### Sessions that work together
+
+A Claude Code session in one environment can't see into another. With oo in each of them,
+and your Ona token there for it to use, any session can list the rest, start more, and send
+them messages: the same commands as above, run from inside an environment. Nothing sits in
+the middle. A session's oo talks to Ona, and to the environment a message is for, directly.
+
+Two things have to be in an environment for that:
+
+- **oo itself.** `oo new --oo` installs it with `uv tool install`, from this repository, and
+  the form in `oo ui` has it ticked unless you untick it. `OO_OO=1` in your shell profile
+  does it every time from the command line. For environments you already have:
+  `oo c --all -- uv tool install git+https://github.com/adamtrain/oo`.
+- **Your Ona token, as `OO_ONA_TOKEN`.** An environment's own `ona` is signed in as the
+  environment, and sees only itself. Make a personal access token in Ona, and keep it as an
+  Ona secret of that name, which Ona hands every environment as a variable. Wherever oo
+  runs and finds it, on your machine too, it gives it to each `ona` it runs, for as long as
+  that command lasts. oo never writes it anywhere, and never signs `ona` in with it. It's
+  your whole account to whatever runs in an environment that has it, so it's for
+  environments whose sessions you'd trust with that.
+
+A session needs telling only that oo is there. **`oo guide`** prints the rest for it: how
+environments and sessions are named, the commands, how a message arrives, and what's expected
+of whoever gets one. `oo --help` sends a session there.
+
+```sh
+oo me                                  # which environment and session this is
+oo send fde-121 "The export API is v2 now"        # every session in that environment
+oo send fde-121 -s oo-2 "Is the migration in?"    # one session in it
+oo send --branch adam/fde-121 "Rebase, please"    # every session in every environment on a branch
+oo send --all "main is broken, don't rebase yet"  # every session, everywhere
+oo send fde-121 -                      # …with the message read from stdin
+oo inbox                               # the messages this session has been sent
+```
+
+An environment is named as it is everywhere in oo: by its branch, or the name it was
+created with, or any part that picks out just one. A session never has to know an ID.
+
+**`oo send`** gives each session the message with who it's from, who else got it, and the
+command that answers it:
+
+```
+[oo message] From: fde-120, session oo-1 (Plan the epic). To: every agent in fde-121.
+
+The export API is v2 now.
+
+[To answer: oo send fde-120 -s oo-1 "…"   `oo guide` explains oo.]
+```
+
+A session back at its prompt has it typed there and sent, so it starts a turn on it. One in
+the middle of a turn isn't typed at, since what's typed could land on a question it had
+stopped to ask you. The message is left in the environment instead, under `~/.oo/mail`, and
+the session's own hooks hand it to Claude after its next tool call, or as its turn ends:
+within a step or two, without interrupting it. `oo send` says which happened for each
+session, and with `--json` prints it. The session that sends is never sent its own message.
+A message can be 8,000 characters. One sent from your machine says so, and can't be
+answered. A session that an oo from before any of this started has no such hooks, so it's
+only reached at its prompt.
+
+**`oo me`** prints the environment and session it's run in, which is what a session tells
+another to answer it by. **`oo inbox`** prints the messages a session has had, and hands it
+any that were waiting.
+
+Every session oo starts may run the commands that look and that pass messages without Claude
+Code judging each one first: `oo guide`, `me`, `ls`, `sessions`, `said`, `inbox` and `send`.
+Without that, a session asked something by another takes answering for something nobody
+asked of it, and refuses. Creating, starting, stopping and deleting are judged like anything
+else it does.
+
 ### Creating environments
 
 `oo new` needs a project to create from and an environment class (a machine in a region) to run
@@ -1018,6 +1090,7 @@ time. To choose, use the options or set them in your shell profile:
 | **GitHub CLI logins** | `--gh-hosts` | `OO_GH_HOSTS` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **pesterchum** | `--pesterchum` | `OO_PESTERCHUM` | Nothing as an option, `1` as a variable. Off unless you ask |
+| **oo** | `--oo` | `OO_OO` | Nothing as an option, `1` as a variable. Off unless you ask, and ticked in `oo ui`'s form |
 | **Trust the repo** | `--trust` | `OO_TRUST` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **Group** | `-g, --group` | | A [group](#groups) of yours in `oo ui`, by name. A new name makes the group |
 
@@ -1107,9 +1180,11 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_GH_HOSTS` | Set to `1` to have `oo new` copy your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
 | `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
+| `OO_OO` | Set to `1` to have `oo new` install oo in each new environment, for [its sessions to reach the others](#sessions-that-work-together). Set to `0` to have the form in `oo ui` start with it unticked |
+| `OO_ONA_TOKEN` | Your Ona personal access token, for oo to be you with wherever it runs, [an environment included](#sessions-that-work-together). It's handed to each `ona` oo runs, and never written down |
 | `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, so its first session doesn't stop to ask |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
-| `OO_CLAUDE_ARGS` | Arguments to add when `oo ui` runs Claude Code in an environment, like `--permission-mode acceptEdits`. Its settings can add more, and so can a prompt or swarm. |
+| `OO_CLAUDE_ARGS` | Arguments to add whenever oo runs Claude Code, like `--permission-mode acceptEdits`, in place of the auto mode it's otherwise in. `oo ui`'s settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
@@ -1259,6 +1334,7 @@ src/oo/
 ├── tmux.py      # Claude Code sessions kept running in an environment, to come back to
 ├── transcript.py # what Claude last said in one, read from the conversation Claude Code keeps
 ├── report.py    # how things stand as JSON, for `oo ls --json` and its like
+├── agents.py    # what sessions work together with: who one is, a message's wording, and `oo guide`
 ├── headless.py  # runs Claude Code in an environment a turn at a time, for what's in the background
 ├── attention.py # which environments want a look, and why
 ├── changes.py   # what an environment has changed since main, asked of git there

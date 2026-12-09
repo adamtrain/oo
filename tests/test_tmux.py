@@ -33,8 +33,10 @@ def test_attach_starts_claude_in_the_repo_on_ours_own_tmux_server(monkeypatch):
     at = words.index("new-session")
     assert words[at : at + 6] == ["new-session", "-A", "-s", "oo-2", "-c", "/workspaces/my repo"]
     # A new one has tmux note what its Claude Code was started with, and then becomes it.
-    noted = "tmux -L oo -f /dev/null set -t '=oo-2:' @oo_args '[]' >/dev/null 2>&1"
-    assert words[at + 6].startswith(f"{noted}; exec claude --settings ")
+    # …and that its hooks hand it its mail.
+    noted = "tmux -L oo -f /dev/null set -t '=oo-2:' {} >/dev/null 2>&1"
+    kept = f"{noted.format("@oo_args '[]'")}; {noted.format('@oo_mail 1')}"
+    assert words[at + 6].startswith(f"{kept}; exec claude --settings ")
     assert start.endswith("set -t oo-2 @oo_label 'Self review'")
 
 
@@ -49,15 +51,15 @@ def claude_in(script: str) -> list[str]:
 
 def test_a_sessions_hooks_tell_tmux_what_its_doing():
     settings = json.loads(tmux.hooks("oo-2"))
+    # The first hook of each kind says what the session is doing.
     said = {
-        (event, group.get("matcher", "")): hook["command"]
+        (event, group.get("matcher", "")): group["hooks"][0]["command"]
         for event, groups in settings["hooks"].items()
-        for group in groups
-        for hook in group["hooks"]
+        for group in groups[:1]
     }
     told = "tmux -L oo -f /dev/null set -t '=oo-2:' @oo_state {} >/dev/null 2>&1"
     # Whenever a conversation starts in it, whatever started it, tmux hears which it is.
-    which = said.pop(("SessionStart", ""))
+    [which] = [hook["command"] for hook in settings["hooks"]["SessionStart"][1]["hooks"]]
     assert which.startswith('id=$(sed -n \'s/.*"session_id"') and which.endswith(
         '[ -n "$id" ] && tmux -L oo -f /dev/null set -t \'=oo-2:\' @oo_session "$id" '
         ">/dev/null 2>&1"
@@ -78,17 +80,116 @@ def test_a_sessions_hooks_tell_tmux_what_its_doing():
     assert all(hook["type"] == "command" and hook["timeout"] == 5 for hook in hooks)
 
 
+def test_a_sessions_hooks_hand_it_its_mail_and_let_it_look_and_pass_messages_unasked():
+    settings = json.loads(tmux.hooks("oo-2"))
+    after, at_the_end = (
+        settings["hooks"][event][-1]["hooks"][0]["command"] for event in ("PostToolUse", "Stop")
+    )
+    assert after.startswith('d="$HOME/.oo/mail/oo-2"; set -- "$d"/new/*.msg; [ -e "$1" ] || exit 0')
+    assert '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:$m}}' in after
+    assert '{decision:"block",reason:$m}' in at_the_end
+    # It may look, and pass messages. Anything that changes what's running is still judged.
+    assert settings["permissions"] == {
+        "allow": [
+            "Bash(oo guide:*)",
+            "Bash(oo me:*)",
+            "Bash(oo ls:*)",
+            "Bash(oo sessions:*)",
+            "Bash(oo said:*)",
+            "Bash(oo inbox:*)",
+            "Bash(oo send:*)",
+        ]
+    }
+
+
+@pytest.mark.skipif(not (shutil.which("tmux") and shutil.which("jq")), reason="needs tmux and jq")
+def test_the_real_tmux_types_a_message_at_a_prompt_and_leaves_it_for_a_session_at_work(
+    monkeypatch, tmp_path
+):
+    server = f"oo-test-{os.getpid()}-mail"
+    monkeypatch.setattr(tmux, "SERVER", server)
+    monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "claude").write_text("#!/bin/sh\ncat\n")  # it shows what's typed at it
+    (bin_dir / "claude").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
+
+    def run(command: str, **kwargs) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            command, shell=True, capture_output=True, text=True, env=env, timeout=30, **kwargs
+        )
+
+    def state(name: str, doing: str) -> None:
+        assert run(f"tmux -L {server} set -t '={name}:' @oo_state {doing}").returncode == 0
+
+    try:
+        for name in ("oo-1", "oo-2", "oo-3", "oo-4"):
+            started = tmux.attach(str(tmp_path), name, f"Agent {name[-1]}")
+            run(started.replace("new-session -A", "new-session -d"))
+        state("oo-1", "idle")
+        state("oo-2", "working")
+        state("oo-3", "waiting")  # oo-4 has no hooks to say what it's doing
+        said = "[oo message] From: feat-10.\n\nThe API changed; it's `v2` now."
+        done = run(tmux.posting_script(skip="oo-3"), input=said)
+        assert done.returncode == 0, done.stderr
+        assert done.stdout.splitlines() == [
+            "oo-1|typed|Agent 1",
+            "oo-2|queued|Agent 2",
+            "oo-4|unknown|Agent 4",
+        ]
+        # The one at its prompt had it typed there, all of it, and sent.
+        shown = ""
+        for _ in range(50):
+            shown = run(f"tmux -L {server} capture-pane -p -J -t oo-1").stdout
+            if shown.count("it's `v2` now.") == 2:  # as typed, and as the stand-in says it back
+                break
+            time.sleep(0.1)
+        assert shown.count("[oo message] From: feat-10.") == 2
+        box = tmp_path / tmux.MAIL
+        assert [p.read_text() for p in (box / "oo-1" / "seen").iterdir()] == [said]
+        # The one at work has it waiting, and nothing typed at it.
+        [waiting] = (box / "oo-2" / "new").iterdir()
+        assert waiting.read_text() == said and waiting.suffix == ".msg"
+        assert "oo message" not in run(f"tmux -L {server} capture-pane -p -t oo-2").stdout
+        # Its hooks hand it over the way Claude Code takes more to read after a tool, once.
+        hooks = json.loads(tmux.hooks("oo-2"))["hooks"]
+        after = hooks["PostToolUse"][-1]["hooks"][0]["command"]
+        handed = json.loads(run(after).stdout)
+        assert handed == {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": said,
+            }
+        }
+        assert run(after).stdout == "" and list((box / "oo-2" / "new").iterdir()) == []
+        assert [p.read_text() for p in (box / "oo-2" / "seen").iterdir()] == [said]
+        # At the end of a turn, one that's waiting is a reason for the turn to go on.
+        run(tmux.posting_script(only="oo-2"), input="Second.")
+        at_the_end = hooks["Stop"][-1]["hooks"][0]["command"]
+        assert json.loads(run(at_the_end).stdout) == {"decision": "block", "reason": "Second."}
+        # A session that ends its turn just as a message is left for it has it typed after all.
+        state("oo-2", "idle")
+        late = run(tmux.posting_script(only="oo-2"), input="Third.")
+        assert late.stdout == "oo-2|typed|Agent 2\n"
+    finally:
+        run(f"tmux -L {server} kill-server")
+
+
 def test_attach_hands_claude_a_prompt_and_your_arguments(monkeypatch):
     monkeypatch.setenv("OO_CLAUDE_ARGS", "--model opus")
     script = script_of(tmux.attach("", "oo-1", "Fix", "Fix Sam's build; rm -rf nothing"))
     # tmux gives its one argument to a shell, which must see the prompt as one word.
-    assert claude_in(script) == ["claude", "--model", "opus", "Fix Sam's build; rm -rf nothing"]
+    # It's in auto mode unless something after says otherwise.
+    asked = "Fix Sam's build; rm -rf nothing"
+    assert claude_in(script) == ["claude", "--permission-mode", "auto", "--model", "opus", asked]
 
 
 def test_attach_adds_arguments_of_the_sessions_own_after_yours(monkeypatch):
     monkeypatch.setenv("OO_CLAUDE_ARGS", "--model opus")
     script = script_of(tmux.attach("", "oo-1", "Fix", "Fix it", ("--model", "my model")))
-    assert claude_in(script) == ["claude", "--model", "opus", "--model", "my model", "Fix it"]
+    mine = ["--model", "opus", "--model", "my model", "Fix it"]
+    assert claude_in(script) == ["claude", "--permission-mode", "auto", *mine]
     assert tmux.command("env-1", "", "oo-1", "Fix", "Fix it", ["--verbose"])[-1] == tmux.attach(
         "", "oo-1", "Fix", "Fix it", ["--verbose"]
     )
@@ -98,7 +199,10 @@ def test_without_tmux_claude_still_runs_and_says_it_wont_last(monkeypatch):
     monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
     script = script_of(tmux.attach("/w", "oo-1", "x"))
     # It goes without its hooks, which would have nowhere to keep its state.
-    assert f"|| {{ echo {shlex.quote(tmux.NO_TMUX)}; exec claude; }}; " in script
+    assert (
+        f"|| {{ echo {shlex.quote(tmux.NO_TMUX)}; exec claude --permission-mode auto; }}; "
+        in script
+    )
 
 
 def test_command_is_ssh_with_a_terminal(monkeypatch):
@@ -243,14 +347,15 @@ def test_reviving_starts_each_session_where_it_left_off_unseen(monkeypatch):
     claude = shlex.split(words[10].partition("; exec ")[2])
     assert claude[:2] == ["claude", "--settings"] and json.loads(claude[2])["hooks"]
     # It resumes its conversation, started as it was the first time, and is told what you say.
-    assert claude[3:] == ["--resume", "abc-2", "--verbose", "--model", "opus", "Carry on."]
+    assert claude[3:5] == ["--permission-mode", "auto"]
+    assert claude[5:] == ["--resume", "abc-2", "--verbose", "--model", "opus", "Carry on."]
     assert words[11:] == [
         ";", "set", "-t", "oo-2", "@oo_label", "Self / review",
         ";", "set", "-t", "oo-2", "@oo_session", "abc-2",
     ]  # fmt: skip
     # One with nothing to be told is just resumed.
     runs = started(script, "oo-5")[10]
-    assert shlex.split(runs.partition("; exec ")[2])[3:] == ["--resume", "abc-5", "--verbose"]
+    assert shlex.split(runs.partition("; exec ")[2])[5:] == ["--resume", "abc-5", "--verbose"]
 
 
 def test_a_watchs_listings_arrive_whole_and_its_beats_say_nothing():
@@ -302,7 +407,8 @@ def test_the_real_tmux_keeps_lists_and_ends_sessions(monkeypatch, tmp_path):
     monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
-    (bin_dir / "claude").write_text('#!/bin/sh\necho "claude got: $*"\nsleep 60\n')
+    # It says what it was given, but for its settings, which would fill the screen.
+    (bin_dir / "claude").write_text('#!/bin/sh\nshift 2\necho "claude got: $*"\nsleep 60\n')
     (bin_dir / "claude").chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}
 
@@ -324,7 +430,7 @@ def test_the_real_tmux_keeps_lists_and_ends_sessions(monkeypatch, tmp_path):
             if "claude got" in shown:
                 break
             time.sleep(0.1)
-        assert "claude got: --settings " in shown and shown.rstrip().endswith("Fix it")
+        assert "claude got: --permission-mode auto Fix it" in shown
         # It has no state until a hook gives it one, which the hooks do just as they're written.
         assert kept.state == ""
         hook = json.loads(tmux.hooks("oo-1"))["hooks"]["PermissionRequest"][0]["hooks"][0]
@@ -364,7 +470,7 @@ def test_the_real_tmux_ends_sessions_and_starts_them_again_where_they_left_off(
     bin_dir.mkdir()
     (bin_dir / "claude").write_text(
         '#!/bin/sh\ncase "$*" in *"--resume gone"*) exit 1;; esac\n'
-        'echo "claude got: $*"\nsleep 60\n'
+        'shift 2\necho "claude got: $*"\nsleep 60\n'
     )
     (bin_dir / "claude").chmod(0o755)
     env = {**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}", "HOME": str(tmp_path)}

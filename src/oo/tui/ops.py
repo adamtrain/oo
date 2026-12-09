@@ -19,9 +19,11 @@ from ..buildkite import BuildkiteError
 from ..cli import (
     CHECK_OUT_TIMEOUT,
     GH_HOSTS,
+    INSTALL_OO,
     INSTALL_PESTERCHUM,
     INSTALL_TIMEOUT,
     NEW_BRANCH,
+    NO_ONA,
     PULL,
     PULL_TIMEOUT,
     TRUST,
@@ -68,6 +70,11 @@ def problem(e: Exception) -> tuple[str, str | None]:
 def flag_set(var: str) -> bool:
     """Whether a setting like $OO_GH_HOSTS is turned on, read the way the commands read it."""
     return os.environ.get(var, "").strip().lower() in ("1", "true", "t", "yes", "y", "on")
+
+
+def flag_unset(var: str) -> bool:
+    """Whether a setting like $OO_OO is turned off, rather than just not there."""
+    return os.environ.get(var, "").strip().lower() in ("0", "false", "f", "no", "n", "off")
 
 
 def short(env: Env) -> str:
@@ -215,6 +222,7 @@ class NewRequest:
     branch: str = ""
     gh_hosts: bool = False
     pesterchum: bool = False
+    oo: bool = False  # install oo there, for its sessions to reach your other environments
     trust: bool = False  # have Claude Code there trust the repo, so sessions start unasked
     group: str = ""  # the group of yours it goes in, if any. Ona hears nothing of it.
 
@@ -294,6 +302,19 @@ def create(request: NewRequest, say: Say, found: Callable[[Env], None] | None = 
         )
         if installed:
             say.ok("Installed pesterchum", f"in {render.duration(installed[0])}")
+    if request.oo:
+        installed = _exec(
+            created,
+            say,
+            "Installing oo…",
+            INSTALL_OO,
+            timeout=INSTALL_TIMEOUT,
+            failed="Couldn't install oo in the environment.",
+        )
+        if installed:
+            say.ok("Installed oo", f"in {render.duration(installed[0])}")
+            if NO_ONA in installed[1]:
+                say.warn(NO_ONA)
     if request.trust:
         trusted = _exec(
             created,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import shlex
 import sys
 import time
@@ -18,6 +19,7 @@ from rich.prompt import Confirm, IntPrompt
 
 from . import (
     __version__,
+    agents,
     buildkite,
     claude,
     github,
@@ -51,6 +53,12 @@ GH_HOSTS = ".config/gh/hosts.yml"  # where the GitHub CLI keeps its logins, unde
 BK_TOKEN_VAR = "OO_BK_TOKEN"
 PESTERCHUM_VAR = "OO_PESTERCHUM"
 TRUST_VAR = "OO_TRUST"
+OO_VAR = "OO_OO"
+# Your Ona token, for oo to be you with wherever it runs: on this machine, or in an
+# environment that has it as a secret. ona takes it from its own variable, for as long as
+# the command lasts, and nothing is written down.
+TOKEN_VAR = "OO_ONA_TOKEN"
+ONA_TOKEN_VAR = "ONA_TOKEN"
 
 
 def _fail(message: str, *, detail: str | None = None, hint: str | None = None) -> NoReturn:
@@ -320,8 +328,12 @@ def root(
 ) -> None:
     """Hop into your [bold]Ona[/] environments by branch name.
 
-    With no command, lists your environments.
+    With no command, lists your environments. If you're a Claude Code session, start with
+    [bold]oo guide[/].
     """
+    if token := os.environ.get(TOKEN_VAR, "").strip():
+        # An environment's own ona is signed in as the environment, and sees only itself.
+        os.environ[ONA_TOKEN_VAR] = token
     if ctx.invoked_subcommand is None:
         ls()
 
@@ -872,6 +884,15 @@ def new(
             help="Install pesterchum in it with [bold]uv tool install[/], once it's set up.",
         ),
     ] = False,
+    oo: Annotated[
+        bool,
+        typer.Option(
+            "--oo/--no-oo",
+            envvar=OO_VAR,
+            help="Install oo in it with [bold]uv tool install[/], for its Claude Code sessions "
+            "to reach your other environments with.",
+        ),
+    ] = False,
     trust: Annotated[
         bool,
         typer.Option(
@@ -965,6 +986,8 @@ def new(
     on_latest = _pull(created)
     if pesterchum:
         _install_pesterchum(created)
+    if oo:
+        _install_oo(created)
     if trust:
         _trust(created)
     if branch and on_latest:
@@ -1087,6 +1110,33 @@ def _install_pesterchum(env: Env) -> None:
     )
     if done:
         render.success(err, "Installed pesterchum", f"in {render.duration(done[0])}")
+
+
+# Where oo comes from, for uv to install as a tool, and the shell that installs it. It needs
+# ona, which Ona puts in every environment, and says so if that's ever missing.
+OO = "git+https://github.com/adamtrain/oo"
+NO_ONA = "ona isn't in this environment, and oo can't do anything there without it."
+INSTALL_OO = (
+    f"cd && uv tool install {OO} && "
+    f"{{ command -v ona >/dev/null || bash -lc 'command -v ona' >/dev/null || "
+    f"echo {shlex.quote(NO_ONA)}; }}"
+)
+
+
+def _install_oo(env: Env) -> None:
+    """Have uv install oo in `env`, and carry on. Only warns if it can't."""
+    done = _run_in(
+        env,
+        "Installing oo…",
+        INSTALL_OO,
+        timeout=INSTALL_TIMEOUT,
+        failed="Couldn't install oo in the environment.",
+    )
+    if done is None:
+        return
+    render.success(err, "Installed oo", f"in {render.duration(done[0])}")
+    if NO_ONA in done[1]:
+        render.warning(err, NO_ONA)
 
 
 # The shell that has Claude Code take the repo it's run in for a folder you trust, and
@@ -1663,6 +1713,221 @@ def said_(branch: Branch, session: Session, as_json: Json = False) -> None:
         print(said)
     else:
         render.warning(err, f"{kept.label} in {names} hasn't said anything yet.")
+
+
+def _me(envs: list[Env]) -> agents.Sender | None:
+    """Who oo is being run by, if that's a session in one of your environments."""
+    env = agents.here(envs)
+    if env is None:
+        return None
+    name, label = agents.session_here()
+    return agents.Sender(agents.address(env, envs, branch_prefix()), name, label)
+
+
+@app.command("me")
+def me(as_json: Json = False) -> None:
+    """Print which environment and session this is run in: what others send to you by."""
+    envs = _load()
+    env, found = agents.here(envs), _me(envs)
+    if env is None or found is None:
+        if as_json:
+            _print_json(None)
+        else:
+            render.warning(err, "This isn't one of your environments, so there's nobody to be.")
+        raise typer.Exit(0 if as_json else 1)
+    if as_json:
+        _print_json(
+            {
+                "environment": found.address,
+                "branch": env.branch,
+                "name": env.name,
+                "session": found.session or None,
+                "label": found.label or None,
+            }
+        )
+        return
+    print(found.shown)
+    if found.session:
+        err.print(f"[dim]  Others answer you with: {found.answer}[/]", markup=True)
+    else:
+        err.print("[dim]  This isn't run in a session oo started, so there's none to name.[/]")
+
+
+HOW = {
+    tmux.TYPED_IN: "typed at its prompt",
+    tmux.QUEUED: "queued: it'll have it within a step or two",
+    tmux.BUSY: "not reached: it's in the middle of a turn, and its session predates oo's mail",
+    tmux.UNKNOWN: "not reached: oo can't tell what it's doing",
+}
+
+
+@app.command("send")
+def send(
+    words: Annotated[
+        list[str],
+        typer.Argument(
+            help="An environment, by branch or name, and then the message. With "
+            "[bold]--branch[/] or [bold]--all[/], just the message. A message of [bold]-[/] "
+            "is read from stdin.",
+            show_default=False,
+        ),
+    ],
+    session: Annotated[
+        str | None,
+        typer.Option(
+            "--session",
+            "-s",
+            help="Only this session in the environment: its name, its number, or its label.",
+            show_default=False,
+        ),
+    ] = None,
+    branch: Annotated[
+        str | None,
+        typer.Option(
+            "--branch",
+            "-b",
+            help="Every session in every environment on this branch.",
+            show_default=False,
+        ),
+    ] = None,
+    everyone: Annotated[
+        bool, typer.Option("--all", "-a", help="Every session in every environment.")
+    ] = False,
+    as_json: Json = False,
+) -> None:
+    """Send a message to the Claude Code sessions in an environment, on a branch, or
+    everywhere.
+
+    Each gets it with who it's from and how to answer. One at its prompt gets it as its
+    next prompt. One in the middle of a turn gets it after its next tool call, or as its
+    turn ends, without being interrupted. The session that sends it isn't sent it.
+    [bold]oo guide[/] says what's expected of whoever gets one.
+    """
+    wide = everyone or branch is not None
+    if wide and (len(words) != 1 or session or (everyone and branch is not None)):
+        _fail(
+            "--branch and --all each take just the message, and not each other.",
+            hint='Like [bold]oo send --all "main is broken"[/].',
+        )
+    if not wide and len(words) != 2:
+        _fail(
+            "Say who it's for, and then the message.",
+            hint='Like [bold]oo send fde-121 "…"[/], or [bold]--branch[/] or [bold]--all[/] '
+            "with just the message.",
+        )
+    said = (sys.stdin.read() if words[-1] == "-" else words[-1]).strip()
+    if not said:
+        _fail("There's nothing to send.")
+    if len(said) > agents.LIMIT:
+        _fail(
+            f"That's {len(said):,} characters, and a message can be {agents.LIMIT:,}.",
+            hint="Put the rest in a file in your repo, or in the pull request, and point to it.",
+        )
+    envs = _load()
+    prefix = branch_prefix()
+    sender, mine = _me(envs), agents.here(envs)
+    only = ""
+    if everyone:
+        targets, to = envs, "every agent in every environment"
+    elif branch is not None:
+        wanted = branch.strip().lower()
+        targets = [e for e in envs if wanted in (e.branch.lower(), e.short_branch(prefix).lower())]
+        if not targets:
+            _fail(f'No environment is on "{branch}".', hint="Run [bold]oo[/] to see them.")
+        to = f"every agent on the branch {targets[0].branch}"
+    else:
+        env = _find(envs, words[0])
+        targets = [env]
+        if session:
+            only = _session_called(env, session).name
+            to = "you"
+        else:
+            to = f"every agent in {agents.address(env, envs, prefix)}"
+    running = [e for e in targets if e.running]
+    if not running:
+        _fail(
+            "Nothing it's for is running, so there's no session to send it to.",
+            hint="[bold]oo start[/] starts an environment, and [bold]oo run[/] a session in it.",
+        )
+    _set_up_ssh(running[0])
+    message = agents.envelope(sender, to, said)
+
+    def post(env: Env) -> list[tmux.Posted] | ssh.SshError:
+        skip = sender.session if sender and mine and env.id == mine.id else ""
+        try:
+            return tmux.post(env.id, message, only=only, skip=skip)
+        except ssh.SshError as e:
+            return e
+
+    try:
+        with (
+            err.status(render.working("Sending it…"), spinner_style=render.ACCENT),
+            ThreadPoolExecutor() as pool,
+        ):
+            answers = list(pool.map(post, running))
+    except KeyboardInterrupt:
+        _cancelled()
+    sent = []
+    for env, answer in zip(running, answers, strict=True):
+        where = agents.address(env, envs, prefix)
+        if isinstance(answer, ssh.SshError):
+            render.warning(err, f"Couldn't reach {where}. {answer}", detail=answer.hint)
+            continue
+        for posted in answer:
+            sent.append(
+                {
+                    "environment": where,
+                    "branch": env.branch,
+                    "session": posted.name,
+                    "label": posted.label,
+                    "delivery": posted.how,
+                }
+            )
+            line = f"{where} {posted.name} ({posted.label}): {HOW.get(posted.how, posted.how)}"
+            if posted.reached:
+                render.success(err, line)
+            else:
+                render.warning(err, line)
+    if as_json:
+        _print_json(sent)
+    if not any(each["delivery"] in (tmux.TYPED_IN, tmux.QUEUED) for each in sent):
+        _fail(
+            "Nobody got it." if sent else "There's no session there to get it.",
+            hint="[bold]oo sessions[/] lists the sessions that are running.",
+        )
+
+
+@app.command("inbox")
+def inbox(
+    most: Annotated[
+        int, typer.Option("--last", "-n", help="How many of the ones you've had to show.")
+    ] = agents.RECENT,
+    as_json: Json = False,
+) -> None:
+    """Print the messages this session has been sent, oldest first.
+
+    Any that were waiting for its next step are shown too, and count as had from then on.
+    """
+    name, _ = agents.session_here()
+    if not name:
+        _fail(
+            "This isn't run in a session oo started, so it has no messages.",
+            hint="[bold]oo sessions[/] lists the sessions that are.",
+        )
+    found = agents.inbox(name, most)
+    if as_json:
+        _print_json([{"received": m.when, "new": m.waiting, "message": m.text} for m in found])
+        return
+    if not found:
+        render.success(err, "No messages yet.")
+        return
+    print("\n\n".join(message.text for message in found))
+
+
+@app.command("guide")
+def guide() -> None:
+    """Print what a Claude Code session needs to know to work with others through oo."""
+    print(agents.GUIDE, end="")
 
 
 @app.command("ui")

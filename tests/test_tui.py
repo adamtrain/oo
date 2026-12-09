@@ -2580,6 +2580,7 @@ def test_the_form_starts_with_what_oo_new_would_pick(world, monkeypatch):
         assert form.query_one("#pesterchum", Checkbox).value is True
         assert form.query_one("#gh-hosts", Checkbox).value is False
         assert form.query_one("#trust", Checkbox).value is False
+        assert form.query_one("#oo", Checkbox).value is True
         assert pilot.app.focused is form.query_one("#name", Input)
         # Another project offers its own classes.
         form.query_one("#project", Select).value = "p-2"
@@ -2599,6 +2600,8 @@ def test_the_form_creates_an_environment_the_way_oo_new_does(world):
         assert world.calls == [
             ("environment", "create", "p-1", "--class-id", "c-fr", "--name", "demo"),
             ("environment", "exec", "9999-new", *where, "git pull origin main"),
+            # oo goes in unless you untick it, for the sessions there to reach the others.
+            ("environment", "exec", "9999-new", *where, cli.INSTALL_OO),
             ("environment", "exec", "9999-new", *where, cli.check_out_script("sam/fde-9")),
         ]
         said = logged(pilot)
