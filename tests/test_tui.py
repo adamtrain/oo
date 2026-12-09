@@ -238,6 +238,10 @@ class World:
         self.merging: list[tuple[str, bool]] = []
         self.dequeued: list[str] = []
         self.wont_merge: github.GitHubError | None = None
+        # Each pull request whose box for the merge queue was ticked or unticked, and the
+        # comment the box is in, where it has one.
+        self.ticked: list[tuple[str, bool]] = []
+        self.box = ""
         self.watches: list[FakeWatch] = []  # every watch oo has set on an environment's sessions
         # What GitHub was given as judged each time it was asked, and what it has programs
         # saying, by comment ID. Then what Claude makes of each, or why it can't be asked.
@@ -290,6 +294,12 @@ class World:
         self.merging.append((id, on))
         if self.wont_merge:
             raise self.wont_merge
+
+    def tick(self, id, on=True):
+        if not self.box:
+            raise github.NoBox("Nothing under it has a box to tick for the merge queue.")
+        self.ticked.append((id, on))
+        return self.box
 
     def dequeue(self, id):
         self.dequeued.append(id)
@@ -374,6 +384,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(github, "detail", world.detail)
     monkeypatch.setattr(github, "update_branch", world.update_branch)
     monkeypatch.setattr(github, "auto_merge", world.auto_merge)
+    monkeypatch.setattr(github, "tick", world.tick)
     monkeypatch.setattr(github, "dequeue", world.dequeue)
     monkeypatch.setattr(ssh, "configured", lambda env_id: True)
     monkeypatch.setattr(
@@ -5431,6 +5442,101 @@ def test_g_then_a_takes_a_pull_request_out_of_the_merge_queue_once_you_mean_it(w
         fleet(pilot)._github_answered(dict(world.github), time.monotonic() - 60)
         assert rows(pilot)[0][5] == ""
         assert "out of the merge queue\n" not in logged(pilot).replace("✓ Took", "")
+
+    drive(scenario)
+
+
+def test_g_then_a_ticks_the_box_of_a_merge_queue_that_isnt_githubs(world):
+    waiting = PullRequest(7, "open", PR_URL, title="Add it", id="PR_7", mine=True, box="IC_1")
+    world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        assert not blue(pilot)
+        menu = await on_github(pilot, "a")
+        assert menu.things[0][2] == "Have the merge queue take it once it can"
+        await until(pilot, lambda: world.ticked, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked == [("PR_7", True)] and world.merging == []
+        assert "✓ The merge queue will take #7 on sam/busy once it can" in logged(pilot)
+        assert blue(pilot)
+        world.github["1111-busy"] = BranchStatus(pr=replace(waiting, ticked=True), pushed=True)
+        await asked_again(pilot)
+        assert blue(pilot)
+        # The same key unticks it.
+        menu = await on_github(pilot, "a")
+        assert menu.things[0][2] == "Take it back from the merge queue"
+        await until(pilot, lambda: len(world.ticked) == 2, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked[1] == ("PR_7", False)
+        assert "✓ Took #7 on sam/busy back from the merge queue" in logged(pilot)
+        assert not blue(pilot)
+        # Unticking it yourself isn't news when GitHub next answers.
+        world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+        await asked_again(pilot)
+        assert "it's out of the merge queue" not in logged(pilot)
+
+    drive(scenario)
+
+
+def test_one_thats_ready_has_its_box_ticked_or_unticked_only_once_you_say_so(world):
+    passed = github.Checks("passing", passed=3)
+    ready = PullRequest(7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1")
+    # GitHub was told to merge it before the queue changed hands, which counts for nothing.
+    world.github["1111-busy"] = BranchStatus(pr=replace(ready, automerge=True), pushed=True)
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        assert not blue(pilot)
+        await on_github(pilot, "a")
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen) and asked.key == "y"
+        assert asked.question == "Put #7 on sam/busy in the merge queue?"
+        await pilot.press("y")
+        await until(pilot, lambda: world.ticked, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked == [("PR_7", True)] and world.merging == []
+        world.github["1111-busy"] = BranchStatus(pr=replace(ready, ticked=True), pushed=True)
+        await asked_again(pilot)
+        await on_github(pilot, "a")
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen) and asked.key == "Y"
+        assert asked.question == "Take #7 on sam/busy back from the merge queue?"
+        await pilot.press("Y")
+        await until(pilot, lambda: len(world.ticked) == 2, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked[1] == ("PR_7", False)
+
+    drive(scenario)
+
+
+def test_a_box_that_went_unseen_is_ticked_when_github_wont_merge_it_itself(world):
+    waiting = PullRequest(7, "open", PR_URL, id="PR_7")
+    world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+    world.wont_merge = github.GitHubError("Auto merge is not allowed for this repository")
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        await on_github(pilot, "a")
+        await until(pilot, lambda: world.ticked, "GitHub to be asked")
+        await settle(pilot)
+        assert world.merging == [("PR_7", True)] and world.ticked == [("PR_7", True)]
+        assert "✓ The merge queue will take #7 on sam/busy once it can" in logged(pilot)
+        assert "Couldn't" not in logged(pilot) and blue(pilot)
+
+    drive(scenario)
+
+
+def test_the_merge_queue_unticking_a_pull_requests_box_is_bad_news(world):
+    waiting = PullRequest(7, "approved", PR_URL, id="PR_7", box="IC_1", ticked=True)
+    world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert blue(pilot)
+        world.github["1111-busy"] = BranchStatus(pr=replace(waiting, ticked=False), pushed=True)
+        await asked_again(pilot)
+        assert "! #7 on sam/busy: it's out of the merge queue" in logged(pilot)
+        assert not blue(pilot)
 
     drive(scenario)
 

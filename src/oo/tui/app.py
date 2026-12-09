@@ -82,8 +82,9 @@ NEW, NEW_FOR = " (new)", timedelta(minutes=5)
 NO_PR = "-"
 # What the key of a group's heading in the list starts with, ahead of the group's name.
 GROUP = "group:"
-# What can be changed about how a pull request merges: GitHub is to merge it itself once it
-# can, or isn't any more, or it comes out of the merge queue.
+# What can be changed about how a pull request merges: it's to merge once it can, or isn't
+# any more, or it comes out of GitHub's merge queue. Merging once it can is GitHub doing it
+# itself, or where the merge queue isn't GitHub's own, the queue's box on it being ticked.
 ON, OFF, OUT = "on", "off", "out"
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Agents", "Attention", "Review", "Active", "CI", "Changes")
@@ -850,8 +851,10 @@ class FleetScreen(Screen[None]):
                 said.append("it's in the merge queue")
             elif new.open and old.queued is not None and not waiting:
                 said.append("it's out of the merge queue")
-            if old.automerge and not new.automerge and new.open and not waiting:
-                said.append("GitHub won't be merging it itself any more")
+            if old.asked and not new.asked and new.open and not waiting:
+                # A box that's come unticked is the queue letting go of it, or never taking it.
+                gone = "it's out of the merge queue"
+                said.append(gone if new.box else "GitHub won't be merging it itself any more")
             if new.reviews and old.reviews and new.reviews.threads > old.reviews.threads:
                 more = new.reviews.threads - old.reviews.threads
                 said.append(f"{more} new review thread{'' if more == 1 else 's'}")
@@ -1047,7 +1050,10 @@ class FleetScreen(Screen[None]):
             doing[menu.MERGE] = "Take it out of the merge queue"
             missing[menu.UPDATE] = "the merge queue sees to that"
         else:
-            if pull.automerge:
+            if pull.box:
+                stop, start = "Take it back from the merge queue", "Have the merge queue take it"
+                doing[menu.MERGE] = stop if pull.ticked else f"{start} once it can"
+            elif pull.automerge:
                 doing[menu.MERGE] = "Stop GitHub merging it once it can"
             if not pull.failing:
                 missing[menu.UPDATE] = "its checks haven't failed"
@@ -1079,8 +1085,13 @@ class FleetScreen(Screen[None]):
         """Have GitHub merge `env`'s pull request itself once it can, as its Enable auto-merge
         button does, or stop it doing that. One in the merge queue is taken out of it.
 
+        Where the merge queue isn't GitHub's own, and the pull request has that queue's box
+        on it, the box is ticked or unticked instead, which comes to the same.
+
         It asks first where saying yes does something at once: taking one out of the queue,
-        or turning it on for one that's ready where there's a queue, which puts it in.
+        or turning it on for one that's ready where there's a queue, which puts it in. A
+        queue that isn't GitHub's doesn't say what's in it, so one that's ready with its box
+        ticked is taken to be.
         """
         pull, status = self._pull(env), self._status(env)
         if pull is None or not pull.open:
@@ -1095,7 +1106,14 @@ class FleetScreen(Screen[None]):
                 f"It loses its place there, {place}.",
                 yes="Take it out",
             )
-        elif pull.ready and not pull.automerge and status and status.queue is not None:
+        elif pull.box and pull.ready and pull.ticked:
+            change = OFF
+            asked = ConfirmScreen(
+                f"Take {where} back from the merge queue?",
+                "It's approved and passing, so it's likely in there, and loses its place.",
+                yes="Take it back",
+            )
+        elif pull.ready and not pull.asked and (pull.box or (status and status.queue is not None)):
             change = ON
             asked = ConfirmScreen(
                 f"Put {where} in the merge queue?",
@@ -1103,7 +1121,7 @@ class FleetScreen(Screen[None]):
                 note="It's approved and passing, so it goes in now.",
             )
         else:
-            self.spawn(partial(self._merge, env, pull, OFF if pull.automerge else ON))
+            self.spawn(partial(self._merge, env, pull, OFF if pull.asked else ON))
             return
 
         def answered(yes: bool | None) -> None:
@@ -1113,41 +1131,73 @@ class FleetScreen(Screen[None]):
         self.app.push_screen(asked, answered)
 
     def _merge(self, env: Env, pull: PullRequest, change: str) -> None:
-        """Have GitHub make the `change`, and say how it went. Runs off to one side."""
+        """Have GitHub make the `change`, and say how it went. Runs off to one side.
+
+        A pull request with the merge queue's box on it has that ticked or unticked. So has
+        one GitHub won't merge itself, if it turns out to have the box after all: GitHub
+        only sends some of what's under a pull request, so the box can go unseen.
+        """
         where = f"#{pull.number} on {render.names([env])}"
+        box = pull.box
         doing, couldnt = {
             ON: (f"Turning auto-merge on for {where}…", "Couldn't turn auto-merge on for"),
             OFF: (f"Turning auto-merge off for {where}…", "Couldn't turn auto-merge off for"),
             OUT: (f"Taking {where} out of the merge queue…", "Couldn't dequeue"),
         }[change]
+        if box and change != OUT:
+            doing, couldnt = {
+                ON: (f"Asking the merge queue to take {where}…", "Couldn't queue"),
+                OFF: (f"Taking {where} back from the merge queue…", "Couldn't dequeue"),
+            }[change]
         self.say.doing(doing)
         try:
             if change == OUT:
                 github.dequeue(pull.id)
+            elif box:
+                github.tick(pull.id, on=change == ON)
             else:
-                github.auto_merge(pull.id, on=change == ON)
+                try:
+                    github.auto_merge(pull.id, on=change == ON)
+                except (github.Clean, github.NoGh):
+                    raise
+                except GitHubError as e:
+                    if change != ON:
+                        raise
+                    try:
+                        box = github.tick(pull.id)
+                    except github.NoBox:
+                        raise e from None
         except github.Clean:
             ready = f"{where} can be merged as it stands, so GitHub has nothing to wait for."
             self.on_ui(self._not_updated, ready, False)
         except GitHubError as e:
             self.on_ui(self._not_updated, f"{couldnt} {where}.", False, str(e))
         else:
-            self.on_ui(self._merge_changed, env, pull, change)
+            self.on_ui(self._merge_changed, env, pull, change, box)
         finally:
             self.say.doing("")
 
-    def _merge_changed(self, env: Env, pull: PullRequest, change: str) -> None:
+    def _merge_changed(self, env: Env, pull: PullRequest, change: str, box: str = "") -> None:
+        """Say that `change` was made. `box` is the comment the merge queue's box is in, if
+        ticking or unticking that is how it was."""
         where = f"#{pull.number} on {render.names([env])}"
         said = {
             ON: f"GitHub will merge {where} itself once it can",
             OFF: f"GitHub won't merge {where} itself any more",
             OUT: f"Took {where} out of the merge queue",
         }[change]
+        if box and change != OUT:
+            said = {
+                ON: f"The merge queue will take {where} once it can",
+                OFF: f"Took {where} back from the merge queue",
+            }[change]
         self.log_line(render.success_line(said))
         self.toast(f"{said}.", title="Pull request")
         # What's on the screen says so right away, and GitHub is asked next time round. An
         # answer it was already putting together is from before this, so it's put right.
         now: dict[str, Any] = {"automerge": change == ON}
+        if box and change != OUT:
+            now = {"box": box, "ticked": change == ON}
         if change == OUT:
             now["queued"] = None
         self._ours[self._address(env, pull)] = (time.monotonic(), now)

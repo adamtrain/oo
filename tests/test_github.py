@@ -287,6 +287,117 @@ def test_a_pull_request_is_taken_out_of_the_merge_queue(gh):
         github.dequeue("PR_12")
 
 
+# What a merge queue that isn't GitHub's own leaves under a pull request, as it's first made.
+BOX = """<!-- merge-queue:v1 -->
+**Merge queue:** not queued — tick the box below to add this PR to the queue.
+
+- [ ] Add to merge queue
+- [ ] Jump to the front of the queue
+
+<sub>Tick the first box to add this PR to the merge queue, and untick it to take it out.</sub>
+"""
+TICKED = BOX.replace("- [ ] Add", "- [x] Add")
+
+
+def under(body: str, id: str = "IC_1", by: str = "Bot") -> dict:
+    return {"id": id, "body": body, "author": {"__typename": by}}
+
+
+def test_a_pull_request_knows_of_the_merge_queues_box_and_whether_its_ticked():
+    def found(*comments: dict, **more: dict) -> tuple[str, bool, bool]:
+        pr = PullRequest.from_json({**MORE, "comments": {"nodes": list(comments)}, **more})
+        return pr.box, pr.ticked, pr.asked
+
+    assert found(under(BOX)) == ("IC_1", False, False)
+    assert found(under(TICKED)) == ("IC_1", True, True)
+    # It's told by the box and the queue being named, so the rest can be worded anyhow.
+    assert found(under("Merge queue\n\n* [X] Queue it\n")) == ("IC_1", True, True)
+    assert found(under("- [x] Add to the merge-queue")) == ("IC_1", True, True)
+    # Only the first box is gone by.
+    jumping = BOX.replace("- [ ] Jump", "- [x] Jump")
+    assert found(under(jumping)) == ("IC_1", False, False)
+    # A person's comment isn't it, nor a program's that has boxes for something else, or
+    # that names the queue with no box.
+    assert found(under(TICKED, by="User")) == ("", False, False)
+    assert found(under("- [x] Tests added\n\nThen it can go in the merge queue.")) == (
+        "",
+        False,
+        False,
+    )
+    assert found(under("**Merge queue:** merged.")) == ("", False, False)
+    assert found(under("Coverage is up."), under(TICKED, "IC_2")) == ("IC_2", True, True)
+    # It's found among the first few under one with more than GitHub sends the last of.
+    assert found(under("LGTM", by="User"), opening={"nodes": [under(TICKED, "IC_0")]})[0] == "IC_0"
+    # Where there's a box, GitHub isn't the one merging, whatever it was told before.
+    stale = {"autoMergeRequest": {"enabledAt": "2026-09-30T12:00:00Z"}}
+    assert found(under(BOX), **stale) == ("IC_1", False, False)
+    assert PullRequest.from_json({**MORE, **stale, "state": "OPEN"}).asked
+    assert PullRequest(1, "open", "u", box="IC_1", ticked=True).merging
+    assert not PullRequest(1, "merged", "u", box="IC_1", ticked=True).merging
+
+
+def test_the_merge_queues_box_is_never_judged():
+    rewritten = {
+        **under(TICKED),
+        "createdAt": "2026-09-30T12:00:00Z",
+        "lastEditedAt": "2026-10-01T12:00:00Z",
+    }
+    report = {**under("Coverage is up.", "IC_2"), "createdAt": "2026-09-30T12:00:00Z"}
+    pr = {**MORE, "comments": {"nodes": [rewritten, report]}}
+    assert [id for id, _ in PullRequest.from_json(pr, judged={}).unjudged] == ["IC_2"]
+    assert [id for id, _ in github.parse_detail(pr, judged={}).unjudged] == ["IC_2"]
+
+
+def test_ticking_the_merge_queues_box_changes_that_box_and_nothing_else(gh):
+    other = under("Coverage is up.", "IC_0")
+    gh.answer = {
+        "data": {
+            "node": {
+                "opening": {"nodes": [other, under(BOX)]},
+                "comments": {"nodes": [under(BOX)]},
+            },
+            "updateIssueComment": {"issueComment": {"id": "IC_1"}},
+        }
+    }
+    assert github.tick("PR_12") == "IC_1"
+    read, wrote = gh.calls
+    assert "comments(first: 50)" in read[4] and read[5:] == ["-f", "id=PR_12"]
+    assert "updateIssueComment" in wrote[4]
+    assert wrote[5:] == ["-f", "id=IC_1", "-f", f"body={TICKED}"]
+    # Unticking it puts it back as it was, leaving a ticked box further down alone.
+    jumping = TICKED.replace("- [ ] Jump", "- [x] Jump")
+    gh.answer["data"]["node"] = {"comments": {"nodes": [under(jumping)]}}
+    github.tick("PR_12", on=False)
+    assert gh.calls[3][5:] == [
+        "-f",
+        "id=IC_1",
+        "-f",
+        f"body={BOX.replace('- [ ] Jump', '- [x] Jump')}",
+    ]
+    # One that's already as it's wanted is left alone.
+    github.tick("PR_12")
+    assert len(gh.calls) == 5 and "updateIssueComment" not in gh.calls[4][4]
+
+
+def test_github_says_when_the_merge_queues_box_cant_be_ticked(gh):
+    gh.answer = {"data": {"node": {"comments": {"nodes": [under("Coverage is up.")]}}}}
+    with pytest.raises(github.NoBox):
+        github.tick("PR_12")
+    assert len(gh.calls) == 1
+    gh.answer = {
+        "data": {"node": {"comments": {"nodes": [under(BOX)]}}},
+        "errors": [{"message": "Must have push access"}],
+    }
+    with pytest.raises(GitHubError, match="push access") as refused:
+        github.tick("PR_12")
+    assert not isinstance(refused.value, github.NoBox)
+    gh.answer = {"errors": [{"message": "Could not resolve to a node"}]}
+    with pytest.raises(GitHubError, match="resolve"):
+        github.tick("PR_12")
+    with pytest.raises(GitHubError, match="which pull request"):
+        github.tick("")
+
+
 def commit(oid: str, when: str, generated: bool = False) -> dict:
     by = {"name": "GitHub", "email": "noreply@github.com"} if generated else {"name": "Sam"}
     parents = {"totalCount": 2 if generated else 1}

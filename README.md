@@ -352,6 +352,17 @@ where there's a queue, which goes straight in, and for one in the queue, which l
 place. Elsewhere GitHub turns down one that's ready as it stands, having nothing to wait
 for, and oo says so.
 
+Some repositories run a merge queue of their own in place of GitHub's, and put a comment
+under each pull request with a box to tick: ticking it puts the pull request in the queue
+once it's approved and passing, and unticking it takes it out. Where a pull request has
+that comment, `a` ticks or unticks its first box, and everything else is as above: its
+number is blue while the box is ticked, and oo asks first for one that's approved and
+passing. oo tells the comment by its being a program's, with a box in it on or under a
+line that names the merge queue, and goes by nothing else in it. Such a queue doesn't tell
+GitHub where a pull request is in it, so the list says nothing of its place, or of how long
+the queue is. When the queue unticks the box, as it does when it lets a pull request go,
+oo says it's out of the merge queue.
+
 ##### Updating a branch
 
 Once checks its merge waits on have failed, `g` then `m` has GitHub update the pull request's branch

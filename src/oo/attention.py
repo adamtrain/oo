@@ -102,7 +102,8 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
 
     A draft's failing checks aren't flagged: it's a draft because it isn't finished. And
     nothing at all is said of one in the merge queue: it's on its way, and wants nothing of
-    you. Nor is one GitHub is to merge itself said to be ready, for the same reason.
+    you. Nor is one GitHub is to merge itself said to be ready, for the same reason, or one
+    with the box ticked that has a merge queue GitHub doesn't run take it.
     """
     found = []
     if not pr.open or pr.queued is not None:
@@ -144,8 +145,9 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
         )
     if pr.conflicts:
         found.append(Flag("conflicts", "conflicts", f"#{pr.number} conflicts with its base."))
-    # One GitHub is to merge itself is on its way as soon as it's ready, with nothing for you to do.
-    if pr.ready and not held and not pr.automerge:
+    # One that's asked to merge once it can is on its way as soon as it's ready, with nothing
+    # for you to do.
+    if pr.ready and not held and not pr.asked:
         found.append(
             Flag(
                 "ready",

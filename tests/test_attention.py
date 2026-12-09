@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from conftest import raw_env
@@ -152,6 +153,10 @@ def test_one_github_is_to_merge_itself_isnt_said_to_be_ready():
     # What holds it up is still said.
     failing = pull(checks=Checks("failing", failed=1, passed=2), automerge=True)
     assert shorts(failing) == ["CI failing"]
+    # Nor is one with the box ticked for a merge queue that isn't GitHub's. Until it's
+    # ticked it is, even if GitHub was told to merge it before there was a box.
+    assert shorts(replace(ready, automerge=False, box="IC_1", ticked=True)) == []
+    assert shorts(replace(ready, box="IC_1")) == ["ready to merge"]
 
 
 def test_in_the_merge_queue_a_pull_request_wants_nothing_of_you():

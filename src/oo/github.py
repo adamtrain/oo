@@ -70,6 +70,43 @@ def _place(pr: dict[str, Any]) -> int | None:
     return place if isinstance(place, int) else None
 
 
+# Where a repository's merge queue isn't GitHub's own, whatever runs it leaves a comment on
+# each pull request with a box to tick, which is how one is put in the queue. That's told by
+# the comment being a program's, and by the merge queue being named by the end of the line
+# its first box is on. No more of it is gone by than that, since the rest may change.
+QUEUE = re.compile(r"merge[- ]queue", re.IGNORECASE)
+BOX = re.compile(r"^([ \t]*[-*+][ \t]+\[)([ xX])(\])", re.MULTILINE)
+
+
+def _box(comment: dict[str, Any]) -> bool | None:
+    """Whether the box that puts a pull request in the merge queue is ticked, in a comment
+    that has one. None if this one hasn't."""
+    body = comment.get("body")
+    if not isinstance(body, str) or _dig(comment, "author", "__typename") != "Bot":
+        return None
+    box = BOX.search(body)
+    if box is None:
+        return None
+    end = body.find("\n", box.end())
+    if not QUEUE.search(body if end < 0 else body[:end]):
+        return None
+    return box[2] != " "
+
+
+def _queue_box(pr: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
+    """The comment on a pull request with a box to tick for the merge queue, and whether
+    it's ticked. None if nothing GitHub sent of what's under it has one.
+
+    `opening` is the first few comments under it, where there are too many to send them all:
+    the box is usually there from when the pull request was opened.
+    """
+    for comment in (*_nodes(pr, "opening"), *_nodes(pr, "comments")):
+        ticked = _box(comment)
+        if ticked is not None and comment.get("id"):
+            return comment, ticked
+    return None
+
+
 def _generated(commit: dict[str, Any]) -> bool:
     """Whether GitHub made `commit` itself, merging the base in when asked to update the branch."""
     merge = (_dig(commit, "parents", "totalCount") or 0) > 1
@@ -318,7 +355,10 @@ def _unjudged(
         if _unresolved(thread, ignored)
         for comment in _nodes(thread, "comments")
     ]
-    said += [comment for comment in _nodes(pr, "comments") if _fresh(comment, since)]
+    # The merge queue's box is rewritten every time the pull request moves in the queue, and
+    # is never something to answer, so it isn't judged.
+    under = [comment for comment in _nodes(pr, "comments") if _box(comment) is None]
+    said += [comment for comment in under if _fresh(comment, since)]
     due = (c for c in said if _bot(c) and _wants(c, judged) is None)
     return tuple({c["id"]: _written(c) for c in due}.items())
 
@@ -411,6 +451,10 @@ class PullRequest:
     base: str = ""  # the latest commit on the branch it's to be merged into
     mine: bool = False  # whether you opened it
     automerge: bool = False  # whether GitHub is to merge it itself, once it can
+    # Where the merge queue isn't GitHub's own: the comment on it that has the box to tick
+    # to put it in the queue, by GitHub's ID for it, and whether the box is ticked.
+    box: str = ""
+    ticked: bool = False
     # What programs have said on it that hasn't been judged yet: each comment's ID, and when
     # it was written. They're kept from you until it has.
     unjudged: tuple[tuple[str, str], ...] = ()
@@ -420,10 +464,17 @@ class PullRequest:
         return self.state in ("draft", "open", "approved", STALE, "changes requested")
 
     @property
+    def asked(self) -> bool:
+        """Whether it's been asked to merge once it can. Where it has a box to tick for the
+        merge queue that's the box being ticked, whatever GitHub was told before there was
+        one: GitHub isn't doing the merging there. Otherwise GitHub is to merge it itself."""
+        return self.ticked if self.box else self.automerge
+
+    @property
     def merging(self) -> bool:
-        """Whether its merge is in GitHub's hands: it's open, and in the merge queue or GitHub
-        is to merge it itself once it can."""
-        return self.open and (self.automerge or self.queued is not None)
+        """Whether its merge is out of your hands: it's open, and in the merge queue or
+        asked to merge once it can."""
+        return self.open and (self.asked or self.queued is not None)
 
     @property
     def failing(self) -> bool:
@@ -456,6 +507,7 @@ class PullRequest:
     ) -> PullRequest:
         state = (data.get("state") or "").lower()
         reviews = Reviews.from_json(data, ignored, judged)
+        box = _queue_box(data)
         asked = _asked(data)
         if asked is None:
             asked = data.get("reviewDecision") == "CHANGES_REQUESTED"
@@ -487,6 +539,8 @@ class PullRequest:
             base=_dig(data, "baseRef", "target", "oid") or "",
             mine=data.get("viewerDidAuthor") is True,
             automerge=isinstance(data.get("autoMergeRequest"), dict),
+            box=box[0]["id"] if box else "",
+            ticked=bool(box and box[1]),
             unjudged=_unjudged(data, ignored or {}, judged),
         )
 
@@ -533,8 +587,9 @@ BRIEF = (
 MORE = (
     " id headRefOid baseRef { target { oid } } viewerDidAuthor"
     " title mergeable updatedAt reviewRequests { totalCount }"
-    " comments(last: 30) { totalCount nodes { id createdAt lastEditedAt viewerDidAuthor"
+    " comments(last: 30) { totalCount nodes { id body createdAt lastEditedAt viewerDidAuthor"
     " author { __typename } reactionGroups { viewerHasReacted } } }"
+    " opening: comments(first: 5) { nodes { id body author { __typename } } }"
     " mergeQueueEntry { position mergeQueue { entries { totalCount } } }"
     " autoMergeRequest { enabledAt }"
     " latestReviews(first: 30) { nodes { state submittedAt author { login } commit { oid } } }"
@@ -760,7 +815,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     number url state
     mergeQueueEntry { position mergeQueue { entries { totalCount } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { @contexts } } } }
-    comments(last: 30) { nodes { id createdAt lastEditedAt viewerDidAuthor
+    comments(last: 30) { nodes { id body createdAt lastEditedAt viewerDidAuthor
       author { __typename } reactionGroups { viewerHasReacted } } }
     reviewThreads(last: 50) { nodes { id isResolved path line
       comments(first: 30) { totalCount nodes { id createdAt lastEditedAt body
@@ -1075,6 +1130,53 @@ def auto_merge(id: str, on: bool = True) -> None:
         if "clean status" in str(e).lower():
             raise Clean(str(e)) from e
         raise
+
+
+# Everything under a pull request that could have the merge queue's box in it, from both ends.
+BOXES = (
+    "query($id: ID!) { node(id: $id) { ... on PullRequest {"
+    " opening: comments(first: 50) { nodes { id body author { __typename } } }"
+    " comments(last: 50) { nodes { id body author { __typename } } } } } }"
+)
+TICK = (
+    "mutation($id: ID!, $body: String!) { updateIssueComment(input: {id: $id, body: $body})"
+    " { issueComment { id } } }"
+)
+
+
+class NoBox(GitHubError):
+    """Nothing under the pull request has a box to tick for the merge queue."""
+
+
+def tick(id: str, on: bool = True) -> str:
+    """Tick the box that puts a pull request in a merge queue GitHub doesn't run, as you
+    would on its page, or with `on` false, untick it, which takes it out or stops it going in.
+
+    The comment is read afresh first, and sent back with only the box's mark changed: what
+    runs the queue rewrites the rest as the pull request moves. The other boxes in it are
+    left as they are. Nothing is sent if the box is already as it's wanted.
+
+    `id` is GitHub's own for the pull request. Gives the ID of the comment the box is in.
+    Raises NoBox if nothing under it has one, and GitHubError if GitHub won't.
+    """
+    if not shutil.which("gh"):
+        raise NoGh("gh isn't installed.")
+    if not id:
+        raise GitHubError("GitHub hasn't said which pull request that is yet.")
+    data, problem = _gh(BOXES, id=id)
+    pr = _dig(data, "data", "node")
+    if not isinstance(pr, dict):
+        errors = [e.get("message", "") for e in data.get("errors") or [] if isinstance(e, dict)]
+        raise GitHubError("; ".join(e for e in errors if e) or problem or "GitHub didn't answer.")
+    found = _queue_box(pr)
+    if found is None:
+        raise NoBox("Nothing under it has a box to tick for the merge queue.")
+    comment, ticked = found
+    if ticked != on:
+        body = BOX.sub(lambda box: f"{box[1]}{'x' if on else ' '}{box[3]}", comment["body"], 1)
+        wouldnt = f"GitHub wouldn't {'tick' if on else 'untick'} the merge queue's box."
+        _change(TICK, "updateIssueComment", wouldnt, id=comment["id"], body=body)
+    return comment["id"]
 
 
 def dequeue(id: str) -> None:
