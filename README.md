@@ -1245,7 +1245,7 @@ time. To choose, use the options or set them in your shell profile:
 | **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **pesterchum** | `--pesterchum` | `OO_PESTERCHUM` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **oo** | `--oo` | `OO_OO` | Nothing as an option, `1` as a variable. Off unless you ask, and ticked in `oo ui`'s form |
-| **Trust the repo** | `--trust` | `OO_TRUST` | Nothing as an option, `1` as a variable. Off unless you ask |
+| **Trust the repo** | `--trust` | `OO_TRUST` | Nothing as an option, `1` as a variable. Off unless you ask, and ticked in `oo ui`'s form |
 | **Group** | `-g, --group` | | A [group](#groups) of yours, by name. A new name makes the group |
 
 | **Branch** | `-b, --branch` | | A branch on GitHub, or a new one to start, like `adam/fde-123` |
@@ -1280,10 +1280,12 @@ waits there. To answer both ahead for each new environment, set `OO_TRUST=1` in 
 profile. `oo new` then writes your answers where Claude Code keeps them in the environment: the
 folder as trusted in `~/.claude.json`, and every server in the repo's `.mcp.json` as turned on in
 its `.claude/settings.local.json`, which git is told to ignore if it doesn't already. `--trust`
-does it for one environment, and `--no-trust` skips it for one. They're the same answers you'd
-give in the session, and they let the repo's own Claude Code settings, hooks and MCP servers
-run without asking, so turn it on for projects that are yours. Signing in is still yours to
-do, in the first session there: `/login`, and `u` in `oo ui` copies the link it shows.
+does it for one environment, and `--no-trust` skips it for one. The form in `oo ui` has it
+ticked unless you untick it, and `OO_TRUST=0` has it start unticked. They're the same answers
+you'd give in the session, and they let the repo's own Claude Code settings, hooks and MCP
+servers run without asking, so leave it on for projects that are yours, and untick it for one
+that isn't. Signing in is still yours to do, in the first session there: `/login`, and `u` in
+`oo ui` copies the link it shows.
 
 To have `gh` signed in on each new environment as it is on your machine, set `OO_GH_HOSTS=1` in
 your shell profile. `oo new` then copies your `~/.config/gh/hosts.yml` to the same place in the
@@ -1336,7 +1338,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_OO` | Set to `1` to have `oo new` install oo in each new environment, for [its sessions to reach the others](#sessions-that-work-together). Set to `0` to have the form in `oo ui` start with it unticked |
 | `OO_ONA_TOKEN` | Your Ona personal access token, for oo to be you with wherever it runs, [an environment included](#sessions-that-work-together). It's handed to each `ona` oo runs, and never written down |
-| `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, so its first session doesn't stop to ask |
+| `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, so its first session doesn't stop to ask. Set to `0` to have the form in `oo ui` start with it unticked |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add whenever oo runs Claude Code, like `--permission-mode acceptEdits`, in place of the auto mode it's otherwise in. `oo ui`'s settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |

@@ -102,7 +102,8 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
             )
             yield Checkbox(
                 "Have Claude Code trust the repo in it",
-                value=ops.flag_set(TRUST_VAR),
+                # On unless you've said otherwise, as a session nobody has open waits to be asked.
+                value=not ops.flag_unset(TRUST_VAR),
                 id="trust",
                 compact=True,
             )

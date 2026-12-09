@@ -2056,6 +2056,8 @@ def test_the_form_creates_an_environment_the_way_oo_new_does(world):
             ("environment", "exec", "9999-new", *where, "git pull origin main"),
             # oo goes in unless you untick it, for the sessions there to reach the others.
             ("environment", "exec", "9999-new", *where, cli.INSTALL_OO),
+            # And Claude Code there trusts the repo, so its first session doesn't wait to be asked.
+            ("environment", "exec", "9999-new", "--timeout", "120", *where[2:], cli.TRUST),
             ("environment", "exec", "9999-new", *where, cli.check_out_script("sam/fde-9")),
         ]
         said = logged(pilot)
