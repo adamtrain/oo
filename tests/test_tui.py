@@ -268,7 +268,7 @@ class World:
         self.unreachable: set[str] = set()  # the environments ssh can't get to
         self.forgotten: set[str] = set()  # the conversations Claude Code can no longer find
 
-    def lookup(self, envs, more=False, ignored=None, blocking=(), judged=None):
+    def lookup(self, envs, more=False, ignored=None, blocking=(), judged=None, stacked=None):
         """What GitHub says of each branch. What's been judged since is no longer unjudged."""
         self.judged.append(dict(judged or {}))
         found = dict(self.github)
@@ -2298,6 +2298,23 @@ def test_blanks_start_with_what_oo_knows_and_what_you_fill_in_is_copied(library)
         await settle(pilot)
         assert library == ["Review #7 on sam/busy. Focus on types."]
         assert isinstance(pilot.app.screen, FleetScreen)
+
+    drive(scenario)
+
+
+def test_a_long_prompt_wraps_inside_the_box_it_is_filled_in(library, tmp_path):
+    (tmp_path / "prompts" / "long.md").write_text("# Long\n\n" + "word " * 60)
+
+    async def scenario(pilot: Pilot) -> None:
+        await open_library(pilot)
+        await pilot.press(*"long", "enter")
+        await pilot.pause()
+        fill = pilot.app.screen
+        assert isinstance(fill, FillScreen)
+        box = fill.query_one(".box").content_region
+        preview = fill.query_one("#preview").region
+        assert box.contains_region(preview)
+        assert fill.query_one("#body").region.height > 1
 
     drive(scenario)
 

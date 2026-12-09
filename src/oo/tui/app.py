@@ -222,6 +222,8 @@ class FleetScreen(Screen[None]):
         # accord, by address. Then the commit each one's branch was last updated from, and
         # how many times running oo has updated each without being asked.
         self.manual: set[str] = store.load_manual()
+        # What each pull request seen in a stack was stacked on, by address, until it's done.
+        self.stacked: dict[str, str] = store.load_stacked()
         self._updated: dict[str, str] = {}
         # The commit of its base that each one's branch already had all of, when GitHub
         # said there was nothing to update it with: it's updated once its base moves on.
@@ -710,6 +712,7 @@ class FleetScreen(Screen[None]):
                 ignored=dict(self.oo.ignored),
                 blocking=self.settings.blocking,
                 judged=self.oo.verdicts(),
+                stacked=dict(self.stacked),
             )
         except NoGh:
             self._no_gh = True
@@ -780,6 +783,9 @@ class FleetScreen(Screen[None]):
             return  # asked before it shut down, and answered after
         found = self._with_ours(found, sent or time.monotonic())
         before, self.github, self._github_problem = self.github, found, ""
+        if (seen := github.links(found.values())).items() - self.stacked.items():
+            self.stacked.update(seen)
+            store.save_stacked(self.stacked)
         back = self._put_back()
         if before is not None:
             self._news(before, found, back)  # the first answer is how things stand, not news
@@ -874,6 +880,9 @@ class FleetScreen(Screen[None]):
             self._caught_up = {k: v for k, v in self._caught_up.items() if k in watched}
             self._tries = {k: v for k, v in self._tries.items() if k in watched}
             strays = self.manual - watched
+            # What's remembered of a stack that's no longer showing is forgotten once it's done.
+            stacks = {pull.url for status in self.github.values() for pull in status.stack}
+            strays |= self.stacked.keys() - stacks
         ids = self.oo.ignored.keys() | self.oo.judged.keys() | self.oo.assumed.keys()
         self.spawn(partial(self._sweep, set(ids), strays, here, sessions))
 
@@ -914,6 +923,11 @@ class FleetScreen(Screen[None]):
         threads = done & self.oo.ignored.keys()
         comments = done & self.oo.judged.keys()
         pulls = shut & self.manual
+        stacked = shut & self.stacked.keys()
+        for upper in stacked:
+            del self.stacked[upper]
+        if stacked:
+            store.save_stacked(self.stacked)
         for thread in threads:
             del self.oo.ignored[thread]
         for comment in comments:
@@ -1432,9 +1446,20 @@ class FleetScreen(Screen[None]):
         self._ours = {key: ours for key, ours in self._ours.items() if ours[0] > sent}
         fixed = dict(found)
         for env_id, status in found.items():
-            pull, env = status.pr, envs.get(env_id)
-            if pull and env and (ours := self._ours.get(self._address(env, pull))):
-                fixed[env_id] = replace(status, pr=replace(pull, **ours[1]))
+            env = envs.get(env_id)
+            if env is None:
+                continue
+
+            def mended(pull: PullRequest, env: Env = env) -> PullRequest:
+                ours = self._ours.get(self._address(env, pull))
+                return replace(pull, **ours[1]) if ours else pull
+
+            stack = tuple(mended(pull) for pull in status.stack)
+            # Its own is the one in the stack, so the two stay the same.
+            own = next((p for p, q in zip(stack, status.stack) if q is status.pr), None)
+            pr = own or (mended(status.pr) if status.pr else None)
+            if pr is not status.pr or stack != status.stack:
+                fixed[env_id] = replace(status, pr=pr, stack=stack)
         return fixed
 
     # Keeping bk signed in.
@@ -2437,7 +2462,10 @@ class OoApp(App[None]):
     #shelves { height: 1fr; margin-top: 1; }
     #names { width: 2fr; height: 100%; }
     #preview { width: 3fr; height: 1fr; padding: 0 1; border-left: solid $panel; }
-    FillScreen #preview { border-left: none; border-top: solid $panel; margin-top: 1; }
+    /* Alone in its column, three parts of the width would be three times the box's. */
+    FillScreen #preview {
+        width: 1fr; border-left: none; border-top: solid $panel; margin-top: 1;
+    }
     FillScreen #given { height: auto; margin-top: 1; }
     FillScreen #given .row { margin-bottom: 0; }
     #none { height: 1fr; align: center middle; }
