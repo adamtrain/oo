@@ -137,6 +137,24 @@ def _stands(comment: dict[str, Any]) -> tuple[str, str]:
     return word, SENTENCE.split(note.strip(), 1)[0].rstrip(".")
 
 
+# A link in that line, and what the address of a site is and nothing more.
+LINK = re.compile(r"\[[^\]]*\]\(([^)\s]+)\)")
+SITE = re.compile(r"https://[A-Za-z0-9.-]+(?::\d+)?")
+
+
+def _site(comment: dict[str, Any], number: int) -> str:
+    """Where the merge queue's own site is, like `https://queue.example.com`, going by the
+    comment with its box: the line that says where the pull request has got to links to
+    its page there, which is told by the link ending in the pull request's number. Nothing
+    where there's no such link, or it isn't to a plain https address."""
+    line = STANDS.search(HIDDEN.sub("", comment.get("body") or ""))
+    for link in LINK.findall(line[1]) if line and number else ():
+        site = SITE.match(link)
+        if site and re.fullmatch(rf"(?:/[^/?#]*)*/{number}/?", link[site.end() :]):
+            return site[0]
+    return ""
+
+
 def _in_queue(stage: str) -> bool:
     """Whether a merge queue that isn't GitHub's has a pull request in it, going by its
     word for where that's got to."""
@@ -500,6 +518,8 @@ class PullRequest:
     # Its place in a merge queue that isn't GitHub's own, where that queue could be asked:
     # see `zippy`. Nothing where it couldn't, or the pull request isn't in the line.
     place: int = 0
+    # Where that queue's own site is, while its comment links to the pull request there.
+    site: str = ""
     id: str = ""  # what GitHub knows it by, which is what it takes to change anything about it
     head: str = ""  # the latest commit on its branch
     base: str = ""  # the latest commit on the branch it's to be merged into
@@ -624,6 +644,7 @@ class PullRequest:
             ticked=bool(box and box[1]),
             stage=stage,
             note=note,
+            site=_site(box[0], data.get("number", 0)) if box else "",
             unjudged=_unjudged(data, ignored or {}, judged),
         )
 

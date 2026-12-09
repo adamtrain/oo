@@ -398,21 +398,20 @@ to the branch since, or if you've changed the box yourself with `a`.
 
 Zippy is one such queue. Where a pull request is in its line, and how long the line is,
 are on Zippy's own site, which lets an Ona environment in as itself and nobody from
-outside. So once you've said where that site is, with `OO_ZIPPY`, oo asks it from inside
-one of the repository's environments that's running, over SSH, each time it has asked
-GitHub: the top line says `syncing Zippy` meanwhile. Then a pull request in the queue has
-its place after the queue's word for it, like `queued 3`, the corner under the list says
-how long the line is, like `mq length 78`, and taking one out says what place it loses.
+outside. So oo asks it from inside one of the repository's environments that's running,
+over SSH, each time it has asked GitHub: the top line says `syncing Zippy` meanwhile. Then
+a pull request in the queue has its place after the queue's word for it, like `queued 3`,
+the corner under the list says how long the line is, like `mq length 78`, and taking one
+out says what place it loses.
 
-```sh
-export OO_ZIPPY=https://zippy.example.com
-```
-
-It's asked only where a pull request has the queue's box under it, and only at the address
-you gave: the environment tells that site who it is, so oo never takes the address from
-anything written on a pull request. Who it is goes from `ona` to `curl` inside the
-environment, and doesn't come back to your machine. With no environment running to ask
-from, or no answer, the list has the queue's word alone, as it does without `OO_ZIPPY`.
+There's nothing to set up. Where the site is comes from the queue's comment, which links
+to the pull request's page there while it's in the queue: oo takes the address from that
+link, where it's a plain `https` one on the line that says where the pull request has got
+to, and ends in the pull request's own number. It keeps the address while it runs, so the
+corner goes on saying how long the line is once your pull request is out of it. The
+environment tells that site who it is, which goes from `ona` to `curl` inside the
+environment and doesn't come back to your machine. With no environment running to ask
+from, or no answer, the list has the queue's word alone.
 
 ##### Updating a branch
 
@@ -1226,7 +1225,6 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s groups and settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add whenever oo runs Claude Code, like `--permission-mode acceptEdits`, in place of the auto mode it's otherwise in. `oo ui`'s settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |
-| `OO_ZIPPY` | Where [Zippy](#zippy)'s site is, like `https://zippy.example.com`, for `oo ui` to ask it where your pull requests are in the merge queue, and how long that is |
 | `OO_SUMMARY_MODEL` | The model that writes each environment's summary in `oo ui`, instead of `haiku` |
 
 ## How it works

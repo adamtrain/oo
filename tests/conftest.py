@@ -77,6 +77,14 @@ def _clean_environment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _no_queue_seen(monkeypatch):
+    """Start each test knowing of no merge queue's site, whatever an earlier one saw."""
+    from oo import zippy
+
+    monkeypatch.setattr(zippy, "KNOWN", {})
+
+
+@pytest.fixture(autouse=True)
 def ssh_configs(monkeypatch, tmp_path):
     """Keep tests away from the real Claude desktop app's SSH connections."""
     from oo import claude

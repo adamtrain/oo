@@ -27,15 +27,17 @@ def said(*numbers: int, owner: str = "acme", repo: str = "widgets") -> str:
 
 
 def boxed(number: int, stage: str = "queued", **more) -> PullRequest:
-    said = {"box": "IC_1", "ticked": True, "stage": stage, **more}
+    """A pull request with the queue's box under it. In the queue, its comment links to
+    the queue's site."""
+    site = SITE if stage == "queued" else ""
+    said = {"box": "IC_1", "ticked": True, "stage": stage, "site": site, **more}
     return PullRequest(number, "approved", f"{URL}{number}", **said)
 
 
 @pytest.fixture
 def asked(monkeypatch):
-    """Zippy's site, set and answering: what was asked from which environment, and what it
-    says back, which is yours to change. None for an environment that can't ask."""
-    monkeypatch.setenv(zippy.VAR, SITE)
+    """Zippy's site, answering: what was asked from which environment, and what it says
+    back, which is yours to change. None for an environment that can't ask."""
     calls: list[tuple[str, str]] = []
     answers: dict[str, str | None] = {}
 
@@ -48,17 +50,6 @@ def asked(monkeypatch):
 
     monkeypatch.setattr(ssh, "capture", capture)
     return calls, answers
-
-
-def test_the_site_is_only_what_you_said_it_is(monkeypatch):
-    monkeypatch.delenv(zippy.VAR, raising=False)
-    assert zippy.site() == ""
-    monkeypatch.setenv(zippy.VAR, f" {SITE}/ ")
-    assert zippy.site() == SITE
-    # Only the plain address of a site: it goes in a command, and it's told who you are.
-    for odd in ("http://zippy.example.com", f"{SITE}/api", f"{SITE}; rm -rf ~", "$(whoami)"):
-        monkeypatch.setenv(zippy.VAR, odd)
-        assert zippy.site() == ""
 
 
 def test_the_line_is_each_pull_requests_place_and_how_many_there_are():
@@ -83,28 +74,49 @@ def test_what_isnt_this_repositorys_line_is_nothing():
 def test_asking_is_from_inside_an_environment_as_that_environment(asked):
     calls, answers = asked
     answers[""] = said(41, 7)
-    assert zippy.ask("e1", REPO) == Line({41: 1, 7: 2})
+    assert zippy.ask("e1", REPO, SITE) == Line({41: 1, 7: 2})
     [(env_id, command)] = calls
     assert env_id == "e1"
     # Who it is comes from Ona, made out to the site, and goes down a pipe to curl.
     assert command.startswith(f"ona idp token --audience {SITE} | ")
     assert command.endswith(f"curl -fsS -m 10 -H @- {SITE}/api/queue")
     answers[""] = None
-    assert zippy.ask("e1", REPO) is None  # the environment can't be reached, or it won't say
+    assert zippy.ask("e1", REPO, SITE) is None  # the environment can't be reached, or won't say
+    # Only the plain address of a site is asked: it goes in a command, and is told who you are.
+    answers[""] = said(41, 7)
+    for odd in ("", "http://zippy.example.com", f"{SITE}/api", f"{SITE}; rm -rf ~", "$(whoami)"):
+        assert zippy.ask("e1", REPO, odd) is None
+    assert len(calls) == 2
 
 
-def test_nothing_is_asked_until_you_say_where_the_site_is(asked, monkeypatch):
+def test_nothing_is_asked_until_the_queues_comment_has_said_where_its_site_is(asked):
     calls, answers = asked
     answers[""] = said(7)
-    monkeypatch.delenv(zippy.VAR)
-    statuses = {"e1": BranchStatus(pr=boxed(7))}
-    assert zippy.ask("e1", REPO) is None and not zippy.wanted(statuses) and calls == []
-    monkeypatch.setenv(zippy.VAR, SITE)
-    assert zippy.wanted(statuses)
-    # And only for a pull request with a merge queue's box: GitHub's own queue says it all.
-    plain = PullRequest(7, "approved", f"{URL}7", queued=3, queue=22)
-    assert not zippy.wanted({"e1": BranchStatus(pr=plain), "e2": BranchStatus()})
-    assert not zippy.wanted({"e1": BranchStatus(pr=replace(boxed(7), state="merged"))})
+    env = Env.from_json(raw_env("e1", "sam/in", "running"))
+    unqueued = boxed(7, stage="not queued")
+    statuses = {"e1": BranchStatus(pr=unqueued)}
+    assert not zippy.wanted([env], statuses)
+    assert zippy.placed([env], statuses) == statuses and calls == []
+    # In the queue, its comment links to its page on the site, which is where to ask.
+    queued = {"e1": BranchStatus(pr=boxed(7))}
+    assert zippy.wanted([env], queued)
+    assert zippy.placed([env], queued)["e1"].pr.place == 1
+    # And that's remembered once it's out again, for how long the line is.
+    answers[""] = said(41)
+    assert zippy.wanted([env], statuses)
+    assert zippy.placed([env], statuses)["e1"] == BranchStatus(
+        pr=replace(unqueued, queue=1), queue=1
+    )
+    assert [command.rsplit(" ", 1)[1] for _, command in calls] == [f"{SITE}/api/queue"] * 2
+    # Never for a pull request without a merge queue's box: GitHub's own queue says it all.
+    plain = PullRequest(7, "approved", f"{URL}7", queued=3, queue=22, site=SITE)
+    assert not zippy.wanted([env], {"e1": BranchStatus(pr=plain), "e2": BranchStatus()})
+    assert not zippy.wanted([env], {"e1": BranchStatus(pr=replace(boxed(7), state="merged"))})
+    # Or for another repository's, whose queue hasn't said where it is.
+    other = Env.from_json(
+        raw_env("e2", "sam/else", "running", repo="https://github.com/acme/gadgets")
+    )
+    assert not zippy.wanted([other], {"e2": BranchStatus(pr=boxed(7, stage="not queued"))})
 
 
 def test_each_pull_request_gets_its_place_and_the_repository_how_long_the_line_is(asked):

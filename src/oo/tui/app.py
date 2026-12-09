@@ -622,7 +622,7 @@ class FleetScreen(Screen[None]):
         except GitHubError as e:
             self.on_ui(self._github_failed, str(e))
             return
-        if zippy.wanted(found):
+        if zippy.wanted(envs, found):
             # A merge queue that isn't GitHub's says where each pull request is in its line,
             # and how long that is, only on its own site: asked next, and said apart.
             self.on_ui(self.asking, zippy.NAME)

@@ -364,6 +364,39 @@ def stands(line: str, ticked: bool = True) -> PullRequest:
     return PullRequest.from_json({**MORE, "comments": {"nodes": [under(body)]}})
 
 
+def test_the_merge_queues_comment_says_where_its_own_site_is():
+    def site(line: str, number: int = 12) -> str:
+        body = TICKED.replace("not queued — tick the box below to add this PR to the queue.", line)
+        return PullRequest.from_json(
+            {**MORE, "number": number, "comments": {"nodes": [under(body)]}}
+        ).site
+
+    link = "see its [position in the queue](https://zippy.example/prs/12)."
+    assert site(f"queued — {link}") == "https://zippy.example"
+    failed = "failed — queue CI failed on `89c1729`: [builds](https://ci.example/b/12345) failed;"
+    assert site(f"{failed} {link}") == "https://zippy.example"
+    assert site("queued — see its [position](https://zippy.example:8443/12/).") == (
+        "https://zippy.example:8443"
+    )
+    # Not while it isn't in the queue, when the comment has no such link.
+    assert site("not queued — tick the box below to add this PR to the queue.") == ""
+    # Only a link to this pull request there, at a plain https address.
+    assert site(f"queued — {link}", number=13) == ""
+    assert site(f"queued — {link}", number=2) == ""
+    for odd in (
+        "http://zippy.example/prs/12",
+        "https://zippy.example/prs/12?x=1",
+        "https://user@zippy.example/prs/12",
+        "https://zippy.example$(whoami)/prs/12",
+        "//zippy.example/prs/12",
+    ):
+        assert site(f"queued — see its [position in the queue]({odd}).") == ""
+    # And only from the line that says where it's got to, not from anywhere else in it.
+    elsewhere = TICKED + "\nSee [its page](https://elsewhere.example/prs/12).\n"
+    found = PullRequest.from_json({**MORE, "number": 12, "comments": {"nodes": [under(elsewhere)]}})
+    assert found.box and found.site == ""
+
+
 def test_the_merge_queues_comment_says_where_a_pull_request_has_got_to():
     def read(line: str, ticked: bool = True) -> tuple[str, bool, str]:
         found = stands(line, ticked)

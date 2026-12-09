@@ -5633,32 +5633,39 @@ def test_g_then_a_takes_one_out_of_a_merge_queue_that_isnt_githubs(world):
 def test_zippy_is_asked_after_github_for_the_place_and_how_long_the_line_is(world, monkeypatch):
     passed = github.Checks("passing", passed=3)
     queued = PullRequest(
-        7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True, stage="queued"
+        7,
+        "approved",
+        PR_URL,
+        id="PR_7",
+        checks=passed,
+        box="IC_1",
+        ticked=True,
+        stage="queued",
+        site="https://zippy.example.com",
     )
     world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
     world.box = "IC_1"
-    asked: list[tuple[str, tuple[str, str], str]] = []
+    asked: list[tuple[str, tuple[str, str], str, str]] = []
     apps: list[textual.app.App] = []
 
-    def ask(env_id, repo):
+    def ask(env_id, repo, site):
         # Said apart from GitHub at the end of the strip, while it's being asked.
         strip = ""
         if apps:
             time.sleep(0.2)
             strip = shown(apps[0].screen.query_one("#asking", Static))
-        asked.append((env_id, repo, strip))
+        asked.append((env_id, repo, site, strip))
         return zippy.Line({41: 1, 12: 2, 7: 3} | {n: n for n in range(100, 175)})
 
-    monkeypatch.setenv(zippy.VAR, "https://zippy.example.com")
     monkeypatch.setattr(zippy, "ask", ask)
 
     async def scenario(pilot: Pilot) -> None:
         await until(pilot, lambda: rows(pilot)[0][5] == "queued 3", "Zippy's answer")
         apps.append(pilot.app)
         await pilot.press("r")
-        await until(pilot, lambda: asked and asked[-1][2], "Zippy to be asked again")
-        assert asked[-1][:2] == ("1111-busy", ("acme", "widgets"))
-        assert asked[-1][2].endswith("syncing Zippy")
+        await until(pilot, lambda: asked and asked[-1][3], "Zippy to be asked again")
+        assert asked[-1][:3] == ("1111-busy", ("acme", "widgets"), "https://zippy.example.com")
+        assert asked[-1][3].endswith("syncing Zippy")
         corner = str(fleet(pilot).query_one("#detail", Static).border_title)
         assert corner == "mq length 78"
         await on_github(pilot, "a")

@@ -3,16 +3,18 @@ where each pull request is in it.
 
 On GitHub, Zippy says only that a pull request is queued, in its comment there. Where it's
 in the line is on Zippy's own site, which lets an Ona environment in as itself and nobody
-from outside. So the site is asked from inside one, over SSH, and only once you've said
-where it is: oo never takes that from anything written on a pull request, since it's where
-the environment says who it is.
+from outside. So the site is asked from inside one, over SSH.
+
+Where the site is comes from Zippy's comment, which links to the pull request's page there
+while it's in the queue. That's the comment whose box oo ticks, so it's trusted as far as
+that goes, and the environment tells the site who it is: only a plain https address is
+taken, only from the line that says where the pull request has got to, and only from a
+link that ends in the pull request's own number.
 """
 
 from __future__ import annotations
 
 import json
-import os
-import re
 import shlex
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
@@ -20,13 +22,14 @@ from typing import Any
 
 from . import ssh
 from .envs import Env
-from .github import REPO_URL, BranchStatus, PullRequest
+from .github import REPO_URL, SITE, BranchStatus, PullRequest
 from .ssh import SshError
 
 NAME = "Zippy"
-# Where Zippy's site is, like https://zippy.example.com. Nothing but that: no path.
-VAR = "OO_ZIPPY"
-SITE = re.compile(r"https://[A-Za-z0-9.-]+(?::\d+)?")
+# Where each repository's queue has been seen to be, for as long as oo runs: its comment
+# only links there while a pull request is in it, and how long the line is is worth
+# knowing the rest of the time too.
+KNOWN: dict[tuple[str, str], str] = {}
 # What the site lets an environment in by: who Ona says it is, made out to that site alone.
 # It goes from the one program to the other inside the environment, down a pipe, so it's on
 # no command line there and never comes back here.
@@ -37,13 +40,6 @@ ASK = (
 TIMEOUT = 15.0
 # How many environments to try asking from, before going without a repository's line.
 TRIES = 2
-
-
-def site() -> str:
-    """Where you've said Zippy's site is, or nothing if you haven't, or it isn't the plain
-    address of one."""
-    said = os.environ.get(VAR, "").strip().rstrip("/")
-    return said if SITE.fullmatch(said) else ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -80,12 +76,13 @@ def parse(said: str, repo: tuple[str, str]) -> Line | None:
     return Line(places)
 
 
-def ask(env_id: str, repo: tuple[str, str]) -> Line | None:
-    """`repo`'s line, asked for from inside the environment `env_id`. None where you haven't
-    said where Zippy's site is, or it can't be asked, or its queue isn't that repository's."""
-    if not (where := site()):
+def ask(env_id: str, repo: tuple[str, str], site: str) -> Line | None:
+    """`repo`'s line, asked of Zippy's `site` from inside the environment `env_id`. None
+    where that isn't the plain address of a site, or it can't be asked, or its queue isn't
+    that repository's."""
+    if not SITE.fullmatch(site):
         return None
-    command = ASK.format(site=shlex.quote(where))
+    command = ASK.format(site=shlex.quote(site))
     try:
         said = ssh.capture(env_id, command, failed="Zippy didn't answer.", timeout=TIMEOUT)
     except (SshError, OSError):
@@ -100,10 +97,26 @@ def _boxed(status: BranchStatus | None) -> PullRequest | None:
     return pull if pull is not None and pull.open and pull.box else None
 
 
-def wanted(statuses: Mapping[str, BranchStatus]) -> bool:
-    """Whether there's anything to ask Zippy: you've said where it is, and a pull request
-    among `statuses` has a merge queue's box."""
-    return bool(site()) and any(_boxed(status) for status in statuses.values())
+def _repos(
+    envs: list[Env], statuses: Mapping[str, BranchStatus]
+) -> dict[tuple[str, str], list[Env]]:
+    """The repositories to ask Zippy about, each with its environments that have a pull
+    request with the queue's box: those whose queue's site is known, from one of those
+    pull requests now or from one seen earlier."""
+    found: dict[tuple[str, str], list[Env]] = {}
+    for env in envs:
+        pull = _boxed(statuses.get(env.id))
+        if pull is not None and (match := REPO_URL.match(env.repo_url)):
+            found.setdefault((match[1], match[2]), []).append(env)
+            if pull.site:
+                KNOWN[match[1], match[2]] = pull.site
+    return {repo: boxed for repo, boxed in found.items() if repo in KNOWN}
+
+
+def wanted(envs: list[Env], statuses: Mapping[str, BranchStatus]) -> bool:
+    """Whether there's anything to ask Zippy: a pull request among `statuses` has a merge
+    queue's box, and where that queue's site is is known."""
+    return bool(_repos(envs, statuses))
 
 
 def placed(envs: list[Env], statuses: Mapping[str, BranchStatus]) -> dict[str, BranchStatus]:
@@ -115,16 +128,12 @@ def placed(envs: list[Env], statuses: Mapping[str, BranchStatus]) -> dict[str, B
     for choice. What can't be asked is done without.
     """
     found = dict(statuses)
-    by_repo: dict[tuple[str, str], list[Env]] = {}
-    for env in envs:
-        if _boxed(found.get(env.id)) and (match := REPO_URL.match(env.repo_url)):
-            by_repo.setdefault((match[1], match[2]), []).append(env)
-    for repo, boxed in by_repo.items():
+    for repo, boxed in _repos(envs, statuses).items():
         waiting = lambda env: bool((pull := found[env.id].pr) and pull.in_queue)  # noqa: E731
         running = sorted((env for env in boxed if env.running), key=lambda env: not waiting(env))
         line = None
         for env in running[:TRIES]:
-            if (line := ask(env.id, repo)) is not None:
+            if (line := ask(env.id, repo, KNOWN[repo])) is not None:
                 break
         if line is None:
             continue
