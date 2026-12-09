@@ -145,6 +145,7 @@ def test_the_real_tmux_types_a_message_at_a_prompt_and_leaves_it_for_a_session_a
 ):
     server = f"oo-test-{os.getpid()}-mail"
     monkeypatch.setattr(tmux, "SERVER", server)
+    monkeypatch.setattr(tmux, "TYPED", 0.1)
     monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -434,6 +435,7 @@ def test_the_real_watch_tells_of_the_last_messages_from_before_and_each_new_one_
     """The watch's own script, over a folder of messages, with no tmux server to list."""
     monkeypatch.setattr(tmux, "SERVER", f"oo-test-{uuid.uuid4().hex[:8]}")
     monkeypatch.setattr(tmux, "BACKLOG", 2)
+    monkeypatch.setattr(tmux, "WATCH_EVERY", 0.2)
     mail = tmp_path / tmux.MAIL
     for box in ("oo-1/new", "oo-1/seen", "oo-2/new", "oo-2/seen"):
         (mail / box).mkdir(parents=True)
@@ -643,6 +645,7 @@ def test_the_real_tmux_keeps_lists_and_ends_sessions(monkeypatch, tmp_path):
         assert (kept.state, kept.label) == ("waiting", "Fix / the build")
         # A watch says so too, and again when the session ends.
         monkeypatch.setattr(tmux, "BEAT_AFTER", 1)
+        monkeypatch.setattr(tmux, "WATCH_EVERY", 0.2)
         watching = subprocess.Popen(
             tmux.watching_script(), shell=True, stdout=subprocess.PIPE, text=True, env=env
         )
@@ -668,7 +671,8 @@ def test_the_real_tmux_ends_sessions_and_starts_them_again_where_they_left_off(
     find the conversation called `gone`."""
     server = f"oo-test-{uuid.uuid4().hex[:8]}"
     monkeypatch.setattr(tmux, "SERVER", server)
-    monkeypatch.setattr(tmux, "SETTLE", 1)
+    monkeypatch.setattr(tmux, "SETTLE", 0.3)
+    monkeypatch.setattr(tmux, "TYPED", 0.1)
     monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
@@ -826,7 +830,8 @@ def test_the_real_tmux_starts_a_session_unseen_and_types_at_its_prompt(monkeypat
     claude that asks for pastes to be marked and keeps what's typed at it."""
     server = f"oo-test-{uuid.uuid4().hex[:8]}"
     monkeypatch.setattr(tmux, "SERVER", server)
-    monkeypatch.setattr(tmux, "SETTLE", 1)
+    monkeypatch.setattr(tmux, "SETTLE", 0.3)
+    monkeypatch.setattr(tmux, "TYPED", 0.1)
     monkeypatch.delenv("OO_CLAUDE_ARGS", raising=False)
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()

@@ -5314,6 +5314,9 @@ def test_the_pilots_wait_is_still_the_one_these_tests_shorten():
     assert textual.pilot.wait_for_idle is wait and textual.app.wait_for_idle is wait
     assert {"SLEEP_GRANULARITY", "SLEEP_IDLE"} <= set(wait.__code__.co_names)
     assert textual._wait.SLEEP_GRANULARITY == 0.002
+    # It waits for what's being animated as well, which conftest.py has be nothing.
+    assert "wait_until_complete" in textual.app.App._press_keys.__code__.co_names
+    assert OoApp().animation_level == "none"
 
     # And once the app is idle it's over in about that long, not Textual's own fiftieth of a
     # second. The best of a few, since anything else going on only makes it longer.

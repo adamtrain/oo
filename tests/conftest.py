@@ -4,12 +4,17 @@ from typing import Any
 
 import pytest
 import textual._wait
+import textual.constants
 
 # Textual's pilot sleeps this long, at least twice over, after every key it presses, to see
 # whether the app has gone idle. At its usual fiftieth of a second, most of the time the tests
 # of oo ui took was spent asleep.
 textual._wait.SLEEP_GRANULARITY = 0.002
 textual._wait.SLEEP_IDLE = textual._wait.SLEEP_GRANULARITY / 20
+# It also waits, after every key, for anything Textual is animating to finish: the line under
+# a tab sliding along to the tab just opened takes a third of a second. Nothing here looks at
+# one half-way, so they're over at once.
+textual.constants.TEXTUAL_ANIMATIONS = "none"
 
 
 def raw_env(
