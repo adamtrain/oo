@@ -37,7 +37,7 @@ def in_the_new_one(script: str, timeout: str) -> tuple[str, ...]:
 CREATE = ("environment", "create", "p-1", "--class-id", "c-fr")
 PULL = in_the_new_one("git pull origin main", "600")
 CHECK_OUT = in_the_new_one(cli.check_out_script("pr-123-branch"), "600")
-INSTALL = in_the_new_one("cd && uv tool install git+https://github.com/adamtrain/pesterchum", "600")
+INSTALL = in_the_new_one(cli.INSTALL_PESTERCHUM, "600")
 TRUST = in_the_new_one(cli.TRUST, "120")
 INSTALL_OO = in_the_new_one(cli.INSTALL_OO, "600")
 CONNECT = ("environment", "ssh", "99999999-new")
@@ -1497,6 +1497,59 @@ def test_new_connects_anyway_when_oo_wont_install(calls, monkeypatch):
     assert "Couldn't install oo in the environment" in result.output
     assert "Installed oo" not in result.output
     assert calls == [CREATE, PULL, INSTALL_OO, CONNECT]
+
+
+def _install_where(tmp_path, tools: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    """Run the shell that installs oo with only `tools` to find, each a script of that name,
+    and a home of its own."""
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    for name, script in tools.items():
+        (bin_dir / name).write_text(f"#!/bin/sh\n{script}\n")
+        (bin_dir / name).chmod(0o755)
+    env = {"PATH": str(bin_dir), "HOME": str(tmp_path)}
+    return subprocess.run(
+        ["/bin/sh", "-c", cli.INSTALL_OO], capture_output=True, text=True, env=env, timeout=30
+    )
+
+
+# What stands in for uv's installer: it puts a uv under home that notes what it's asked.
+PUTS_UV_IN = """\
+/bin/mkdir -p "$HOME/.local/bin"
+/bin/cat > "$HOME/.local/bin/uv" <<'UV'
+#!/bin/sh
+echo "$*" >> "$HOME/uv.log"
+UV
+/bin/chmod +x "$HOME/.local/bin/uv"
+"""
+
+
+def test_installing_oo_installs_uv_first_where_there_is_none(tmp_path):
+    (tmp_path / "installer.sh").write_text(PUTS_UV_IN)
+    fetches = 'echo "$*" >> "$HOME/curl.log"; /bin/cat "$HOME/installer.sh"'
+    tools = {"curl": fetches, "sh": 'exec /bin/sh "$@"', "ona": "true"}
+    done = _install_where(tmp_path, tools)
+    assert done.returncode == 0, done.stderr
+    assert (tmp_path / "curl.log").read_text() == "-LsSf https://astral.sh/uv/install.sh\n"
+    assert (tmp_path / "uv.log").read_text() == "tool install git+https://github.com/adamtrain/oo\n"
+    assert cli.NO_ONA not in done.stdout
+
+
+def test_installing_oo_leaves_the_uv_thats_there_alone(tmp_path):
+    notes = 'echo "$*" >> "$HOME/uv.log"'
+    done = _install_where(tmp_path, {"uv": notes, "curl": 'echo "$*" >> "$HOME/curl.log"'})
+    assert done.returncode == 0, done.stderr
+    assert not (tmp_path / "curl.log").exists()
+    assert (tmp_path / "uv.log").read_text() == "tool install git+https://github.com/adamtrain/oo\n"
+    assert cli.NO_ONA in done.stdout  # it's said, since there's no ona here
+
+
+def test_installing_oo_fails_for_want_of_uv_with_nothing_to_fetch_it_with(tmp_path):
+    done = _install_where(tmp_path, {})
+    assert done.returncode != 0 and "uv" in done.stderr
+    # pesterchum is installed the same way, so it's given uv the same way.
+    rest = "cd && uv tool install git+https://github.com/adamtrain/pesterchum"
+    assert cli.WITH_UV + rest == cli.INSTALL_PESTERCHUM
 
 
 def test_new_installs_oo_every_time_once_the_variable_is_set(calls, monkeypatch):

@@ -1092,10 +1092,21 @@ def _pull(env: Env) -> bool:
     return True
 
 
+# Where uv's own installer comes from, and the shell that makes sure uv is there to install
+# a tool with: it's installed first in an environment that hasn't got it, under home, where
+# it puts the tools it installs too. An environment with neither curl nor wget to fetch it
+# with goes without, and what follows says that uv wasn't found.
+UV = "https://astral.sh/uv/install.sh"
+WITH_UV = (
+    'export PATH="$HOME/.local/bin:$PATH"; '
+    "command -v uv >/dev/null || { "
+    f"if command -v curl >/dev/null; then curl -LsSf {UV} | sh; "
+    f"elif command -v wget >/dev/null; then wget -qO- {UV} | sh; fi; }}; "
+)
 # Where pesterchum comes from, for uv to install as a tool.
 PESTERCHUM = "git+https://github.com/adamtrain/pesterchum"
 # The shell that installs it, from home so that the repo's own uv settings don't apply.
-INSTALL_PESTERCHUM = f"cd && uv tool install {PESTERCHUM}"
+INSTALL_PESTERCHUM = f"{WITH_UV}cd && uv tool install {PESTERCHUM}"
 # Seconds to give it: more than ona's default of 120, in case uv has a Python to fetch first.
 INSTALL_TIMEOUT = 600
 
@@ -1113,12 +1124,13 @@ def _install_pesterchum(env: Env) -> None:
         render.success(err, "Installed pesterchum", f"in {render.duration(done[0])}")
 
 
-# Where oo comes from, for uv to install as a tool, and the shell that installs it. It needs
-# ona, which Ona puts in every environment, and says so if that's ever missing.
+# Where oo comes from, for uv to install as a tool, and the shell that installs it, with uv
+# first if that's missing. It needs ona, which Ona puts in every environment, and says so
+# if that's ever missing.
 OO = "git+https://github.com/adamtrain/oo"
 NO_ONA = "ona isn't in this environment, and oo can't do anything there without it."
 INSTALL_OO = (
-    f"cd && uv tool install {OO} && "
+    f"{WITH_UV}cd && uv tool install {OO} && "
     f"{{ command -v ona >/dev/null || bash -lc 'command -v ona' >/dev/null || "
     f"echo {shlex.quote(NO_ONA)}; }}"
 )

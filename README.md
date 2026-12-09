@@ -1034,9 +1034,11 @@ the middle. A session's oo talks to Ona, and to the environment a message is for
 
 Two things have to be in an environment for that:
 
-- **oo itself.** `oo new --oo` installs it with `uv tool install`, from this repository, and
-  the form in `oo ui` has it ticked unless you untick it. `OO_OO=1` in your shell profile
-  does it every time from the command line. For environments you already have:
+- **oo itself.** `oo new --oo` installs it with `uv tool install`, from this repository,
+  and the form in `oo ui` has it ticked unless you untick it. An environment without uv
+  has that installed first, with [uv's own installer](https://docs.astral.sh/uv/), under
+  your home folder there. `OO_OO=1` in your shell profile does it every time from the
+  command line. For environments you already have:
   `oo c --all -- uv tool install git+https://github.com/adamtrain/oo`.
 - **Your Ona token, as `OO_ONA_TOKEN`.** An environment's own `ona` is signed in as the
   environment, and sees only itself. Make a personal access token in Ona, and keep it as an
@@ -1135,8 +1137,8 @@ To have [pesterchum](https://github.com/adamtrain/pesterchum) in each new enviro
 `OO_PESTERCHUM=1` in your shell profile. After the pull, whether or not it worked, `oo new` then
 runs `uv tool install git+https://github.com/adamtrain/pesterchum` in the environment, from your
 home folder there. `--pesterchum` does it for one environment, and `--no-pesterchum` skips it for
-one. If the install fails, say because `uv` isn't in the environment, oo shows what went wrong and
-connects anyway.
+one. An environment without uv has that installed first, with uv's own installer. If the
+install fails, oo shows what went wrong and connects anyway.
 
 The first Claude Code session in a new environment stops to ask whether you trust the repo's
 folder, and then which of the MCP servers the repo sets up to turn on. A session nobody has open
