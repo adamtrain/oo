@@ -186,8 +186,8 @@ class DetailsScreen(Screen[None]):
     def _in_queue(self) -> bool:
         """Whether its pull request is in the merge queue, going by whoever said so last."""
         listed = self.status.pr if self.status else None
-        return (listed is not None and listed.open and listed.queued is not None) or (
-            self.pull is not None and self.pull.queued is not None
+        return (listed is not None and listed.open and listed.in_queue) or (
+            self.pull is not None and self.pull.in_queue
         )
 
     # Who has the keyboard.

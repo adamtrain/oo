@@ -106,7 +106,7 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
     with the box ticked that has a merge queue GitHub doesn't run take it.
     """
     found = []
-    if not pr.open or pr.queued is not None:
+    if not pr.open or pr.in_queue:
         return found
     checks, reviews = pr.checks, pr.reviews
     if checks and checks.state == "failing" and pr.state != "draft":

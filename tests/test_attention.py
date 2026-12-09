@@ -164,6 +164,10 @@ def test_in_the_merge_queue_a_pull_request_wants_nothing_of_you():
     queued = pull("approved", checks=failing, reviews=asked, conflicts=True, queued=3, queue=22)
     assert attention.review(queued, attention.BLOCK) == []
     assert attention.review(queued) == []
+    # Nor in a queue that isn't GitHub's, which has no place for it, only a word.
+    boxed = replace(queued, queued=None, queue=0, box="IC_1", ticked=True, stage="testing")
+    assert attention.review(boxed, attention.BLOCK) == []
+    assert [flag.short for flag in attention.review(replace(boxed, stage="waiting"))] != []
 
 
 def test_an_approval_gone_stale_isnt_flagged_or_called_ready():

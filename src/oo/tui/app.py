@@ -6,7 +6,7 @@ import contextlib
 import os
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Collection, Iterable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -86,6 +86,9 @@ GROUP = "group:"
 # any more, or it comes out of GitHub's merge queue. Merging once it can is GitHub doing it
 # itself, or where the merge queue isn't GitHub's own, the queue's box on it being ticked.
 ON, OFF, OUT = "on", "off", "out"
+# Seconds after oo updates the branch of a pull request that had the merge queue's box ticked
+# in which it ticks the box again, if the queue unticks it for the new commit.
+RETICK_FOR = 5 * 60.0
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Agents", "Attention", "Review", "Active", "CI", "Changes")
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
@@ -211,6 +214,11 @@ class FleetScreen(Screen[None]):
         # answer GitHub was asked for before then doesn't know of it.
         self._ours: dict[str, tuple[float, dict[str, Any]]] = {}
         self._tries: dict[str, int] = {}
+        # The pull requests that had the merge queue's box ticked when oo updated their
+        # branches, by address: the commit each was at then, the one it's been at since,
+        # once GitHub has said, and when that was. A queue that isn't GitHub's lets go of
+        # one that's pushed to, and oo ticks its box again.
+        self._reticks: dict[str, tuple[str, str, float]] = {}
         # The comments programs have left that are with Claude to be judged just now, by ID.
         self._judging: set[str] = set()
         self._judge_warned = False
@@ -590,7 +598,7 @@ class FleetScreen(Screen[None]):
         """Ask GitHub about the branches, if it's been a while or they've changed."""
         about = {(e.id, e.branch, e.commit) for e in envs}
         waited = time.monotonic() - self._github_asked
-        queued = any(s.pr and s.pr.open and s.pr.queued for s in (self.github or {}).values())
+        queued = any(s.pr and s.pr.open and s.pr.in_queue for s in (self.github or {}).values())
         every = QUEUED_EVERY if queued else GITHUB_EVERY
         if self._no_gh or (about == self._github_about and waited < every):
             return
@@ -663,8 +671,9 @@ class FleetScreen(Screen[None]):
             return  # asked before it shut down, and answered after
         found = self._with_ours(found, sent or time.monotonic())
         before, self.github, self._github_problem = self.github, found, ""
+        back = self._put_back()
         if before is not None:
-            self._news(before, found)  # the first answer is how things stand, not news
+            self._news(before, found, back)  # the first answer is how things stand, not news
         self._keep_up()
         self.draw()
         self.judge(pair for status in found.values() if status.pr for pair in status.pr.unjudged)
@@ -830,16 +839,26 @@ class FleetScreen(Screen[None]):
         if said := ", ".join(part for part in forgot if part):
             self.log_line(render.success_line("Forgot what's done with", said))
 
-    def _news(self, before: dict[str, BranchStatus], now: dict[str, BranchStatus]) -> None:
-        """Say what's happened on your pull requests since GitHub was last asked."""
+    def _news(
+        self,
+        before: dict[str, BranchStatus],
+        now: dict[str, BranchStatus],
+        back: Collection[str] = (),
+    ) -> None:
+        """Say what's happened on your pull requests since GitHub was last asked.
+
+        `back` is the pull requests, by address, that oo is putting back in the merge queue
+        after its own update took them out, which isn't news: it says so once it has.
+        """
         names = {env.id: render.names([env]) for env in self.envs}
+        envs = {env.id: env for env in self.envs}
         for env_id, status in now.items():
             new, old = status.pr, before[env_id].pr if env_id in before else None
             if new is None or old is None or new.number != old.number or env_id not in names:
                 continue
             said = []
             was = old.checks.state if old.checks else ""
-            waiting = new.queued is not None
+            waiting = new.in_queue
             moved = new.checks and new.checks.state != was and new.checks.state != "running"
             if new.checks and moved and not waiting:
                 said.append(f"its checks are {new.checks.state}")
@@ -847,14 +866,18 @@ class FleetScreen(Screen[None]):
                 said.append("it's " + new.state.replace("requested", "asked for"))
             if new.state != old.state and new.state == github.STALE:
                 said.append("its approval has gone stale")
-            if waiting and old.queued is None:
+            # A box that's come unticked is the queue letting go of it, or never taking it,
+            # and it may say why.
+            unasked = old.asked and not new.asked and new.open and not waiting
+            left = new.open and not waiting and (old.in_queue or bool(unasked and new.box))
+            ours = self._address(envs[env_id], new) in back
+            if waiting and not old.in_queue:
                 said.append("it's in the merge queue")
-            elif new.open and old.queued is not None and not waiting:
-                said.append("it's out of the merge queue")
-            if old.asked and not new.asked and new.open and not waiting:
-                # A box that's come unticked is the queue letting go of it, or never taking it.
-                gone = "it's out of the merge queue"
-                said.append(gone if new.box else "GitHub won't be merging it itself any more")
+            elif left and not ours:
+                why = f": {new.dropped}" if new.dropped else ""
+                said.append(f"it's out of the merge queue{why}")
+            if unasked and not new.box:
+                said.append("GitHub won't be merging it itself any more")
             if new.reviews and old.reviews and new.reviews.threads > old.reviews.threads:
                 more = new.reviews.threads - old.reviews.threads
                 said.append(f"{more} new review thread{'' if more == 1 else 's'}")
@@ -937,7 +960,7 @@ class FleetScreen(Screen[None]):
         pull = self._pull(env)
         if pull is None or not pull.open:
             self.toast(f"{render.names([env])} has no open pull request.", "warning")
-        elif pull.queued is not None:
+        elif pull.in_queue:
             self.toast(f"#{pull.number} is in the merge queue, which sees to that.", "warning")
         elif not pull.failing:
             self.toast(f"#{pull.number}'s checks haven't failed.", "warning")
@@ -947,6 +970,8 @@ class FleetScreen(Screen[None]):
             self._caught_up.pop(key, None)
             # Asking for it yourself starts the count again.
             self._tries[key] = self._tries.get(key, 0) + 1 if auto else 0
+            if pull.box and pull.ticked:
+                self._reticks[key] = (pull.head, "", time.monotonic())
             self.spawn(partial(self._update, env, pull, auto))
 
     def _update(self, env: Env, pull: PullRequest, auto: bool) -> None:
@@ -958,6 +983,7 @@ class FleetScreen(Screen[None]):
         except github.UpToDate:
             self.on_ui(self._nothing_new, env, pull, auto)
         except GitHubError as e:
+            self.on_ui(self._reticks.pop, self._address(env, pull), None)
             self.on_ui(self._not_updated, f"Couldn't update the branch of {where}.", auto, str(e))
         else:
             self.on_ui(self._branch_updated, where, auto)
@@ -968,6 +994,7 @@ class FleetScreen(Screen[None]):
         """GitHub had nothing to update `pull`'s branch with. Say so, and remember which
         commit of its base that was true of, so that it's updated once that's moved on."""
         key = self._address(env, pull)
+        self._reticks.pop(key, None)  # nothing was pushed, so the queue has no cause to let go
         waits = False
         if self._updated.get(key) == pull.head:  # nothing has been asked of it since
             if auto and self._tries.get(key):
@@ -995,6 +1022,59 @@ class FleetScreen(Screen[None]):
         self.toast(f"{line}{', ' + note if note else ''}.", title="Pull request")
         # Its checks are starting again, so GitHub is asked about it next time round.
         self._github_asked = 0.0
+
+    def _put_back(self) -> set[str]:
+        """Tick the merge queue's box again on each pull request that had it ticked when oo
+        updated its branch, and has had it unticked since. Gives the ones it's doing that
+        for, by address.
+
+        A merge queue that isn't GitHub's lets go of a pull request that's pushed to, which
+        an update is. Only for a few minutes after, and only while the branch is as the
+        update left it: a box unticked after anything else was pushed is left alone.
+        """
+        now = time.monotonic()
+        self._reticks = {k: v for k, v in self._reticks.items() if now - v[2] <= RETICK_FOR}
+        back: set[str] = set()
+        for env in self.envs:
+            pull = self._pull(env)
+            key = self._address(env, pull) if pull else ""
+            if pull is None or key not in self._reticks or key in back:
+                continue
+            was, since, when = self._reticks[key]
+            if pull.head == was and pull.open:
+                continue  # GitHub hasn't caught up with the update yet
+            if not since:
+                self._reticks[key] = (was, since := pull.head, when)
+            if not pull.open or not pull.box or pull.head != since:
+                del self._reticks[key]
+            elif not pull.ticked:
+                del self._reticks[key]
+                back.add(key)
+                self.spawn(partial(self._retick, env, pull))
+        return back
+
+    def _retick(self, env: Env, pull: PullRequest) -> None:
+        """Tick the merge queue's box on `pull` again, and say how it went. Runs off to one side."""
+        where = f"#{pull.number} on {render.names([env])}"
+        self.say.doing(f"Asking the merge queue to take {where} again…")
+        try:
+            box = github.tick(pull.id)
+        except GitHubError as e:
+            couldnt = f"Couldn't ask the merge queue to take {where} again."
+            why = f"Updating its branch took it out. {e}"
+            self.on_ui(self._not_updated, couldnt, False, why)
+        else:
+            self.on_ui(self._reticked, env, pull, box)
+        finally:
+            self.say.doing("")
+
+    def _reticked(self, env: Env, pull: PullRequest, box: str) -> None:
+        where = f"#{pull.number} on {render.names([env])}"
+        said = f"Asked the merge queue to take {where} again"
+        note = "since updating its branch took it out"
+        self.log_line(render.success_line(said, note))
+        self.toast(f"{said}, {note}.", title="Pull request")
+        self._changed_here(env, pull, {"box": box, "ticked": True})
 
     def github_key(self, env: Env) -> footer.Key:
         """The key that asks what to do about `env`'s pull request, once it has one."""
@@ -1046,7 +1126,7 @@ class FleetScreen(Screen[None]):
         ended = f"it's {pull.state}"
         if not pull.open:
             missing[menu.MERGE] = missing[menu.UPDATE] = ended
-        elif pull.queued is not None:
+        elif pull.in_queue:
             doing[menu.MERGE] = "Take it out of the merge queue"
             missing[menu.UPDATE] = "the merge queue sees to that"
         else:
@@ -1090,8 +1170,8 @@ class FleetScreen(Screen[None]):
 
         It asks first where saying yes does something at once: taking one out of the queue,
         or turning it on for one that's ready where there's a queue, which puts it in. A
-        queue that isn't GitHub's doesn't say what's in it, so one that's ready with its box
-        ticked is taken to be.
+        queue that isn't GitHub's says what's in it only in its comment, so where that
+        can't be read, one that's ready with its box ticked is taken to be.
         """
         pull, status = self._pull(env), self._status(env)
         if pull is None or not pull.open:
@@ -1106,7 +1186,14 @@ class FleetScreen(Screen[None]):
                 f"It loses its place there, {place}.",
                 yes="Take it out",
             )
-        elif pull.box and pull.ready and pull.ticked:
+        elif pull.in_queue:
+            change = OFF
+            asked = ConfirmScreen(
+                f"Take {where} out of the merge queue?",
+                "It loses its place there.",
+                yes="Take it out",
+            )
+        elif pull.box and pull.ticked and pull.ready and not pull.stage:
             change = OFF
             asked = ConfirmScreen(
                 f"Take {where} back from the merge queue?",
@@ -1145,9 +1232,10 @@ class FleetScreen(Screen[None]):
             OUT: (f"Taking {where} out of the merge queue…", "Couldn't dequeue"),
         }[change]
         if box and change != OUT:
+            back = "out of" if pull.in_queue else "back from"
             doing, couldnt = {
                 ON: (f"Asking the merge queue to take {where}…", "Couldn't queue"),
-                OFF: (f"Taking {where} back from the merge queue…", "Couldn't dequeue"),
+                OFF: (f"Taking {where} {back} the merge queue…", "Couldn't dequeue"),
             }[change]
         self.say.doing(doing)
         try:
@@ -1187,19 +1275,26 @@ class FleetScreen(Screen[None]):
             OUT: f"Took {where} out of the merge queue",
         }[change]
         if box and change != OUT:
+            back = "out of" if pull.in_queue else "back from"
             said = {
                 ON: f"The merge queue will take {where} once it can",
-                OFF: f"Took {where} back from the merge queue",
+                OFF: f"Took {where} {back} the merge queue",
             }[change]
         self.log_line(render.success_line(said))
         self.toast(f"{said}.", title="Pull request")
-        # What's on the screen says so right away, and GitHub is asked next time round. An
-        # answer it was already putting together is from before this, so it's put right.
         now: dict[str, Any] = {"automerge": change == ON}
         if box and change != OUT:
             now = {"box": box, "ticked": change == ON}
         if change == OUT:
             now["queued"] = None
+        # What you've since decided stands, whatever oo was going to do about its box.
+        self._reticks.pop(self._address(env, pull), None)
+        self._changed_here(env, pull, now)
+
+    def _changed_here(self, env: Env, pull: PullRequest, now: dict[str, Any]) -> None:
+        """Have what's on the screen say what's `now` so of `pull`'s merging right away, with
+        GitHub asked next time round. An answer it was already putting together is from
+        before this, so it's put right."""
         self._ours[self._address(env, pull)] = (time.monotonic(), now)
         if self.github is not None:
             self.github = self._with_ours(self.github, 0.0)
@@ -1539,7 +1634,7 @@ class FleetScreen(Screen[None]):
             lines.append(Text.assemble(number, " ", pull.title))
             # In the merge queue its place there is all there is to say of it.
             reviews = pr.reviews(pull, self.settings.threads_block)
-            reviews = Text("") if pull.open and pull.queued is not None else reviews
+            reviews = Text("") if pull.open and pull.in_queue else reviews
             stands = [cell for cell in (pr.checks(pull), reviews) if cell.plain]
             if self._left_out(env):
                 stands.append(

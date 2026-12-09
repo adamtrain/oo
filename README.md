@@ -358,10 +358,24 @@ once it's approved and passing, and unticking it takes it out. Where a pull requ
 that comment, `a` ticks or unticks its first box, and everything else is as above: its
 number is blue while the box is ticked, and oo asks first for one that's approved and
 passing. oo tells the comment by its being a program's, with a box in it on or under a
-line that names the merge queue, and goes by nothing else in it. Such a queue doesn't tell
-GitHub where a pull request is in it, so the list says nothing of its place, or of how long
-the queue is. When the queue unticks the box, as it does when it lets a pull request go,
-oo says it's out of the merge queue.
+line that names the merge queue, and goes by nothing else in it to find it.
+
+Such a queue doesn't tell GitHub where a pull request is in it, so there's no place to
+show, or how long the queue is. What the comment says of the pull request stands in for
+that, where it has a line that starts by naming the merge queue and then gives a word for
+where things have got to. With the box ticked and that word `queued` or `testing`, the pull
+request is in the queue, and is treated as one in GitHub's is: the CI column has the word
+in place of its checks, nothing is flagged, its branch is left alone, and `a` asks before
+taking it out. With any other word, or none that oo can read, a ticked box is only a
+request to go in, as auto-merge is. When the queue unticks the box, as it does when it
+lets a pull request go, oo says it's out of the merge queue, with the rest of that line
+for why, like `it's out of the merge queue: failed queue CI at the front of its lane`.
+
+Such a queue lets go of a pull request that new commits are pushed to, and [updating its
+branch](#updating-a-branch) pushes one. So when oo updates the branch of a pull request
+whose box is ticked, by itself or because you asked, and the queue unticks the box within
+five minutes, oo ticks it again and says so. It doesn't if anything else has been pushed
+to the branch since, or if you've changed the box yourself with `a`.
 
 ##### Updating a branch
 

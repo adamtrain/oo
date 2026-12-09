@@ -5541,6 +5541,137 @@ def test_the_merge_queue_unticking_a_pull_requests_box_is_bad_news(world):
     drive(scenario)
 
 
+def test_a_merge_queue_that_isnt_githubs_says_when_its_taken_one_and_why_it_let_go(world):
+    passed = github.Checks("passing", passed=3)
+    ticked = PullRequest(7, "approved", PR_URL, id="PR_7", checks=passed, box="IC_1", ticked=True)
+    world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="waiting"), pushed=True)
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        assert rows(pilot)[0][5] == "✓"
+        world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="queued"), pushed=True)
+        await asked_again(pilot)
+        assert "✓ #7 on sam/busy: it's in the merge queue" in logged(pilot)
+        assert rows(pilot)[0][5] == "queued" and blue(pilot)
+        # Moving on within the queue isn't news, but the list keeps up.
+        world.github["1111-busy"] = BranchStatus(pr=replace(ticked, stage="testing"), pushed=True)
+        await asked_again(pilot)
+        assert logged(pilot).count("it's in the merge queue") == 1
+        assert rows(pilot)[0][5] == "testing"
+        # It's taken out as one in GitHub's queue is: only once you mean it.
+        menu = await on_github(pilot, "a")
+        assert menu.things[0][2] == "Take it out of the merge queue"
+        assert menu.missing[GitHubScreen.UPDATE] == "the merge queue sees to that"
+        asked = pilot.app.screen
+        assert isinstance(asked, ConfirmScreen) and asked.key == "Y"
+        assert asked.caution == "It loses its place there."
+        await pilot.press("n")
+        await settle(pilot)
+        assert world.ticked == []
+        # When the queue lets go of it, it says why.
+        why = "failed queue CI at the front of its lane"
+        gone = replace(ticked, ticked=False, stage="removed", note=why)
+        world.github["1111-busy"] = BranchStatus(pr=gone, pushed=True)
+        await asked_again(pilot)
+        assert f"! #7 on sam/busy: it's out of the merge queue: {why}" in logged(pilot)
+        assert rows(pilot)[0][5] == "✓" and not blue(pilot)
+
+    drive(scenario)
+
+
+def test_g_then_a_takes_one_out_of_a_merge_queue_that_isnt_githubs(world):
+    queued = PullRequest(7, "approved", PR_URL, id="PR_7", box="IC_1", ticked=True, stage="queued")
+    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True)
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        await on_github(pilot, "a")
+        await pilot.press("Y")
+        await until(pilot, lambda: world.ticked, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked == [("PR_7", False)] and world.dequeued == []
+        assert "✓ Took #7 on sam/busy out of the merge queue" in logged(pilot)
+        assert rows(pilot)[0][5] == "" and not blue(pilot)
+
+    drive(scenario)
+
+
+def test_a_box_the_queue_unticks_for_oos_own_update_is_ticked_again(world):
+    waits = {"box": "IC_1", "ticked": True, "stage": "waiting"}
+    pushed = {"ticked": False, "stage": "removed", "note": "new commits were pushed"}
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        failing(world, **waits)
+        await asked_again(pilot)
+        await on_github(pilot, "m")
+        await until(pilot, lambda: world.updated, "GitHub to be asked")
+        await settle(pilot)
+        # The update is on GitHub, and the queue hasn't got round to it yet.
+        failing(world, head="d" * 40, **waits)
+        await asked_again(pilot)
+        assert world.ticked == []
+        # Then it lets go of it, which oo puts right without calling it news.
+        failing(world, head="d" * 40, **{**waits, **pushed})
+        await asked_again(pilot)
+        await until(pilot, lambda: world.ticked, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked == [("PR_7", True)]
+        said = "✓ Asked the merge queue to take #7 on sam/busy again since updating its branch"
+        assert said in logged(pilot)
+        assert "it's out of the merge queue" not in logged(pilot)
+        assert blue(pilot)
+        # Only the once: unticked again after that, it's news like any other.
+        world.github["1111-busy"] = replace(
+            world.github["1111-busy"],
+            pr=replace(world.github["1111-busy"].pr, ticked=True, stage="waiting", note=""),
+        )
+        await asked_again(pilot)
+        failing(world, head="d" * 40, **{**waits, **pushed})
+        await asked_again(pilot)
+        assert world.ticked == [("PR_7", True)]
+        assert "it's out of the merge queue: new commits were pushed" in logged(pilot)
+
+    drive(scenario)
+
+
+def test_a_box_unticked_for_someone_elses_push_or_by_you_is_left_unticked(world):
+    waits = {"box": "IC_1", "ticked": True, "stage": "waiting"}
+    pushed = {"ticked": False, "stage": "removed", "note": "new commits were pushed"}
+    world.box = "IC_1"
+
+    async def scenario(pilot: Pilot) -> None:
+        failing(world, **waits)
+        await asked_again(pilot)
+        await on_github(pilot, "m")
+        await until(pilot, lambda: world.updated, "GitHub to be asked")
+        await settle(pilot)
+        failing(world, head="d" * 40, **waits)
+        await asked_again(pilot)
+        # More is pushed after oo's update, and it's that the queue lets go of it for.
+        failing(world, head="e" * 40, **{**waits, **pushed})
+        await asked_again(pilot)
+        assert world.ticked == []
+        assert "it's out of the merge queue: new commits were pushed" in logged(pilot)
+        # One you untick yourself after an update stays unticked, too.
+        failing(world, head="e" * 40, **waits)
+        await asked_again(pilot)
+        await on_github(pilot, "m")
+        await until(pilot, lambda: len(world.updated) == 2, "GitHub to be asked")
+        await settle(pilot)
+        failing(world, head="f" * 40, **waits)
+        await asked_again(pilot)
+        await on_github(pilot, "a")
+        await until(pilot, lambda: world.ticked, "GitHub to be asked")
+        await settle(pilot)
+        assert world.ticked == [("PR_7", False)]
+        failing(world, head="f" * 40, **{**waits, "ticked": False})
+        await asked_again(pilot)
+        assert world.ticked == [("PR_7", False)]
+
+    drive(scenario)
+
+
 def test_github_no_longer_merging_a_pull_request_itself_is_bad_news(world):
     waiting = PullRequest(7, "open", PR_URL, id="PR_7", automerge=True)
     world.github["1111-busy"] = BranchStatus(pr=waiting, pushed=True)

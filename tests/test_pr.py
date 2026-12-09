@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 from rich.console import Console
@@ -41,6 +42,15 @@ def test_checks_in_a_few_characters():
     assert pr.checks(pull(), manual=True).plain == "no auto-update"
     assert pr.checks(pull(queued=1), manual=True).plain == "queued 1"
     assert pr.checks(pull("merged"), manual=True).plain == ""
+    # A queue that isn't GitHub's gives no places, so it's that queue's word for it.
+    boxed = pull("approved", checks=Checks("passing", passed=4), box="IC_1", ticked=True)
+    assert pr.checks(replace(boxed, stage="testing")).plain == "testing"
+    assert pr.checks(replace(boxed, stage="queued")).style == render.BLUE
+    assert pr.reviews(replace(boxed, stage="testing")).plain == "queued"
+    assert pr.standing(replace(boxed, stage="queued")) == "queued"
+    # Ticked and still waiting to go in, it's its checks as ever.
+    assert pr.checks(replace(boxed, stage="waiting")).plain == "✓"
+    assert pr.checks(boxed).plain == "✓"
     # And for its reviews: who approved it and what's still open are behind it.
     waiting = pull("approved", reviews=Reviews(approved=("s",), threads=2), queued=3)
     assert pr.reviews(waiting, threads_block=True).plain == "queued"

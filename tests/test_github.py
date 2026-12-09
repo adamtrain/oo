@@ -336,6 +336,85 @@ def test_a_pull_request_knows_of_the_merge_queues_box_and_whether_its_ticked():
     assert not PullRequest(1, "merged", "u", box="IC_1", ticked=True).merging
 
 
+def stands(line: str, ticked: bool = True) -> PullRequest:
+    """A pull request whose comment from the merge queue says `line` of it."""
+    body = (TICKED if ticked else BOX).replace(
+        "not queued — tick the box below to add this PR to the queue.", line
+    )
+    return PullRequest.from_json({**MORE, "comments": {"nodes": [under(body)]}})
+
+
+def test_the_merge_queues_comment_says_where_a_pull_request_has_got_to():
+    def read(line: str, ticked: bool = True) -> tuple[str, bool, str]:
+        found = stands(line, ticked)
+        return found.stage, found.in_queue, found.dropped
+
+    link = "see its [position in the queue](https://zippy.example/prs/12)."
+    assert read(f"queued — {link}") == ("queued", True, "")
+    assert read(f"testing — queue CI is running on `8b26f5d`; {link}") == ("testing", True, "")
+    # Ticked and waiting to go in isn't in it, and nor is one whose box isn't ticked,
+    # whatever the comment still says: the box is what the queue goes by.
+    assert read("waiting — waiting for the queue to choose its lanes.") == ("waiting", False, "")
+    assert read(f"queued — {link}", ticked=False)[1] is False
+    assert read("not queued — tick the box below to add this PR to the queue.", False) == (
+        "not queued",
+        False,
+        "",
+    )
+    # Once it's let go, the rest of the line is why, without the markup.
+    conflict = "potential merge conflict with #9679, ahead of it in the queue"
+    assert read(f"removed — {conflict}.", False) == ("removed", False, conflict)
+    asked = "removed - removed from the queue by request (`sam`)."
+    assert read(asked, False)[2] == "removed from the queue by request (sam)"
+    # A word of the queue's that oo doesn't know isn't taken for being in it, and a line
+    # that isn't a word and then more is taken for nothing.
+    assert read("merging — nearly there.") == ("merging", False, "")
+    assert read("this pull request can't be queued until someone approves it") == ("", False, "")
+    worded = PullRequest.from_json(
+        {**MORE, "comments": {"nodes": [under("Status: in the queue\n\n- [x] Merge queue")]}}
+    )
+    assert (worded.ticked, worded.stage, worded.in_queue) == (True, "", False)
+    # What's hidden in the comment that names the queue isn't the line.
+    assert stands("queued").stage == "queued"
+
+
+def test_in_a_merge_queue_that_isnt_githubs_a_pull_request_is_as_it_is_in_githubs():
+    passing = {
+        "commits": {
+            "nodes": [
+                {
+                    "commit": {
+                        "statusCheckRollup": {
+                            "contexts": {
+                                "nodes": [
+                                    {
+                                        "__typename": "CheckRun",
+                                        "name": "unit",
+                                        "status": "COMPLETED",
+                                        "conclusion": "FAILURE",
+                                    }
+                                ]
+                            }
+                        }
+                    }
+                }
+            ]
+        }
+    }
+    taken = stands("testing — queue CI is running.")
+    assert taken.merging and not taken.ready
+    failed = PullRequest.from_json({**MORE, **passing, "comments": {"nodes": [under(TICKED)]}})
+    assert failed.failing  # ticked, and still waiting to go in
+    body = TICKED.replace("not queued — tick the box below to add this PR to the queue.", "queued")
+    queued = {**MORE, **passing, "comments": {"nodes": [under(body)]}}
+    assert not PullRequest.from_json(queued).failing
+    found = github.parse_detail(queued)
+    assert found.taken and found.in_queue and found.failed == ()
+    assert not github.parse_detail(
+        {**MORE, **passing, "comments": {"nodes": [under(TICKED)]}}
+    ).taken
+
+
 def test_the_merge_queues_box_is_never_judged():
     rewritten = {
         **under(TICKED),

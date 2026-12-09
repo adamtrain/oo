@@ -93,6 +93,41 @@ def _box(comment: dict[str, Any]) -> bool | None:
     return box[2] != " "
 
 
+# The comment may also say where the pull request has got to with the queue, on a line that
+# starts by naming the queue: a word or two for it, then perhaps a dash and more, like why
+# it was removed. What's hidden in the comment, and where a link goes, aren't part of that.
+STANDS = re.compile(r"^[^\w\n]*merge[- ]queue\b[^\w\n]*(\S[^\n]*)$", re.IGNORECASE | re.M)
+HIDDEN = re.compile(r"<!--.*?-->", re.DOTALL)
+LINKED = re.compile(r"\[([^\]]*)\]\([^)]*\)")
+DASH = re.compile(r"\s+[\u2014\u2013-]+\s+")  # an em dash, an en dash or a hyphen
+# The words for one that's in the queue, as opposed to waiting to go in, or out of it. Any
+# other word is taken for not being in it, which is the mistake that costs least: a pull
+# request that's in the queue is left alone.
+IN_QUEUE = ("queued", "testing")
+# How long what's taken for such a word can be. Past this the line is saying something else.
+WORD = 24
+
+
+def _stands(comment: dict[str, Any]) -> tuple[str, str]:
+    """Where the comment with the merge queue's box says the pull request has got to, like
+    `testing`, and whatever it adds to that. Nothing for either where it doesn't say, or
+    not in a way that can be read."""
+    line = STANDS.search(HIDDEN.sub("", comment.get("body") or ""))
+    if line is None:
+        return "", ""
+    word, *more = DASH.split(LINKED.sub(r"\1", line[1]).replace("`", "").replace("*", ""), 1)
+    word = word.strip(" .:").lower()
+    if not word or len(word) > WORD:
+        return "", ""
+    return word, (more[0].strip().rstrip(".") if more else "")
+
+
+def _in_queue(stage: str) -> bool:
+    """Whether a merge queue that isn't GitHub's has a pull request in it, going by its
+    word for where that's got to."""
+    return stage.split(" ")[0] in IN_QUEUE
+
+
 def _queue_box(pr: dict[str, Any]) -> tuple[dict[str, Any], bool] | None:
     """The comment on a pull request with a box to tick for the merge queue, and whether
     it's ticked. None if nothing GitHub sent of what's under it has one.
@@ -455,6 +490,10 @@ class PullRequest:
     # to put it in the queue, by GitHub's ID for it, and whether the box is ticked.
     box: str = ""
     ticked: bool = False
+    # And where that comment says it's got to with the queue, like `testing`, with whatever
+    # it adds, like why it was removed. Nothing where the comment doesn't say.
+    stage: str = ""
+    note: str = ""
     # What programs have said on it that hasn't been judged yet: each comment's ID, and when
     # it was written. They're kept from you until it has.
     unjudged: tuple[tuple[str, str], ...] = ()
@@ -471,17 +510,29 @@ class PullRequest:
         return self.ticked if self.box else self.automerge
 
     @property
+    def in_queue(self) -> bool:
+        """Whether it's in the merge queue. GitHub's own gives it a place there. One that
+        isn't GitHub's has its box ticked, and the comment saying it's in."""
+        return self.queued is not None or (self.ticked and _in_queue(self.stage))
+
+    @property
+    def dropped(self) -> str:
+        """Why a merge queue that isn't GitHub's let go of it, where its comment says: what
+        it adds once the box is unticked, unless all it says is that it isn't queued."""
+        return "" if self.ticked or not self.stage or self.stage.startswith("not") else self.note
+
+    @property
     def merging(self) -> bool:
         """Whether its merge is out of your hands: it's open, and in the merge queue or
         asked to merge once it can."""
-        return self.open and (self.asked or self.queued is not None)
+        return self.open and (self.asked or self.in_queue)
 
     @property
     def failing(self) -> bool:
         """Whether checks its merge waits on have failed, with it open and out of the merge
         queue: when updating its branch would have them run again."""
         failed = self.checks is not None and self.checks.state == "failing"
-        return self.open and self.queued is None and failed
+        return self.open and not self.in_queue and failed
 
     @property
     def ready(self) -> bool:
@@ -491,7 +542,7 @@ class PullRequest:
         """
         return (
             self.state == "approved"
-            and self.queued is None
+            and not self.in_queue
             and self.checks is not None
             and self.checks.state == "passing"
             and not self.conflicts
@@ -508,6 +559,7 @@ class PullRequest:
         state = (data.get("state") or "").lower()
         reviews = Reviews.from_json(data, ignored, judged)
         box = _queue_box(data)
+        stage, note = _stands(box[0]) if box else ("", "")
         asked = _asked(data)
         if asked is None:
             asked = data.get("reviewDecision") == "CHANGES_REQUESTED"
@@ -541,6 +593,8 @@ class PullRequest:
             automerge=isinstance(data.get("autoMergeRequest"), dict),
             box=box[0]["id"] if box else "",
             ticked=bool(box and box[1]),
+            stage=stage,
+            note=note,
             unjudged=_unjudged(data, ignored or {}, judged),
         )
 
@@ -785,6 +839,8 @@ class Detail:
     state: str  # open, merged or closed, as GitHub has it: a draft is open
     queued: int | None = None  # its place in the merge queue, counting from 1, if it's in one
     queue: int = 0  # how many are in that queue with it
+    # Whether a merge queue that isn't GitHub's has it, going by the queue's comment on it.
+    taken: bool = False
     checks: tuple[Check, ...] = ()
     threads: tuple[Remark, ...] = ()  # oldest first
     # What programs have said on it that hasn't been judged yet, as a pull request has it.
@@ -804,9 +860,14 @@ class Detail:
     def failed(self) -> tuple[Check, ...]:
         """Its checks that have failed, unless it's in the merge queue, where they aren't
         yours to fix."""
-        if self.queued is not None:
+        if self.in_queue:
             return ()
         return tuple(check for check in self.checks if check.state == "failed")
+
+    @property
+    def in_queue(self) -> bool:
+        """Whether it's in the merge queue, GitHub's own or another."""
+        return self.queued is not None or self.taken
 
 
 DETAIL = """
@@ -876,12 +937,14 @@ def parse_detail(
             )
         )
     threads.sort(key=lambda thread: thread.when.timestamp() if thread.when else 0)
+    box = _queue_box(pr)
     return Detail(
         number=pr.get("number", 0),
         url=pr.get("url", ""),
         state=(pr.get("state") or "").lower(),
         queued=_place(pr),
         queue=_dig(pr, "mergeQueueEntry", "mergeQueue", "entries", "totalCount") or 0,
+        taken=bool(box and box[1] and _in_queue(_stands(box[0])[0])),
         checks=tuple(_checks(pr, blocking)),
         threads=tuple(threads),
         unjudged=_unjudged(pr, ignored, judged),

@@ -35,11 +35,21 @@ def queued(place: int, of: int = 0) -> str:
     return f"queued {place} of {of}" if of >= place else f"queued {place}"
 
 
+def place(pr: PullRequest, of: bool = False) -> str:
+    """Where one in the merge queue is in it, like `queued 3`, or with `of`, `queued 3 of 22`.
+    A queue that isn't GitHub's own gives no places, so it's that queue's word for where
+    the pull request has got to: `queued`, or `testing` once the queue is trying it."""
+    if pr.queued is None:
+        return pr.stage or "queued"
+    return queued(pr.queued, pr.queue if of else 0)
+
+
 def checks(pr: PullRequest, manual: bool = False) -> Text:
     """How the checks its merge waits on stand: `✕ 2` with how many have failed, `» running`
     or `✓`.
 
-    One in the merge queue says where it is in that instead, like `queued 3`: its checks
+    One in the merge queue says where it is in that instead, like `queued 3`, or just
+    `queued` or `testing` where the queue isn't GitHub's and gives no places: its checks
     are the queue's business by then. How long the queue is goes for every pull request in
     it, so that's said once, by the list, and not here.
 
@@ -48,8 +58,8 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     up to you.
     """
     found = pr.checks
-    if pr.open and pr.queued is not None:
-        return Text(queued(pr.queued), style=render.BLUE)
+    if pr.open and pr.in_queue:
+        return Text(place(pr), style=render.BLUE)
     if not pr.open:
         return Text("")
     if found is None or not found.total:
@@ -80,7 +90,7 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
     Unresolved threads are counted quietly, unless `threads_block` says they hold it up.
     """
     found = pr.reviews
-    if pr.open and pr.queued is not None:
+    if pr.open and pr.in_queue:
         return Text("queued", style=render.BLUE)
     if not pr.open or found is None:
         return Text("")
@@ -105,8 +115,8 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
 def standing(pr: PullRequest) -> str:
     """How it stands, in a word or two: like `open ✕` with how its checks came out, or
     `queued 3 of 22` in the merge queue."""
-    if pr.open and pr.queued is not None:
-        return queued(pr.queued, pr.queue)
+    if pr.open and pr.in_queue:
+        return place(pr, of=True)
     marks = {"failing": " ✕", "running": " »", "passing": " ✓"}
     return pr.state + (marks.get(pr.checks.state, "") if pr.checks and pr.open else "")
 
