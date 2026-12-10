@@ -60,6 +60,16 @@ def test_checks_in_a_few_characters():
     assert pr.standing(replace(placed, stage="failed")) == "failed 3 of 78"
     # And none where it isn't in the line it's said to be in, though the line has a length.
     assert pr.standing(replace(placed, place=0)) == "queued"
+    # Where the queue has it waiting to go into the line, it has no place there yet, and
+    # it says what holds it back: amber where that's more than its checks still running.
+    held = replace(boxed, stage="queued", queue=78, waiting=True, held=("checks pending",))
+    assert pr.checks(held).plain == "waiting: checks pending"
+    assert pr.standing(held) == "waiting: checks pending"
+    assert pr.checks(held).style == render.BLUE
+    stuck = replace(held, held=("not approved", "checks failed"))
+    assert pr.checks(stuck).plain == "waiting: not approved, checks failed"
+    assert pr.checks(stuck).style == render.AMBER
+    assert pr.checks(replace(held, held=())).plain == "waiting"
     # Ticked and still waiting to go in, it's its checks as ever.
     assert pr.checks(replace(boxed, stage="waiting")).plain == "✓"
     assert pr.checks(boxed).plain == "✓"

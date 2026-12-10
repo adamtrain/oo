@@ -43,11 +43,28 @@ TIMEOUT = 15.0
 TRIES = 2
 
 
+# What Zippy says holds a pull request back from its line, cut to a few words, by its code
+# for each. Any other is said in its own words, as near as its code gives them.
+REASONS = {
+    "pr_checks_pending": "checks pending",
+    "pr_checks_failed": "checks failed",
+    "not_approved": "not approved",
+    "needs_fresh_approval": "approval stale",
+    "lower_layer_not_queued": "layer below not queued",
+    "draft": "draft",
+    "wrong_base": "wrong base",
+}
+# The one that's it getting on as it should, which wants nothing of you.
+PENDING = REASONS["pr_checks_pending"]
+
+
 @dataclass(frozen=True, slots=True)
 class Line:
-    """Who's in a merge queue, and where: each pull request's place, counting from 1."""
+    """Who's in a merge queue, and where: each pull request's place, counting from 1. And
+    who's waiting to go in, which Zippy gives no place: what holds each one back."""
 
     places: dict[int, int] = field(default_factory=dict)
+    held: dict[int, tuple[str, ...]] = field(default_factory=dict)
 
     @property
     def long(self) -> int:
@@ -56,7 +73,8 @@ class Line:
 
 def parse(said: str, repo: tuple[str, str]) -> Line | None:
     """The line in what Zippy's site sent back, if that's `repo`'s queue and it reads as
-    one. A pull request with no place given has the one it comes at."""
+    one. A pull request with no place given has the one it comes at. One that's waiting to
+    go in has none: it comes with what holds it back, which may be nothing that's said."""
     try:
         data: Any = json.loads(said)
     except ValueError:
@@ -74,7 +92,25 @@ def parse(said: str, repo: tuple[str, str]) -> Line | None:
         if isinstance(number, int) and not isinstance(number, bool):
             place = entry.get("position")
             places[number] = place if isinstance(place, int) and place > 0 else at
-    return Line(places)
+    held = {}
+    waiting = data.get("waiting")
+    for entry in waiting if isinstance(waiting, list) else []:
+        pr = entry.get("pr") if isinstance(entry, dict) else None
+        number = pr.get("number") if isinstance(pr, dict) else None
+        if isinstance(number, int) and not isinstance(number, bool) and number not in places:
+            held[number] = _why(entry.get("reasons"))
+    return Line(places, held)
+
+
+def _why(reasons: Any) -> tuple[str, ...]:
+    """What holds a pull request back from the line, in a few words each, from what Zippy
+    gives for it."""
+    found = []
+    for reason in reasons if isinstance(reasons, list) else []:
+        code = reason.get("code") if isinstance(reason, dict) else None
+        if isinstance(code, str) and code.strip():
+            found.append(REASONS.get(code, code.replace("_", " ").strip()))
+    return tuple(found)
 
 
 def ask(env_id: str, repo: tuple[str, str], site: str) -> Line | None:
@@ -152,7 +188,10 @@ def placed(
             pull = status.pr
             if pull is not None and pull.queued is None:
                 place = line.places.get(pull.number, 0)
-                status = replace(status, pr=replace(pull, place=place, queue=line.long))
+                held = line.held.get(pull.number, ()) if not place else ()
+                waiting = pull.number in line.held and not place
+                pull = replace(pull, place=place, queue=line.long, waiting=waiting, held=held)
+                status = replace(status, pr=pull)
             if status.queue is None:
                 status = replace(status, queue=line.long)
             found[env.id] = status

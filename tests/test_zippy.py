@@ -54,14 +54,33 @@ def asked(monkeypatch):
 
 def test_the_line_is_each_pull_requests_place_and_how_many_there_are():
     line = zippy.parse(said(41, 7, 12), REPO)
-    assert line == Line({41: 1, 7: 2, 12: 3}) and line.long == 3
-    assert zippy.parse(said(), REPO) == Line({})  # nobody in it
+    assert line == Line({41: 1, 7: 2, 12: 3}, {99: ()}) and line.long == 3
+    assert zippy.parse(said(), REPO) == Line({}, {99: ()})  # nobody in it
     # Whatever the repository is called there, in whatever case.
-    assert zippy.parse(said(7, owner="Acme", repo="Widgets"), REPO) == Line({7: 1})
+    assert zippy.parse(said(7, owner="Acme", repo="Widgets"), REPO).places == {7: 1}
     # Without a place given, it's where it comes.
     queue = {"owner": "acme", "repo": "widgets"}
     loose = json.dumps({"queue": queue, "entries": [{"pr": {"number": 7}}]})
     assert zippy.parse(loose, REPO) == Line({7: 1})
+
+
+def test_who_waits_to_go_in_has_no_place_but_what_holds_it_back():
+    queue = {"owner": "acme", "repo": "widgets"}
+    reasons = [
+        {"code": "not_approved", "text": "needs an approving review"},
+        {"code": "pr_checks_pending", "text": "required PR checks are pending"},
+        {"code": "brand_new_thing", "text": "something Zippy says now"},
+    ]
+    waiting = [
+        {"pr": {"number": 8}, "reasons": reasons},
+        {"pr": {"number": 9}},  # held back by nothing that's said
+        {"pr": {"number": 7}, "reasons": []},  # already in the line, where that counts
+        {"pr": "odd", "reasons": "odd"},
+    ]
+    entries = [{"position": 1, "pr": {"number": 7}}]
+    line = zippy.parse(json.dumps({"queue": queue, "entries": entries, "waiting": waiting}), REPO)
+    assert line == Line({7: 1}, {8: ("not approved", "checks pending", "brand new thing"), 9: ()})
+    assert line.long == 1  # only those in the line
 
 
 def test_what_isnt_this_repositorys_line_is_nothing():
@@ -74,7 +93,7 @@ def test_what_isnt_this_repositorys_line_is_nothing():
 def test_asking_is_from_inside_an_environment_as_that_environment(asked):
     calls, answers = asked
     answers[""] = said(41, 7)
-    assert zippy.ask("e1", REPO, SITE) == Line({41: 1, 7: 2})
+    assert zippy.ask("e1", REPO, SITE) == Line({41: 1, 7: 2}, {99: ()})
     [(env_id, command)] = calls
     assert env_id == "e1"
     # Who it is comes from Ona, made out to the site, and goes down a pipe to curl.
@@ -158,6 +177,17 @@ def test_each_pull_request_gets_its_place_and_the_repository_how_long_the_line_i
     assert found["e2"] == BranchStatus(pr=replace(waiting, queue=3), queue=3)  # not in the line
     assert found["e3"] == statuses["e3"]
     assert [env_id for env_id, _ in calls] == ["e1"]  # once for the repository
+    # One its comment has as queued that Zippy has waiting to go in gets why, and no place.
+    answers[""] = json.dumps(
+        {
+            "queue": {"owner": "acme", "repo": "widgets"},
+            "entries": [{"position": 1, "pr": {"number": 41}}],
+            "waiting": [{"pr": {"number": 7}, "reasons": [{"code": "pr_checks_pending"}]}],
+        }
+    )
+    found = zippy.placed(envs, statuses)
+    assert found["e1"].pr == boxed(7, queue=1, waiting=True, held=("checks pending",))
+    assert found["e2"].pr == replace(waiting, queue=1)
 
 
 def test_its_asked_from_an_environment_thats_running_and_another_if_that_one_cant(asked):

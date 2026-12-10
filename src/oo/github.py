@@ -518,6 +518,10 @@ class PullRequest:
     # Its place in a merge queue that isn't GitHub's own, where that queue could be asked:
     # see `zippy`. Nothing where it couldn't, or the pull request isn't in the line.
     place: int = 0
+    # Whether that queue has it waiting to go into its line instead, which gives it no place
+    # there yet, and what it says holds it back, like `checks pending`: see `zippy`.
+    waiting: bool = False
+    held: tuple[str, ...] = ()
     # Where that queue's own site is, while its comment links to the pull request there.
     site: str = ""
     id: str = ""  # what GitHub knows it by, which is what it takes to change anything about it

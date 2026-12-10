@@ -11,6 +11,7 @@ from rich.text import Text
 
 from .. import render
 from ..github import STALE, PullRequest, Remark
+from ..zippy import PENDING
 from . import links
 
 # How many lines of what started a thread to show before it's opened, and how long each can be.
@@ -40,9 +41,13 @@ def place(pr: PullRequest, of: bool = False) -> str:
     """Where one in the merge queue is in it, like `queued 3`, or with `of`, `queued 3 of 22`.
     A queue that isn't GitHub's own has its own word for where the pull request has got to:
     `queued`, or `failed` while its checks there have. That's said in place of `queued`,
-    and alone where the queue couldn't be asked for the place."""
+    and alone where the queue couldn't be asked for the place. One the queue has waiting to
+    go into its line has no place there yet, so it says what holds it back instead, like
+    `waiting: checks pending`."""
     if pr.queued is not None:
         return queued(pr.queued, pr.queue if of else 0)
+    if pr.waiting and not pr.place:
+        return f"waiting: {', '.join(pr.held)}" if pr.held else "waiting"
     word = pr.stage or "queued"
     return queued(pr.place, pr.queue if of else 0, word) if pr.place else word
 
@@ -63,8 +68,10 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     found = pr.checks
     if pr.open and pr.in_queue:
         # Amber while the queue's own checks have failed on it, which is for the queue to
-        # try again or let it go for.
-        return Text(place(pr), style=render.AMBER if pr.troubled else render.BLUE)
+        # try again or let it go for, or it's held back from the line by more than its
+        # checks still running.
+        stuck = pr.troubled or any(why != PENDING for why in pr.held)
+        return Text(place(pr), style=render.AMBER if stuck else render.BLUE)
     if not pr.open:
         return Text("")
     if found is None or not found.total:
