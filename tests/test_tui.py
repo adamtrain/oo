@@ -63,7 +63,7 @@ from oo.github import BranchStatus, PullRequest
 from oo.ona import OnaError
 from oo.projects import EnvClass, Project
 from oo.tui import app as tui
-from oo.tui import asking, asleep, clipboard, ops
+from oo.tui import asking, asleep, clipboard, oocp, ops
 from oo.tui import details as details_module
 from oo.tui import help as key_help
 from oo.tui.app import EnvTable, FleetScreen, OoApp
@@ -84,7 +84,7 @@ from oo.tui.modals import (
     ThreadsScreen,
 )
 from oo.tui.new import NewScreen
-from oo.tui.oocp import MessageLine, Messages, ToScreen, Write
+from oo.tui.oocp import NAMES, MessageLine, Messages, ToScreen, Write, colour
 from oo.tui.results import ResultsScreen
 from oo.tui.session import ClaudePane
 from oo.tui.terminal import Terminal, TerminalScreen, moused, typed
@@ -4500,6 +4500,19 @@ def test_what_a_message_says_can_be_selected_and_copied(world, monkeypatch):
         assert line.open
 
     drive(scenario)
+
+
+def test_each_name_has_a_colour_of_its_own_and_the_same_one_every_time():
+    # Pinned, so a name keeps its colour from one run of oo to the next.
+    assert colour("busy oo-1") == "#3fe0d0" and colour("idle oo-2") == "#40cfff"
+    assert colour("busy oo-1") != colour("busy oo-2")
+    assert colour("you") == f"bold {render.AMBER}" and colour("everyone") == ""
+    assert render.AMBER not in NAMES and len(set(NAMES)) == len(NAMES) >= 12
+    # As a message shows them.
+    said = oocp.Said(datetime.now(UTC), "busy oo-1", "idle oo-2", "Rebase.")
+    line = said.brief()
+    styles = {line.plain[span.start : span.end]: str(span.style) for span in line.spans}
+    assert styles["busy oo-1"] == "#3fe0d0" and styles["idle oo-2"] == "#40cfff"
 
 
 def test_a_message_to_you_stands_out_from_the_rest(world):

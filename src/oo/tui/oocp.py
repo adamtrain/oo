@@ -5,6 +5,7 @@ one under them, as a chat has."""
 from __future__ import annotations
 
 import re
+import zlib
 from bisect import insort
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -50,6 +51,39 @@ WRITE = "Message your agents: enter sends it, tab picks who it's to"
 # Who a message you write can be for: every agent, the ones in a group's environments, the
 # ones in one environment, or one.
 ALL, GROUP, ENV, SESSION = "all", "group", "env", "session"
+
+
+# The colours a name can be given, as IRC clients give each nick one: told apart from each
+# other on a dark background, and none of them the amber that's yours, which "you" is.
+NAMES = (
+    "#ff79c6",  # pink
+    "#e07bff",  # orchid
+    "#b48cff",  # violet
+    "#8296ff",  # periwinkle
+    "#4fa8ff",  # blue
+    "#40cfff",  # sky
+    "#3fe0d0",  # turquoise
+    "#4cd98a",  # green
+    "#a6e05a",  # lime
+    "#e6e05c",  # yellow
+    "#ff8a8a",  # salmon
+    "#2fa36b",  # pine
+    "#3b7dd8",  # cobalt
+    "#c45cc4",  # plum
+)
+# Who's nobody in particular, or everybody, and so has no colour of their own.
+NOBODY = ("everyone",)
+
+
+def colour(name: str) -> str:
+    """The style `name` is shown in: the same colour for it every time, wherever oo runs,
+    since it comes of a checksum of the name and not Python's hash, which changes from one
+    run to the next."""
+    if name == agents.YOU:
+        return f"bold {render.AMBER}"
+    if name in NOBODY:
+        return ""
+    return NAMES[zlib.crc32(name.encode()) % len(NAMES)]
 
 
 @dataclass(frozen=True, slots=True)
@@ -138,15 +172,14 @@ class Said:
         return self.for_you or self.from_you
 
     def _head(self, mark: str) -> Text:
-        # Who it's to stands out where that's you, as the line it's on does.
-        to = f"bold {render.AMBER}" if self.for_you else render.ACCENT
+        # Each name in a colour of its own, and you in your amber, as the line to you is.
         return Text.assemble(
             (mark, render.FAINT),
             (self._stamp(), render.FAINT),
             "  ",
-            (self.by, render.ACCENT),
+            (self.by, colour(self.by)),
             (" → ", render.FAINT),
-            (self.to, to),
+            (self.to, colour(self.to)),
         )
 
     def brief(self, width: int = 0, console: Console | None = None) -> Text:
