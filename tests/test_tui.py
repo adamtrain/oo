@@ -1839,7 +1839,7 @@ def test_o_asks_where_to_open_an_environment_and_takes_a_key_or_the_cursor(world
             "t    A terminal, over SSH",
             "e    Your editor",
             "p g  Its pull request on GitHub, #7",
-            "j    Its ticket  its branch isn't named for one",
+            "j    Its ticket\n      └ its branch isn't named for one",  # why not, under it
         ]
         # Escape leaves it be, and so does q.
         await pilot.press("escape")
@@ -4817,7 +4817,7 @@ def test_the_github_menu_aims_at_any_in_the_stack_or_the_whole_of_it(world):
         await on_github(pilot, "A")
         asked = pilot.app.screen
         assert isinstance(asked, ConfirmScreen)
-        assert asked.question == "Have GitHub merge all 2 in the stack on sam/busy?"
+        assert asked.question == "Have GitHub merge both in the stack on sam/busy?"
         await pilot.press("y")
         await until(pilot, lambda: len(world.merging) == 2, "GitHub to be asked")
         await settle(pilot)
@@ -4870,5 +4870,28 @@ def test_what_bots_say_on_any_in_a_stack_is_judged(world):
 
     async def scenario(pilot: Pilot) -> None:
         await until(pilot, lambda: "C9" in world.judged[-1], "Claude's verdict")
+
+    drive(scenario, size=(140, 40))
+
+
+def test_each_stack_is_bracketed_so_two_side_by_side_are_told_apart(world):
+    stacked(world)
+    under = PullRequest(20, "open", STACK_URL % 20, branch="sam/under")
+    idle = PullRequest(21, "open", STACK_URL % 21, branch="sam/idle", onto="sam/under")
+    world.github["2222-idle"] = BranchStatus(pr=idle, stack=(under, idle), indents=(0, 0))
+
+    async def scenario(pilot: Pilot) -> None:
+        table = fleet(pilot).query_one(EnvTable)
+        keys = [str(key.value) for key in table.columns]
+        bracket, at = keys.index("divider"), keys.index("PR")
+        assert [(row[1], row[bracket], row[at]) for row in rows(pilot)] == [
+            ("", "┌─", "#5 merged"),
+            ("sam/busy", "├─", "#7 ◂"),
+            ("", "└─", "#9"),
+            ("", "┌─", "#20"),
+            ("sam/idle", "└─", "#21 ◂"),
+            ("sam/work", "│", "-"),
+            ("sam/wrapped", "│", "#3 merged"),
+        ]
 
     drive(scenario, size=(140, 40))

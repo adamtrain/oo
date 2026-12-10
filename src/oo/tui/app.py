@@ -63,6 +63,7 @@ from .modals import (
     NameScreen,
     OpenScreen,
     SettingsScreen,
+    everyone,
 )
 from .new import NewScreen
 from .oocp import Heard, Messages, Said, ToScreen, recipients
@@ -122,6 +123,10 @@ SPARE = ("Agents", "Attention", "PR attention", "Review", "Active", "CI", "Chang
 # about an environment to its left, and what's about a pull request to its right.
 LABELS = {"flag": "", "divider": "", "PR attention": "Attention"}
 DIVIDER = "│"
+# What the divider is on a stack's rows, bracketing them: on the first, the ones between and
+# the last. A row past the stack's pull requests, with only an environment, has no arm.
+OPENS, AMID, CLOSES = "┌─", "├─", "└─"
+ARMLESS, ARMLESS_CLOSES = "│", "└"
 # What marks a pull request in a stack as the one an environment's branch is on.
 OWN = " ◂"
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
@@ -1497,7 +1502,7 @@ class FleetScreen(Screen[None]):
         elif any(p.merging for p in open_):
             doing[menu.MERGE] = "Stop merging any of them"
         else:
-            doing[menu.MERGE] = f"Have GitHub merge all {len(open_)} once they can"
+            doing[menu.MERGE] = f"Have GitHub merge {everyone(len(open_))} once they can"
             if held := self._unapproved(env):
                 missing[menu.MERGE] = held
         if open_ and not any(p.failing for p in open_):
@@ -1545,7 +1550,7 @@ class FleetScreen(Screen[None]):
             self.toast(f"The stack on {name} is all merged.", "warning")
             return
         asked = ConfirmScreen(
-            f"Have GitHub merge all {len(open_)} in the stack on {name}?",
+            f"Have GitHub merge {everyone(len(open_))} in the stack on {name}?",
             note="They're all approved, so any that are passing may go in the merge queue now.",
             yes="Merge them",
         )
@@ -1957,7 +1962,13 @@ class FleetScreen(Screen[None]):
                             mark = OWN if height > 1 and r in worked else ""
                             env_for = env or block_envs[0]
                             cells_right = self._pull_cells(env_for, pull, right, set_in, mark)
-                        row = [*row, Text(DIVIDER, style=render.FAINT), *cells_right]
+                        row = [
+                            *row,
+                            Text(
+                                self._bracket(r, height, r < len(block_pulls)), style=render.FAINT
+                            ),
+                            *cells_right,
+                        ]
                     troubled = pull is not None and any(
                         not flag.good for flag in needs.get(self._address(block_envs[0], pull), [])
                     )
@@ -2053,6 +2064,19 @@ class FleetScreen(Screen[None]):
 
                 block_envs.sort(key=place)
         return blocks
+
+    @staticmethod
+    def _bracket(r: int, height: int, pulled: bool) -> str:
+        """The divider on row `r` of a stack `height` rows tall, which binds its rows on
+        both sides together, or the plain one for an environment on its own. `pulled` is
+        whether the row has one of the stack's pull requests."""
+        if height == 1:
+            return DIVIDER
+        if r == 0:
+            return OPENS
+        if r == height - 1:
+            return CLOSES if pulled else ARMLESS_CLOSES
+        return AMID if pulled else ARMLESS
 
     def _seats(
         self, block_envs: list[Env], block_pulls: list[PullRequest | None]

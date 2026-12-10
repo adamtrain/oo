@@ -69,6 +69,32 @@ class ConfirmScreen(ModalScreen[bool]):
         self.dismiss(False)
 
 
+# How far in from a choice's key what it does starts. Why it can't be done goes under that,
+# a little further in, after this.
+KEYS = 5
+WHY_NOT = "└ "
+
+
+def choice(key: str, id: str, label: str, why: str = "") -> Option:
+    """One thing to choose in a menu: its key, and what it does. One that can't be done is
+    greyed out, with why not on a line of its own under what it does, and can't be chosen."""
+    said = Text.assemble(
+        (f"{key:<{KEYS}}", render.FAINT if why else "bold"),
+        (label, render.FAINT if why else ""),
+    )
+    if why:
+        said.append(f"\n{' ' * (KEYS + 1)}{WHY_NOT}", style=render.FAINT)
+        said.append(why, style=f"italic {render.FAINT}")
+    return Option(said, id=id, disabled=bool(why))
+
+
+def heading(text: Text | str) -> Option:
+    """A heading over some of a menu's choices, which the cursor goes past."""
+    return Option(
+        Text(text, style=f"bold {render.ACCENT}") if isinstance(text, str) else text, disabled=True
+    )
+
+
 class OpenScreen(ModalScreen[str | None]):
     """Where to open an environment: move to one and press Enter, or press its key.
 
@@ -125,13 +151,7 @@ class OpenScreen(ModalScreen[str | None]):
             yield Static(footer.line([("enter", "open"), ("esc", "cancel")]), classes="keys")
 
     def _option(self, key: str, place: str, label: str) -> Option:
-        why = self.missing.get(place, "")
-        said = Text.assemble(
-            (f"{key:<5}", render.FAINT if why else "bold"),
-            (label, render.FAINT if why else ""),
-            (f"  {why}" if why else "", render.FAINT),
-        )
-        return Option(said, id=place, disabled=bool(why))
+        return choice(key, place, label, self.missing.get(place, ""))
 
     def on_mount(self) -> None:
         self.query_one(OptionList).highlighted = 0
@@ -176,6 +196,11 @@ class GitHubScreen(ModalScreen[tuple[str, int | None] | None]):
     Where its pull request is one of a stack there's one of `aims` for each in the stack,
     starting `at` its own: ← and → move between them, or a number picks one. Each key in
     capitals does its thing to the whole stack, by `whole`, and gives back no aim.
+    """
+
+    DEFAULT_CSS = """
+    /* Headings are greyed out only by their look: being out of the cursor's way is all. */
+    GitHubScreen OptionList > .option-list--option-disabled { color: $text; }
     """
 
     # What it gives back for each.
@@ -237,16 +262,16 @@ class GitHubScreen(ModalScreen[tuple[str, int | None] | None]):
             ("o p", self.OPEN, "Open it on GitHub, in your browser"),
         ]
         if self.whole is not None:
-            all, n = self.whole.doing, len(self.aims)
+            all, n = self.whole.doing, everyone(len(self.aims))
             things += [
                 ("A", self.MERGE + self.ALL, all.get(self.MERGE) or "Have GitHub merge them all"),
-                ("M", self.UPDATE + self.ALL, "Update each failing one's branch"),
+                ("M", self.UPDATE + self.ALL, "Update the branches of those whose checks failed"),
                 (
                     "U",
                     self.LEAVE + self.ALL,
                     all.get(self.LEAVE) or "Stop oo updating their branches",
                 ),
-                ("O P", self.OPEN + self.ALL, f"Open all {n} on GitHub"),
+                ("O P", self.OPEN + self.ALL, f"Open {n} on GitHub, in your browser"),
             ]
         return things
 
@@ -258,37 +283,46 @@ class GitHubScreen(ModalScreen[tuple[str, int | None] | None]):
     def compose(self) -> ComposeResult:
         with Vertical(classes="box fit"):
             yield Label(self.what, classes="title", markup=False)
-            if self.whole is not None:
-                yield Static(self._aims(), id="aims")
             yield OptionList(*self._options(), id="things")
             keys = [("enter", "do it"), ("esc", "cancel")]
             if self.whole is not None:
-                keys = [("← →", "another"), ("capitals", "the whole stack"), *keys]
+                keys = [("← →", "another"), *keys]
             yield Static(footer.line(keys), classes="keys")
 
     def _aims(self) -> Text:
-        """The stack, bottom first, with the one the lower-case keys are for picked out."""
-        return Text("  ").join(
-            Text(f"[{aim.label}]", "bold") if i == self.at else Text(f" {aim.label} ", render.FAINT)
-            for i, aim in enumerate(self.aims)
-        )
+        """The heading over what's done to one of the stack: which one that is, picked out
+        from the rest of it, bottom first."""
+        said = Text("This pull request", style=f"bold {render.ACCENT}")
+        for i, aim in enumerate(self.aims):
+            said.append("  ")
+            if i == self.at:
+                said.append(f"[{aim.label}]", style="bold")
+            else:
+                said.append(f" {aim.label} ", style=render.FAINT)
+        return said
 
     def _options(self) -> list[Option]:
-        return [self._option(*thing) for thing in self.things]
-
-    def _option(self, key: str, thing: str, label: str) -> Option:
-        why = self._why_not(thing)
-        said = Text.assemble(
-            (f"{key:<5}", render.FAINT if why else "bold"),
-            (label, render.FAINT if why else ""),
-            (f"  {why}" if why else "", render.FAINT),
-        )
-        return Option(said, id=thing, disabled=bool(why))
+        things = [choice(*thing, self._why_not(thing[1])) for thing in self.things]
+        if self.whole is None:
+            return things
+        return [
+            heading(self._aims()),
+            *things[:4],
+            Option(Text(""), disabled=True),
+            heading("The whole stack"),
+            *things[4:],
+        ]
 
     def on_mount(self) -> None:
-        # The cursor starts on the first thing that can be done.
-        able = [i for i, (_, thing, _) in enumerate(self.things) if not self._why_not(thing)]
-        self.query_one(OptionList).highlighted = able[0] if able else None
+        self._first()
+
+    def _first(self) -> None:
+        """Put the cursor on the first thing that can be done."""
+        options = self.query_one(OptionList)
+        able = [
+            i for i in range(options.option_count) if not options.get_option_at_index(i).disabled
+        ]
+        options.highlighted = able[0] if able else None
 
     def action_aim(self, by: int) -> None:
         self.action_aim_at(self.at + by)
@@ -298,12 +332,14 @@ class GitHubScreen(ModalScreen[tuple[str, int | None] | None]):
             self.app.bell()
             return
         self.at = at
-        self.query_one("#aims", Static).update(self._aims())
         options = self.query_one(OptionList)
         was = options.highlighted
         options.clear_options()
         options.add_options(self._options())
-        options.highlighted = was
+        if was is not None and not options.get_option_at_index(was).disabled:
+            options.highlighted = was
+        else:
+            self._first()
 
     @on(OptionList.OptionSelected)
     def _picked(self, event: OptionList.OptionSelected) -> None:
@@ -321,6 +357,11 @@ class GitHubScreen(ModalScreen[tuple[str, int | None] | None]):
 
     def action_cancel(self) -> None:
         self.dismiss(None)
+
+
+def everyone(n: int) -> str:
+    """How `n` of a stack, all of it, is said: `both`, or `all 3`."""
+    return "both" if n == 2 else f"all {n}"
 
 
 class SettingsScreen(ModalScreen[Settings | None]):

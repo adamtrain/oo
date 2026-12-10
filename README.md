@@ -295,7 +295,7 @@ The first is a new Claude Code session, so `o` twice starts one.
 | `p` or `g` | Its pull request on GitHub, in your browser |
 | `j` | The ticket its branch is named for, like `FDE-390` for `adam/fde-390-1`, once the [settings](#settings) or `OO_TICKET_URL` say where tickets live |
 
-A place it can't be opened is greyed out, and says why: it has no pull request, say.
+A place it can't be opened is greyed out, and says why under it: it has no pull request, say.
 
 A `▲` marks an environment that wants something of you, and the Attention column says what.
 A pane too narrow for that column leaves it out, and the reason shows under the list instead.
@@ -396,7 +396,9 @@ with the environment's own on the row of the one its branch is on, marked `◂`.
 the environment isn't repeated: the other rows have only their pull request. Environments
 on the same stack share its rows, each beside its own pull request. Where two pull
 requests are stacked on the same one, the newer comes straight after it, set in, and the
-older follows once that's done with.
+older follows once that's done with. The `│` between the two sides brackets a stack's rows,
+from a `┌─` on its first to a `└─` on its last, so two stacks one after the other are told
+apart.
 
 The cursor is still on one environment: up and down go from one to the next, past rows with
 none. It covers the environment and its own pull request, and the rest of the stack more
@@ -412,7 +414,7 @@ on what in `stacked.json`, until each is done with.
 ##### On GitHub
 
 `g` asks what to do about the environment's pull request: move to one and press `Enter`, or
-press its key. What can't be done as things stand is greyed out, and says why.
+press its key. What can't be done as things stand is greyed out, and says why under it.
 
 | Key | |
 | --- | --- |
@@ -421,9 +423,10 @@ press its key. What can't be done as things stand is greyed out, and says why.
 | `u` | Leave it out when oo updates branches itself, or put it back |
 | `o` or `p` | Open it on GitHub, in your browser, as `o` then `p` does |
 
-For a pull request in a [stack](#stacks), the menu starts on the environment's own, and
-`←` and `→`, or `1` to `9`, aim it at another. The same keys in capitals act on the whole
-stack: `A` has GitHub merge every open one in it once it can, or stops it merging any of
+For a pull request in a [stack](#stacks), the menu has two parts: what to do about one
+pull request, which starts on the environment's own, and what to do about the whole stack.
+`←` and `→`, or `1` to `9`, aim the first part at another, and the heading over it shows
+which. The same keys in capitals are the second part: `A` has GitHub merge every open one in it once it can, or stops it merging any of
 them, `M` updates the branches of those whose checks have failed, `U` leaves them all out
 of oo's updates or puts them back, and `O` opens them all. Nothing in a stack is set to
 merge until all of it that's open is approved, one at a time or all at once: `a` and `A`
