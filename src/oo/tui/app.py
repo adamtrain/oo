@@ -6,7 +6,7 @@ import contextlib
 import os
 import threading
 import time
-from collections.abc import Callable, Collection, Iterable
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
@@ -904,7 +904,7 @@ class FleetScreen(Screen[None]):
             self._news(before, found, back)  # the first answer is how things stand, not news
         self._keep_up()
         self.draw()
-        self.judge(pair for status in found.values() if status.pr for pair in status.pr.unjudged)
+        self.judge(pair for _, pull in self._every(found) for pair in pull.unjudged)
         self._sweep_if_due()
 
     # What programs say on pull requests, which Claude sorts into what wants you and what
@@ -987,8 +987,7 @@ class FleetScreen(Screen[None]):
             store.save_left(self.left)
         strays: set[str] = set()
         if self.github is not None:
-            pulls = ((env, self._pull(env)) for env in self.envs)
-            watched = {self._address(env, pull) for env, pull in pulls if pull and pull.open}
+            watched = {self._address(env, pull) for env, pull in self._every() if pull.open}
             self._updated = {k: v for k, v in self._updated.items() if k in watched}
             self._caught_up = {k: v for k, v in self._caught_up.items() if k in watched}
             self._tries = {k: v for k, v in self._tries.items() if k in watched}
@@ -1075,11 +1074,10 @@ class FleetScreen(Screen[None]):
         `back` is the pull requests, by address, that oo is putting back in the merge queue
         after its own update took them out, which isn't news: it says so once it has.
         """
-        names = {env.id: render.names([env]) for env in self.envs}
-        envs = {env.id: env for env in self.envs}
-        for env_id, status in now.items():
-            new, old = status.pr, before[env_id].pr if env_id in before else None
-            if new is None or old is None or new.number != old.number or env_id not in names:
+        olds = {self._address(env, pull): pull for env, pull in self._every(before)}
+        for env, new in self._every(now):
+            key = self._address(env, new)
+            if (old := olds.get(key)) is None:
                 continue
             said = []
             was = old.checks.state if old.checks else ""
@@ -1095,7 +1093,6 @@ class FleetScreen(Screen[None]):
             # and it may say why.
             unasked = old.asked and not new.asked and new.open and not waiting
             left = new.open and not waiting and (old.in_queue or bool(unasked and new.box))
-            key = self._address(envs[env_id], new)
             ours = key in back or key in self._let_go
             if left or not new.open:
                 self._let_go.pop(key, None)
@@ -1123,7 +1120,7 @@ class FleetScreen(Screen[None]):
             if said:
                 worse = ("failing", "changes", "stale", "out", "won't")
                 bad = trouble or any(word in " ".join(said) for word in worse)
-                line = f"#{new.number} on {names[env_id]}: {', '.join(said)}"
+                line = f"{self._where(env, new)}: {', '.join(said)}"
                 self.log_line(render.warning_line(line) if bad else render.success_line(line))
                 self.toast(line, "warning" if bad else "information", title="Pull request")
 
@@ -1139,6 +1136,30 @@ class FleetScreen(Screen[None]):
     def _pull(self, env: Env) -> PullRequest | None:
         status = self._status(env)
         return status.pr if status else None
+
+    def _every(
+        self, found: Mapping[str, BranchStatus] | None = None
+    ) -> list[tuple[Env, PullRequest]]:
+        """Every pull request in what GitHub has `found`, or last said, each once, with an
+        environment it's for: each environment's own, then the rest of their stacks, with
+        the first environment on each."""
+        found = (self.github or {}) if found is None else found
+        every: dict[str, tuple[Env, PullRequest]] = {}
+        for env in self.envs:
+            if (status := found.get(env.id)) and status.pr:
+                every.setdefault(self._address(env, status.pr), (env, status.pr))
+        for env in self.envs:
+            status = found.get(env.id)
+            for pull in status.stack if status else ():
+                every.setdefault(self._address(env, pull), (env, pull))
+        return list(every.values())
+
+    def _where(self, env: Env, pull: PullRequest) -> str:
+        """`pull` as messages name it: `#7 on sam/busy` for `env`'s own, and `#9 in the
+        stack on sam/busy` for another of its stack."""
+        own = self._pull(env)
+        mine = own is not None and self._address(env, own) == self._address(env, pull)
+        return f"#{pull.number} {'on' if mine else 'in the stack on'} {render.names([env])}"
 
     @staticmethod
     def _address(env: Env, pull: PullRequest) -> str:
@@ -1156,12 +1177,8 @@ class FleetScreen(Screen[None]):
         and still fails. One that already had all of its base when that was tried is
         updated from the same commit once its base has moved on.
         """
-        seen = set()
-        for env in self.envs:
-            pull = self._pull(env)
-            if pull is None or (key := self._address(env, pull)) in seen:
-                continue
-            seen.add(key)
+        for env, pull in self._every():
+            key = self._address(env, pull)
             if not pull.open and key in self.manual:
                 self.manual.discard(key)  # merged or closed, so there's nothing to leave out
                 store.save_manual(self.manual)
@@ -1178,13 +1195,13 @@ class FleetScreen(Screen[None]):
             most = self.settings.max_updates
             if most and self._tries.get(key, 0) >= most:
                 self._updated[key] = pull.head  # so that it's only said once
-                where = f"#{pull.number} on {render.names([env])}"
+                where = self._where(env, pull)
                 made = "1 update" if most == 1 else f"{most} updates running"
                 gave_up = f"{where} still fails after {made}, so it's yours."
                 self.log_line(render.warning_line(gave_up))
                 self.toast(gave_up, "warning", title="Pull request")
                 continue
-            self.update_branch(env, auto=True)
+            self.update_branch(env, auto=True, pull=pull)
 
     def update_branch(self, env: Env, auto: bool = False, pull: PullRequest | None = None) -> None:
         """Bring `env`'s pull request up to date with its base, as GitHub's Update branch
@@ -1212,7 +1229,7 @@ class FleetScreen(Screen[None]):
 
     def _update(self, env: Env, pull: PullRequest, auto: bool) -> None:
         """Have GitHub update the branch, and say how it went. Runs off to one side."""
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         self.say.doing(f"Updating the branch of {where}…")
         try:
             github.update_branch(pull.id, pull.head, self.settings.update_method)
@@ -1238,7 +1255,7 @@ class FleetScreen(Screen[None]):
             if pull.base:
                 self._caught_up[key] = pull.base
                 waits = self.settings.auto_update and pull.mine and key not in self.manual
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         nothing = f"{where} already has all of its base, so there's nothing to update it with."
         then = "oo will update it once its base moves on." if waits else None
         self._not_updated(nothing, auto, then)
@@ -1272,10 +1289,9 @@ class FleetScreen(Screen[None]):
         self._reticks = {k: v for k, v in self._reticks.items() if now - v[2] <= RETICK_FOR}
         self._let_go = {k: v for k, v in self._let_go.items() if now - v <= RETICK_FOR}
         back: set[str] = set()
-        for env in self.envs:
-            pull = self._pull(env)
-            key = self._address(env, pull) if pull else ""
-            if pull is None or key not in self._reticks or key in back:
+        for env, pull in self._every():
+            key = self._address(env, pull)
+            if key not in self._reticks or key in back:
                 continue
             was, since, when = self._reticks[key]
             if pull.head == was and pull.open:
@@ -1292,7 +1308,7 @@ class FleetScreen(Screen[None]):
 
     def _retick(self, env: Env, pull: PullRequest) -> None:
         """Tick the merge queue's box on `pull` again, and say how it went. Runs off to one side."""
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         self.say.doing(f"Asking the merge queue to take {where} again…")
         try:
             box = github.tick(pull.id)
@@ -1306,7 +1322,7 @@ class FleetScreen(Screen[None]):
             self.say.doing("")
 
     def _reticked(self, env: Env, pull: PullRequest, box: str) -> None:
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         said = f"Asked the merge queue to take {where} again"
         note = "since updating its branch took it out"
         self.log_line(render.success_line(said, note))
@@ -1340,7 +1356,7 @@ class FleetScreen(Screen[None]):
             key = self._address(env, pull)
             self.manual ^= {key}
             store.save_manual(self.manual)
-            where = f"#{pull.number} on {render.names([env])}"
+            where = self._where(env, pull)
             if key in self.manual:
                 said = f"No longer updating the branch of {where} when its checks fail"
             else:
@@ -1578,7 +1594,7 @@ class FleetScreen(Screen[None]):
         if pull is None or not pull.open:
             self.toast(f"{render.names([env])} has no open pull request.", "warning")
             return
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         held = self._unapproved(env)
         if held and not pull.asked and not pull.in_queue:
             self.toast(f"Nothing in the stack merges until it's all approved: {held}.", "warning")
@@ -1636,7 +1652,7 @@ class FleetScreen(Screen[None]):
         one GitHub won't merge itself, if it turns out to have the box after all: GitHub
         only sends some of what's under a pull request, so the box can go unseen.
         """
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         box = pull.box
         doing, couldnt = {
             ON: (f"Turning auto-merge on for {where}…", "Couldn't turn auto-merge on for"),
@@ -1680,7 +1696,7 @@ class FleetScreen(Screen[None]):
     def _merge_changed(self, env: Env, pull: PullRequest, change: str, box: str = "") -> None:
         """Say that `change` was made. `box` is the comment the merge queue's box is in, if
         ticking or unticking that is how it was."""
-        where = f"#{pull.number} on {render.names([env])}"
+        where = self._where(env, pull)
         said = {
             ON: f"GitHub will merge {where} itself once it can",
             OFF: f"GitHub won't merge {where} itself any more",

@@ -273,10 +273,14 @@ class World:
         """What GitHub says of each branch. What's been judged since is no longer unjudged."""
         self.judged.append(dict(judged or {}))
         found = dict(self.github)
+
+        def fresh(pull: PullRequest) -> PullRequest:
+            left = tuple(pair for pair in pull.unjudged if pair[0] not in (judged or {}))
+            return replace(pull, unjudged=left) if left != pull.unjudged else pull
+
         for env_id, status in found.items():
-            if status.pr and status.pr.unjudged:
-                left = tuple(pair for pair in status.pr.unjudged if pair[0] not in (judged or {}))
-                found[env_id] = replace(status, pr=replace(status.pr, unjudged=left))
+            stack = tuple(fresh(pull) for pull in status.stack)
+            found[env_id] = replace(status, pr=status.pr and fresh(status.pr), stack=stack)
         return found
 
     def detail(self, repo_url, number, ignored=None, blocking=(), judged=None):
@@ -4708,5 +4712,49 @@ def test_the_github_menu_aims_at_any_in_the_stack_or_the_whole_of_it(world):
         menu = await on_github(pilot, "1")
         assert menu.at == 0 and menu.missing[GitHubScreen.MERGE] == "it's merged"
         await pilot.press("escape")
+
+    drive(scenario, size=(140, 40))
+
+
+def restack(world: World, **top: Any) -> None:
+    """Change what GitHub says of the top of the stack `stacked` made."""
+    status = world.github["1111-busy"]
+    stack = (*status.stack[:2], replace(status.stack[2], **top))
+    world.github["1111-busy"] = replace(status, stack=stack)
+
+
+def test_whats_new_on_any_in_a_stack_is_said(world):
+    stacked(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        restack(world, checks=github.Checks("failing", passed=2, failed=1))
+        await asked_again(pilot)
+        assert "! #9 in the stack on sam/busy: its checks are failing" in logged(pilot)
+
+    drive(scenario, size=(140, 40))
+
+
+def test_failed_checks_on_any_of_yours_in_a_stack_have_its_branch_updated(world, tmp_path):
+    stacked(world)
+    restack(world, checks=github.Checks("failing", passed=2, failed=1), head="c" * 40)
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "settings.json").write_text('{"auto_update": true}')
+
+    async def scenario(pilot: Pilot) -> None:
+        assert world.updated == [("PR_9", "c" * 40, "merge")]
+        line = "✓ Merged its base into the branch of #9 in the stack on sam/busy"
+        assert f"{line} since its checks failed" in logged(pilot)
+
+    drive(scenario, size=(140, 40))
+
+
+def test_what_bots_say_on_any_in_a_stack_is_judged(world):
+    stacked(world)
+    world.wants = {"C9": True}
+    world.said = {"C9": github.Said("C9", "greptile", "what C9 says")}
+    restack(world, unjudged=(("C9", "2026-09-30T09:00:00Z"),))
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: "C9" in world.judged[-1], "Claude's verdict")
 
     drive(scenario, size=(140, 40))

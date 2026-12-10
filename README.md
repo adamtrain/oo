@@ -395,7 +395,9 @@ older follows once that's done with.
 The cursor is still on one environment: up and down go from one to the next, past rows with
 none. It covers the environment and its own pull request, and the rest of the stack more
 faintly. Under the list goes every pull request in the stack, a line each, with the
-environment's own in bold.
+environment's own in bold. What's new on any of them is said as it is for an environment's
+own, as `#9 in the stack on sam/busy`, and oo updates the branch of any of yours in it
+whose checks fail, as it does an environment's own.
 
 A merged pull request stays in its stack, in purple, until the whole stack has merged, even
 once GitHub has had the next one merge into main instead: oo keeps what it's seen stacked
