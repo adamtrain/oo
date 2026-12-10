@@ -4747,12 +4747,25 @@ def test_what_a_session_writes_to_you_shows_as_to_you_and_comes_up_as_a_notifica
         await pilot.pause()
         line = lines_of(pilot)[1]
         assert line.said.for_you and line.said.reached == []
-        assert reads(line).endswith("busy oo-1 → you  I'm well. The build is green.")
+        # It's shown as it was written, line breaks and all.
+        assert reads(line).endswith("busy oo-1 → you  I'm well.\nThe build is green.")
         assert told() == [("busy oo-1 to you", "I'm well. The build is green.")]
         assert "✉ busy oo-1 → you: I'm well. The build is green." in logged(pilot)
         # The same words again are another message, not the first one's copy.
         sent(world, "1111-busy", tmux.FOR_PERSON, answer)
         await until(pilot, lambda: len(lines_of(pilot)) == 3, "it again")
+        # However long one to you is, it's all there, not two lines and a summary, and a
+        # click doesn't cut it short.
+        long = "The export job now pages its results. " * 12 + "\n\nShall I merge it?"
+        sent(world, "1111-busy", tmux.FOR_PERSON, from_agent(agents.TO_PERSON, long))
+        await until(pilot, lambda: len(lines_of(pilot)) == 4, "the long one")
+        await pilot.pause()
+        line = lines_of(pilot)[3]
+        assert line.size.height > 2 and reads(line).endswith("\n\nShall I merge it?")
+        assert "…" not in reads(line) and not line.said.summary
+        await pilot.click(line)
+        await pilot.pause()
+        assert line.size.height > 2 and reads(line).endswith("\n\nShall I merge it?")
 
     drive(scenario)
 

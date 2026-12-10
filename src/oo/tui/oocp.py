@@ -40,6 +40,7 @@ SAME = timedelta(minutes=5)
 # How many lines a message takes until it's clicked.
 BRIEF = 2
 SHUT, OPEN = "▸ ", "▾ "
+WHOLE = "  "  # what leads one that's always shown whole, as one to you is
 NONE_YET = "No messages yet."
 NONE_OF = "No messages to or from {} yet."
 NONE_YOURS = "No messages to or from you yet."
@@ -167,6 +168,10 @@ class Said:
         last.append("…", style=render.FAINT)
         return Text("\n").join(lines[:BRIEF])
 
+    def whole(self) -> Text:
+        """All of it after who it's from and to, as one to you is shown: not cut short."""
+        return self._head(WHOLE).append("  ").append(self.body.strip())
+
     def full(self) -> Text:
         """All of it, as it was written: one Text, so it can be selected and copied."""
         text = self._head(OPEN).append("\n").append(self.body)
@@ -291,7 +296,8 @@ class Heard:
 
 
 class MessageLine(Static):
-    """One message: the start of it, until it's clicked, and then all of it."""
+    """One message: the start of it, until it's clicked, and then all of it. One to you is
+    all of it all along."""
 
     DEFAULT_CSS = """
     MessageLine { height: auto; }
@@ -302,7 +308,7 @@ class MessageLine(Static):
     """
 
     def __init__(self, said: Said):
-        super().__init__(classes="-shut -for-you" if said.for_you else "-shut")
+        super().__init__(classes="-for-you" if said.for_you else "-shut")
         self.said = said
         self.open = False
 
@@ -314,7 +320,9 @@ class MessageLine(Static):
             self._show()
 
     def _show(self) -> None:
-        if self.open:
+        if self.said.for_you:
+            self.update(self.said.whole())
+        elif self.open:
             self.update(self.said.full())
         else:
             self.update(self.said.brief(self.size.width, self.app.console))
@@ -325,6 +333,8 @@ class MessageLine(Static):
             self._show()
 
     def toggle(self) -> None:
+        if self.said.for_you:
+            return  # it's shown whole already
         self.open = not self.open
         self.set_class(not self.open, "-shut")
         self._show()
