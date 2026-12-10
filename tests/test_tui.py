@@ -4507,7 +4507,7 @@ def test_tab_lists_who_a_message_can_be_for_to_choose_from(world, agents_at_work
         listed = picking.query_one(OptionList)
         said = [str(listed.get_option_at_index(i).prompt) for i in range(listed.option_count)]
         assert [" ".join(line.split()) for line in said] == [
-            "<all> 3 agents in 2 environments ✓",
+            "<all> 3 agents ✓",
             "<group Exports epic> 2 agents",
             "<busy> 1 agent",
             "<busy oo-1> Fix the build · working",
@@ -4515,8 +4515,18 @@ def test_tab_lists_who_a_message_can_be_for_to_choose_from(world, agents_at_work
             "<idle oo-1> Plan · idle",
             "<idle oo-2> Notes · waiting",
         ]
+
+        # Who a choice comes to is greyed out, but not under the cursor, which it can't be
+        # read on.
+        def faint(i: int) -> bool:
+            prompt = listed.get_option_at_index(i).prompt
+            return any(span.style == render.FAINT for span in prompt.spans)
+
+        assert not faint(0) and faint(1)
+        await pilot.press("down")
+        assert faint(0) and not faint(1)
         # Esc leaves it going where it was.
-        await pilot.press("down", "escape")
+        await pilot.press("escape")
         assert pilot.app.screen is fleet(pilot) and panel.writing
         assert going_to(panel) == "<all>"
 

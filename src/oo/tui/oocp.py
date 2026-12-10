@@ -74,8 +74,7 @@ def recipients(
     there = [(env, found[env.id]) for env in envs if env.running and found.get(env.id)]
     there.sort(key=lambda each: where(each[0]))
     total = sum(len(sessions) for _, sessions in there)
-    spread = f"{_agents(total)} in {len(there)} environment{'' if len(there) == 1 else 's'}"
-    choices = [Choice(To(), "all", spread if total else "no agent is running yet")]
+    choices = [Choice(To(), "all", _agents(total) if total else "no agent is running yet")]
     for group in sorted({env.group for env, _ in there if env.group}, key=str.lower):
         count = sum(len(sessions) for env, sessions in there if env.group == group)
         choices.append(Choice(To(GROUP, group), f"group {group}", _agents(count)))
@@ -242,6 +241,11 @@ class ToScreen(ModalScreen[Choice | None]):
     """Who a message is for: a list to move over, widest first. Enter chooses, and Tab moves
     down it as it does over names in a chat."""
 
+    # Each on one line, so the list lines up: a long one is cut short instead.
+    DEFAULT_CSS = """
+    ToScreen OptionList { text-wrap: nowrap; text-overflow: ellipsis; }
+    """
+
     BINDINGS: ClassVar[list[BindingType]] = [
         Binding("escape", "cancel", show=False),
         Binding("tab", "move(1)", show=False, priority=True),
@@ -254,29 +258,37 @@ class ToScreen(ModalScreen[Choice | None]):
         self.current = current
 
     def compose(self) -> ComposeResult:
-        with Vertical(classes="box"):
+        with Vertical(classes="box fit"):
             yield Label("Who it's to", classes="title")
-            wide = max(len(choice.label) for choice in self.choices)
             options = [
-                Option(
-                    Text.assemble(
-                        (f"<{choice.label}>".ljust(wide + 4), "bold"),
-                        (choice.about, render.FAINT),
-                        ("  ✓" if choice.to == self.current else ""),
-                    ),
-                    id=f"to{i}",
-                )
-                for i, choice in enumerate(self.choices)
+                Option(self._prompt(i, lit=False), id=f"to{i}") for i in range(len(self.choices))
             ]
             yield OptionList(*options, id="to-whom")
             keys = [("↑ ↓", "move"), ("enter", "choose"), ("esc", "leave it as it was")]
             yield Static(footer.line(keys), classes="keys")
+
+    def _prompt(self, i: int, lit: bool) -> Text:
+        """Choice `i`. Who it comes to is greyed out, but not under the cursor, where grey
+        can't be read on it."""
+        choice = self.choices[i]
+        wide = max(len(each.label) for each in self.choices)
+        return Text.assemble(
+            (f"<{choice.label}>".ljust(wide + 4), "bold"),
+            (choice.about, "" if lit else render.FAINT),
+            ("  ✓" if choice.to == self.current else ""),
+        )
 
     def on_mount(self) -> None:
         listed = self.query_one(OptionList)
         at = next((i for i, c in enumerate(self.choices) if c.to == self.current), 0)
         listed.highlighted = at
         listed.focus()
+
+    @on(OptionList.OptionHighlighted)
+    def _lit(self, event: OptionList.OptionHighlighted) -> None:
+        listed = event.option_list
+        for i in range(len(self.choices)):
+            listed.replace_option_prompt_at_index(i, self._prompt(i, lit=i == event.option_index))
 
     def action_move(self, by: int) -> None:
         listed = self.query_one(OptionList)
