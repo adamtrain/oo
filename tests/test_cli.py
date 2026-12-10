@@ -955,11 +955,23 @@ def test_new_connects_anyway_when_claude_code_cant_be_had_to_trust_the_repo(call
     assert calls == [CREATE, PULL, TRUST, CONNECT]
 
 
-def trusting(home, repo) -> None:
-    """Run what has Claude Code trust a repo, in `repo`, as someone whose home is `home`."""
-    subprocess.run(
-        ["sh", "-c", cli.TRUST], cwd=repo, env={**os.environ, "HOME": str(home)}, check=True
-    )
+def trusting(home, repo, token: str = "") -> None:
+    """Run what has Claude Code trust a repo, in `repo`, as someone whose home is `home`.
+
+    `token` is where the token that signs Claude Code in is to be found: "here", in the
+    shell it's run in, "login", in a login shell alone, or nowhere.
+    """
+    # The login shell is one of the test's own, so this machine's has no say in it.
+    tools = home / "bin"
+    tools.mkdir(exist_ok=True)
+    bash = tools / "bash"
+    bash.write_text(f"#!/bin/sh\nexit {0 if token == 'login' else 1}\n")
+    bash.chmod(0o755)
+    env = {k: v for k, v in os.environ.items() if k != "CLAUDE_CODE_OAUTH_TOKEN"}
+    env |= {"HOME": str(home), "PATH": f"{tools}{os.pathsep}{env['PATH']}"}
+    if token == "here":
+        env["CLAUDE_CODE_OAUTH_TOKEN"] = "not-a-real-one"
+    subprocess.run(["sh", "-c", cli.TRUST], cwd=repo, env=env, check=True)
 
 
 @pytest.fixture
@@ -981,6 +993,19 @@ def test_what_has_claude_code_trust_a_repo_is_its_own_note_of_it_and_nothing_els
     }
     # A repo that sets up no MCP servers has none to turn on.
     assert not (repo / ".claude").exists()
+
+
+@pytest.mark.parametrize("token", ["here", "login"])
+def test_where_your_token_signs_claude_code_in_its_first_run_screens_are_skipped(folders, token):
+    home, repo = folders
+    # Without the token they're how you get to sign in, so they're left to come up.
+    trusting(home, repo)
+    assert "hasCompletedOnboarding" not in json.loads((home / ".claude.json").read_text())
+    trusting(home, repo, token)
+    assert json.loads((home / ".claude.json").read_text()) == {
+        "projects": {str(repo.resolve()): {"hasTrustDialogAccepted": True}},
+        "hasCompletedOnboarding": True,
+    }
 
 
 def test_it_turns_on_the_mcp_servers_the_repo_sets_up_but_for_ones_youve_turned_off(folders):

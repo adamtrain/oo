@@ -279,7 +279,7 @@ def _mail(name: str, says: str) -> str:
 def hooks(name: str) -> str:
     """The settings that have Claude Code keep tmux told of the state of the session `name`,
     and of which conversation is in it, hand it its mail, and let it look and pass messages
-    with oo without asking.
+    with oo, and commit and push with git, without asking.
 
     They go to `claude` on its command line, so they add to whatever hooks the environment
     has of its own, and nothing in the environment is changed.
@@ -301,7 +301,7 @@ def hooks(name: str) -> str:
         found[event].append(
             {"hooks": [{"type": "command", "command": _mail(name, says), "timeout": HOOK_TIMEOUT}]}
         )
-    allowed = [f"Bash(oo {command}:*)" for command in MAY]
+    allowed = [*(f"Bash(oo {command}:*)" for command in MAY), *headless.ALLOWED]
     settings = {"hooks": found, "permissions": {"allow": allowed}}
     return json.dumps(settings, separators=(",", ":"))
 
@@ -332,7 +332,17 @@ def attach(checkout: str, name: str, label: str, prompt: str = "", args: Iterabl
     args = list(args)
     # Without tmux there's nowhere for its hooks to keep the state, so it goes without them.
     asked = [prompt] if prompt else []
-    bare = shlex.join(["claude", *headless.MODE, *headless.extra_args(), *args, *asked])
+    bare = shlex.join(
+        [
+            "claude",
+            *headless.MODE,
+            "--settings",
+            headless.SETTINGS,
+            *headless.extra_args(),
+            *args,
+            *asked,
+        ]
+    )
     where = f"-c {shlex.quote(checkout)} " if checkout else ""
     session = shlex.quote(name)
     start = _tmux(

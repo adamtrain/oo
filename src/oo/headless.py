@@ -32,6 +32,16 @@ NOT_INSTALLED = "Claude Code isn't installed there."
 # argument, so that a mode in $OO_CLAUDE_ARGS, your settings or a prompt's own arguments is
 # the one that counts.
 MODE = ("--permission-mode", "auto")
+# What every `claude` oo runs may do with git without Claude Code judging each one first:
+# stage, commit and push, whatever the branch and however it's pushed. Committing and
+# pushing is how its work gets to you, and a session nobody has open can't be told to go
+# ahead. Staging is with them because the three are so often one command, and a command of
+# several parts is only let through when every part is.
+GIT = ("add", "commit", "push")
+ALLOWED = tuple(f"Bash(git {command}:*)" for command in GIT)
+# The same as settings for a `claude` that's given no others, as it takes them on its
+# command line.
+SETTINGS = json.dumps({"permissions": {"allow": list(ALLOWED)}}, separators=(",", ":"))
 # The tool Claude asks you things with. Its questions come to oo the way requests to use any
 # other tool do, and the answers go back inside what the tool was asked.
 QUESTIONS = "AskUserQuestion"
@@ -75,7 +85,7 @@ def command(checkout: str = "", *, resume: str = "", extra: list[str] | None = N
     claude = ["claude", "-p", "--input-format", "stream-json", "--output-format", "stream-json"]
     # --verbose is what makes it say each thing as it happens. The last sends anything that
     # needs your say-so to whatever is on its stdin and stdout, which is oo.
-    claude += ["--verbose", "--permission-prompt-tool", "stdio", *MODE]
+    claude += ["--verbose", "--permission-prompt-tool", "stdio", *MODE, "--settings", SETTINGS]
     if resume:
         claude += ["--resume", resume]
     claude += extra_args() if extra is None else extra

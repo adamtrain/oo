@@ -1037,7 +1037,8 @@ def new(
             "--trust/--no-trust",
             envvar=TRUST_VAR,
             help="Have Claude Code in it trust the repo and turn on the MCP servers it sets up, "
-            "as you'd tell its first session there, so that sessions start without asking.",
+            "as you'd tell its first session there, so that sessions start without asking. "
+            "Where your token signs it in, its first-run screens are skipped too.",
         ),
     ] = False,
     group: Annotated[
@@ -1318,11 +1319,22 @@ def _install_oo(env: Env) -> None:
 # to ask, one after the other, and nobody's looking at a session oo starts. Each is Claude
 # Code's own note of your answer, where it keeps it: the first in its file at home, under
 # the repo's folder, and the second in the repo's local settings, which git is to ignore.
+#
+# Before either, a Claude Code that's never run there shows its first-run screens: a theme
+# to pick, a note on security to read, and signing in. Where your token for it is in the
+# environment there's no signing in for those to lead to, and they're all that's left to
+# stop a session, so it's noted as having been through them. Without the token they're how
+# you get to sign in, and are left. The token is one of your Ona secrets, which a login
+# shell has even where this one doesn't. Only whether it's there is looked at.
 TRUST = """set -e
 f="$HOME/.claude.json"
 [ -s "$f" ] || echo "{}" > "$f"
 tmp=$(mktemp)
-jq --arg at "$(pwd -P)" '.projects[$at].hasTrustDialogAccepted = true' "$f" > "$tmp"
+past=false
+if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] ||
+  bash -lc '[ -n "$CLAUDE_CODE_OAUTH_TOKEN" ]' >/dev/null 2>&1; then past=true; fi
+jq --arg at "$(pwd -P)" --argjson past "$past" '.projects[$at].hasTrustDialogAccepted = true
+  | if $past then .hasCompletedOnboarding = true else . end' "$f" > "$tmp"
 cat "$tmp" > "$f"
 if [ -s .mcp.json ]; then
   l=.claude/settings.local.json

@@ -13,7 +13,7 @@ from datetime import UTC, datetime
 
 import pytest
 
-from oo import ssh, tmux
+from oo import headless, ssh, tmux
 from oo.tmux import Kept
 
 
@@ -90,7 +90,8 @@ def test_a_sessions_hooks_hand_it_its_mail_and_let_it_look_and_pass_messages_una
     assert after.startswith('d="$HOME/.oo/mail/oo-2"; set -- "$d"/new/*.msg; [ -e "$1" ] || exit 0')
     assert '{hookSpecificOutput:{hookEventName:"PostToolUse",additionalContext:$m}}' in after
     assert '{decision:"block",reason:$m}' in at_the_end
-    # It may look, and pass messages. Anything that changes what's running is still judged.
+    # It may look, pass messages, and commit and push its work. Anything that changes
+    # what's running is still judged.
     assert settings["permissions"] == {
         "allow": [
             "Bash(oo guide:*)",
@@ -103,6 +104,9 @@ def test_a_sessions_hooks_hand_it_its_mail_and_let_it_look_and_pass_messages_una
             "Bash(oo groups:*)",
             "Bash(oo group:*)",
             "Bash(oo name:*)",
+            "Bash(git add:*)",
+            "Bash(git commit:*)",
+            "Bash(git push:*)",
         ]
     }
 
@@ -234,8 +238,8 @@ def test_without_tmux_claude_still_runs_and_says_it_wont_last(monkeypatch):
     script = script_of(tmux.attach("/w", "oo-1", "x"))
     # It goes without its hooks, which would have nowhere to keep its state.
     assert (
-        f"|| {{ echo {shlex.quote(tmux.NO_TMUX)}; exec claude --permission-mode auto; }}; "
-        in script
+        f"|| {{ echo {shlex.quote(tmux.NO_TMUX)}; exec claude --permission-mode auto "
+        f"--settings {shlex.quote(headless.SETTINGS)}; }}; " in script
     )
 
 

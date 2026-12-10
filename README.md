@@ -1271,6 +1271,10 @@ Without that, a session asked something by another takes answering for something
 asked of it, and refuses. Creating, starting, stopping and deleting are judged like anything
 else it does.
 
+Every Claude Code oo starts may also run `git add`, `git commit` and `git push` without being
+judged, whatever the branch and however it's pushed, a force push included. Committing and
+pushing is how its work gets to you, and a session nobody has open can't be told to go ahead.
+
 ### Creating environments
 
 `oo new` needs a project to create from and an environment class (a machine in a region) to run
@@ -1325,8 +1329,15 @@ does it for one environment, and `--no-trust` skips it for one. The form in `oo 
 ticked unless you untick it, and `OO_TRUST=0` has it start unticked. They're the same answers
 you'd give in the session, and they let the repo's own Claude Code settings, hooks and MCP
 servers run without asking, so leave it on for projects that are yours, and untick it for one
-that isn't. Signing in is still yours to do, in the first session there: `/login`, and `u` in
-`oo ui` copies the link it shows.
+that isn't.
+
+Before either, a Claude Code that has never run in the environment shows its first-run
+screens: a theme to pick, a note on security to read, and signing in. Where your token for
+Claude Code is in the environment, as `CLAUDE_CODE_OAUTH_TOKEN` among your Ona secrets, there's
+no signing in left to do, so the same option notes Claude Code as having been through them and
+a session starts at its prompt. Only whether the token is there is looked at. Without it the
+screens are left, since they're how you get to sign in, and that's yours to do in the first
+session there: `/login`, and `u` in `oo ui` copies the link it shows.
 
 To have `gh` signed in on each new environment as it is on your machine, set `OO_GH_HOSTS=1` in
 your shell profile. `oo new` then copies your `~/.config/gh/hosts.yml` to the same place in the
@@ -1379,7 +1390,7 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_OO` | Set to `1` to have `oo new` install oo in each new environment, for [its sessions to reach the others](#sessions-that-work-together). Set to `0` to have the form in `oo ui` start with it unticked |
 | `OO_ONA_TOKEN` | Your Ona personal access token, for oo to be you with wherever it runs, [an environment included](#sessions-that-work-together). It's handed to each `ona` oo runs, and never written down |
-| `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, so its first session doesn't stop to ask. Set to `0` to have the form in `oo ui` start with it unticked |
+| `OO_TRUST` | Set to `1` to have `oo new` tell Claude Code in each new environment that you trust the repo and want its MCP servers on, and skip its first-run screens where your token signs it in, so its first session doesn't stop to ask. Set to `0` to have the form in `oo ui` start with it unticked |
 | `OO_PROMPTS` | The folder your library is in, with `oo ui`'s settings, instead of `~/.local/share/oo` |
 | `OO_CLAUDE_ARGS` | Arguments to add whenever oo runs Claude Code, like `--permission-mode acceptEdits`, in place of the auto mode it's otherwise in. `oo ui`'s settings can add more, and so can a prompt or swarm. |
 | `OO_TICKET_URL` | Where your tickets live, with `{}` where the ticket goes, like `https://example.atlassian.net/browse/{}`, for opening them from `oo ui`, unless its settings say |
