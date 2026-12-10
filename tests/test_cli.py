@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -1743,6 +1744,53 @@ def test_installing_oo_again_replaces_the_one_thats_there_and_says_whats_missing
     tools = {"uv": "echo no >&2; exit 2", "ona": "true"}
     done = _install_where(tmp_path / "wont", tools, cli.REINSTALL_OO, OO_ONA_TOKEN="a-token")
     assert done.returncode == 1 and "no" in done.stderr
+
+
+@pytest.mark.skipif(not shutil.which("jq"), reason="needs jq")
+def test_installing_oo_has_claude_code_start_past_its_first_run_screens_where_its_token_is(
+    tmp_path,
+):
+    def real(name: str) -> str:
+        return f'exec {shutil.which(name)} "$@"'
+
+    tools = {"uv": "true", "ona": "true"} | {name: real(name) for name in ("mktemp", "cat", "rm")}
+    surroundings = {"OO_ONA_TOKEN": "a-token", "CLAUDE_CODE_OAUTH_TOKEN": "not-a-real-one"}
+    # It takes jq, and says so when it should have and couldn't.
+    done = _install_where(tmp_path / "bare", tools, cli.REINSTALL_OO, **surroundings)
+    assert done.returncode == 0 and done.stdout.splitlines() == [cli.NOT_PAST]
+    home = tmp_path / "has"
+    home.mkdir()
+    (home / ".claude.json").write_text('{"userID": "u"}')
+    tools["jq"] = real("jq")
+    done = _install_where(home, tools, cli.REINSTALL_OO, **surroundings)
+    assert done.returncode == 0 and done.stdout.splitlines() == [cli.PAST]
+    noted = {"userID": "u", "hasCompletedOnboarding": True}
+    assert json.loads((home / ".claude.json").read_text()) == noted
+    assert "not-a-real-one" not in done.stdout + done.stderr
+    # Once it's past them there's nothing to do, or to say.
+    (home / "bin").rename(home / "was")
+    done = _install_where(home, tools, cli.REINSTALL_OO, **surroundings)
+    assert done.returncode == 0 and done.stdout == ""
+    # Without the token the screens are how you get to sign in, so they're left to come up.
+    done = _install_where(tmp_path / "no", tools, cli.REINSTALL_OO, OO_ONA_TOKEN="a-token")
+    assert done.returncode == 0 and done.stdout == ""
+    assert not (tmp_path / "no" / ".claude.json").exists()
+
+
+def test_install_says_where_claude_code_now_starts_past_its_first_run_screens(
+    calls, monkeypatch, envs
+):
+    envs.append(Env.from_json(raw_env("44444444-dddd", "sam/billing", "running")))
+    fake = ona.quietly
+
+    def quietly(*args, failed, on_tick=None):
+        took, _ = fake(*args, failed=failed, on_tick=on_tick)
+        return took, f"{cli.PAST}\n" if "44444444-dddd" in args else f"{cli.NOT_PAST}\n"
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+    said = " ".join(oo("install", "--all").output.split())
+    assert "✓ Claude Code in sam/billing now starts past its first-run screens" in said
+    assert "! Couldn't have Claude Code in sam/feat-10 start past its first-run screens." in said
 
 
 def test_new_installs_oo_every_time_once_the_variable_is_set(calls, monkeypatch):

@@ -231,6 +231,10 @@ ticket. Its top right corner says how long the repository's merge queue is, like
 What oo is doing right now shows at the end of the top line, by a spinner. News and anything
 that went wrong come up as notifications that go away by themselves. `L` shows everything oo
 has done since it opened, where most lines end with the command that does the same thing.
+`/` searches it as you type: each word you type has to be in one word of a line, as it's
+typed or as its letters in order, so `stp idl` finds `Stopped sam/idle`, and is lit up there.
+`Enter` keeps what you searched for, and `Esc` lets it all back. `Tab` narrows the log to
+what's to do with one environment or group, messages and all, or lets everything back.
 
 Anything oo shows that has an address opens it when clicked: a pull request's number or
 link, a check's name, a ticket, and links in what people wrote.
@@ -239,8 +243,10 @@ link, a check's name, a ticket, and links in what people wrote.
 
 The bottom third of the list is what the Claude Code sessions in your environments have sent
 each other with [`oo send`](#sessions-that-work-together), and what you've sent them: OOCP,
-the oo communication protocol. Each message is a line or two, of when it was sent, who it's
-from, who it's to, and how it starts:
+the oo communication protocol. It has only the messages to do with the environment the
+cursor is on, from it or to it, or, on a group's heading, with any environment in the group,
+and its title says whose they are. Each message is a line or two, of when it was sent, who
+it's from, who it's to, and how it starts:
 
 ```
 ▸ 10:42  fde-120 oo-1 → fde-121 oo-2  The export API is v2 now. Rebase onto main before you
@@ -249,7 +255,14 @@ from, who it's to, and how it starts:
 <all> █
 ```
 
-Click a message to read all of it, and again to fold it away. The wheel scrolls. A message
+Where agents send each other something longer, Claude Code on your machine puts what it
+comes down to for you, watching them, in about two lines, the quickest Claude doing it. That
+shows in italics, so it isn't taken for what was written, and is kept in `gists.json` beside
+your library for a month, so it isn't asked for again. Until it's there, or if Claude can't
+be asked, the message shows as it starts. What you send and what's sent you are never put
+another way.
+
+Click a message to read all of it, as it was written, and again to fold it away. The wheel scrolls. A message
 that went to several agents shows once, to "everyone", a branch, a group or an environment,
 and says who was given it when it's open. One you sent is from "you", and one a session
 wrote you with `oo send --person` is to "you", and comes up as a notification too.
@@ -267,11 +280,12 @@ Messages arrive as they're sent, over the connection oo keeps to each running en
 whether the session they're for has read them yet or not. When oo opens, it shows the last
 20 each environment has from before. `M` puts the messages away and gives the list the room,
 and `M` again brings them back: oo remembers which you left it at. `L` has every message sent
-while oo was open, among what oo did, to click open in the same way.
+while oo was open, from and to every environment, among what oo did, in italics where Claude
+has put it another way, to click open in the same way.
 
 `C` clears the log and deletes the messages: in each running environment at once, and in a
 stopped one when oo next reaches it, so they don't come back when oo opens again. That
-deletes them for the agents too, so `oo inbox` no longer has them. A message still waiting
+deletes them for the agents too, so `oo inbox` no longer has them, and forgets their gists. A message still waiting
 for its session to be handed it reaches it first, and is deleted after. When you last
 cleared them is kept in `cleared.json`, beside your library.
 
@@ -1166,7 +1180,10 @@ Two things have to be in an environment for that:
   every one that's running, and `oo install fde-121 fde-122` in the ones you name,
   starting any that are stopped. It's the latest oo each time, in place of whatever is
   there, so the same command brings them up to date. For each environment it says whether
-  `ona` and your token are there too, and which ones lack them.
+  `ona` and your token are there too, and which ones lack them. Where your token for Claude
+  Code is in an environment, it also has Claude Code there start past its
+  [first-run screens](#creating-environments), as `--trust` does in a new one, and says
+  where it did.
 - **Your Ona token, as `OO_ONA_TOKEN`.** An environment's own `ona` is signed in as the
   environment, and sees only itself. Make a personal access token in Ona, and keep it as an
   Ona secret of that name, which Ona hands every environment as a variable. Wherever oo
@@ -1549,6 +1566,7 @@ src/oo/
 ├── changes.py   # what an environment has changed since main, asked of git there
 ├── summary.py   # what those changes are for, written by Claude Code here
 ├── judge.py     # whether what a bot said on a pull request wants anything of you, likewise
+├── gist.py      # what a long message between agents comes down to, likewise
 ├── prompts.py   # your library of prompts and swarms, and the blanks in them
 ├── store.py     # what `oo ui` keeps on this machine: your settings, and what it ran
 ├── render.py    # everything you see

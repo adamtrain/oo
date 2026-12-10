@@ -712,6 +712,10 @@ def install_(
     With no branch, installs in the only running one. It's the latest oo, in place of any
     that's there, so run it again to bring them up to date. Starts a stopped environment
     first. oo new --oo does the same for a new one.
+
+    Where your token signs Claude Code in, it also has Claude Code there start past its
+    first-run screens, as oo new --trust does, so that a session nobody has open isn't
+    left at them.
     """
     targets = _copy_targets(branches, everything, "install oo in", "installs oo in")
     if not targets:
@@ -744,7 +748,7 @@ def install_(
             answers = list(pool.map(install, targets))
     except KeyboardInterrupt:
         _cancelled()
-    failures, without = 0, []
+    failures, without, past, not_past = 0, [], [], []
     for env, answer in zip(targets, answers, strict=True):
         label = render.names([env])
         if isinstance(answer, OnaError):
@@ -757,6 +761,23 @@ def install_(
             render.warning(err, f"ona isn't in {label}, and oo can't do anything there without it.")
         if NO_TOKEN in said:
             without.append(env)
+        if NOT_PAST in said:
+            not_past.append(env)
+        elif PAST in said:
+            past.append(env)
+    if past:
+        render.success(
+            err,
+            f"Claude Code in {render.names(past)} now starts past its first-run screens",
+            "your token signs it in",
+        )
+    if not_past:
+        render.warning(
+            err,
+            f"Couldn't have Claude Code in {render.names(not_past)} start past its first-run "
+            "screens.",
+            detail="It's noted in ~/.claude.json there, which takes jq.",
+        )
     if without:
         render.warning(
             err,
@@ -1287,14 +1308,35 @@ INSTALL_OO = (
 # your Ona token, which oo there looks for under this name. Whether it's there is all that's
 # looked at, never what it is.
 NO_TOKEN = f"{TOKEN_VAR} isn't set in this environment."
+# What the shell below prints once it has Claude Code start past its first-run screens,
+# and when it should have and couldn't.
+PAST = "Claude Code here now starts past its first-run screens."
+NOT_PAST = "Couldn't have Claude Code here start past its first-run screens."
+# The shell that has Claude Code in an environment start past its first-run screens, as
+# TRUST does in a new one, and for the same reason: where your token for it is there,
+# they're all that stops a session nobody has open. It says so only when it's news: an
+# environment without the token is left alone, and so is one that's past them already.
+PAST_FIRST_RUN = (
+    'if [ -n "$CLAUDE_CODE_OAUTH_TOKEN" ] || '
+    "bash -lc '[ -n \"$CLAUDE_CODE_OAUTH_TOKEN\" ]' >/dev/null 2>&1; then "
+    'f="$HOME/.claude.json"; '
+    "if ! jq -e '.hasCompletedOnboarding == true' \"$f\" >/dev/null 2>&1; then "
+    '[ -s "$f" ] || echo "{}" > "$f"; '
+    'if t=$(mktemp) && jq \'.hasCompletedOnboarding = true\' "$f" > "$t" '
+    '&& cat "$t" > "$f"; '
+    f"then echo {shlex.quote(PAST)}; else echo {shlex.quote(NOT_PAST)}; fi; "
+    'rm -f "$t"; fi; fi'
+)
 # The shell `oo install` runs in an environment that may have an oo already: the latest oo
-# in place of whatever is there, and then what's missing for it to be any use, a line each.
+# in place of whatever is there, then what's missing for it to be any use, a line each,
+# and then the above.
 REINSTALL_OO = (
     f"{WITH_UV}cd && uv tool install --reinstall {OO} || exit 1; "
     f"{{ command -v ona >/dev/null || bash -lc 'command -v ona' >/dev/null || "
     f"echo {shlex.quote(NO_ONA)}; }}; "
     f'{{ [ -n "${TOKEN_VAR}" ] || bash -lc \'[ -n "${TOKEN_VAR}" ]\' || '
-    f"echo {shlex.quote(NO_TOKEN)}; }}"
+    f"echo {shlex.quote(NO_TOKEN)}; }}; "
+    f"{PAST_FIRST_RUN}"
 )
 
 
