@@ -50,22 +50,11 @@ def _when(value: object) -> datetime | None:
     return when if when.tzinfo else when.replace(tzinfo=UTC)
 
 
-def login(timeout: float = 60) -> Login:
-    """The token bk is signed in with on this machine, renewed by bk first if it had expired.
-
-    bk keeps it in your system's keychain, so there's no file to read: `bk auth token --json`
-    hands it over, along with its organization and when it expires. Only what bk prints to
-    stderr ever goes into an error, since its stdout is the token.
-    """
-    bk = shutil.which("bk")
-    if not bk:
-        raise BuildkiteError(
-            "bk isn't installed.",
-            hint="Install the Buildkite CLI, then run [bold]bk auth login[/].",
-        )
+def _ask(bk: str, *args: str, timeout: float) -> subprocess.CompletedProcess[str]:
+    """What bk says to `args`. Raises BuildkiteError if it takes too long to."""
     try:
-        done = subprocess.run(
-            [bk, "auth", "token", "--json"],
+        return subprocess.run(
+            [bk, *args],
             # It can be asked in the background, while something else has the terminal.
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -74,15 +63,61 @@ def login(timeout: float = 60) -> Login:
         )
     except subprocess.TimeoutExpired:
         raise BuildkiteError("bk took too long to answer.") from None
-    if done.returncode:
-        said = done.stderr.strip().splitlines()
-        raise BuildkiteError("bk has no token to give.", hint=said[-1] if said else None)
+
+
+def _no_token(done: subprocess.CompletedProcess[str]) -> BuildkiteError:
+    said = done.stderr.strip().splitlines()
+    return BuildkiteError("bk has no token to give.", hint=said[-1] if said else None)
+
+
+def _read(printed: str) -> dict[str, object]:
     try:
-        data = json.loads(done.stdout)
+        data = json.loads(printed)
     except json.JSONDecodeError:
         data = None
-    if not isinstance(data, dict):
-        data = {}
+    return data if isinstance(data, dict) else {}
+
+
+def _older(bk: str, timeout: float) -> dict[str, object]:
+    """What `bk auth token --json` would say, from a bk that hasn't got it."""
+    token = _ask(bk, "auth", "token", timeout=timeout)
+    if token.returncode:
+        raise _no_token(token)
+    status = _ask(bk, "auth", "status", timeout=timeout)
+    if status.returncode:
+        raise _no_token(status)
+    said = _read(status.stdout)
+    about = said.get("token")
+    return {
+        "access_token": token.stdout,
+        "organization_slug": said.get("organization_slug"),
+        "expires_at": about.get("expires_at") if isinstance(about, dict) else None,
+    }
+
+
+def login(timeout: float = 60) -> Login:
+    """The token bk is signed in with on this machine, renewed by bk first if it had expired.
+
+    bk keeps it in your system's keychain, so there's no file to read: `bk auth token --json`
+    hands it over, along with its organization and when it expires. Only what bk prints to
+    stderr ever goes into an error, since its stdout is the token.
+
+    A bk from before it took --json, as an environment's can be, is asked twice: for the
+    token alone, and for what it's signed in as, which says the rest.
+    """
+    bk = shutil.which("bk")
+    if not bk:
+        raise BuildkiteError(
+            "bk isn't installed.",
+            hint="Install the Buildkite CLI, then run [bold]bk auth login[/].",
+        )
+    done = _ask(bk, "auth", "token", "--json", timeout=timeout)
+    if not done.returncode:
+        data = _read(done.stdout)
+    elif "unknown flag" in done.stderr:
+        data = _older(bk, timeout)
+    else:
+        raise _no_token(done)
     token, org = data.get("access_token"), data.get("organization_slug")
     if not (isinstance(token, str) and token.strip() and isinstance(org, str) and org.strip()):
         raise BuildkiteError(

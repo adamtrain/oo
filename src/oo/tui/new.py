@@ -83,7 +83,9 @@ class NewScreen(ModalScreen[ops.NewRequest | None]):
                     )
             yield Checkbox(
                 "Copy my GitHub CLI logins into it",
-                value=ops.flag_set(GH_HOSTS_VAR),
+                # On unless you've said otherwise, where there are any to copy.
+                value=ops.flag_set(GH_HOSTS_VAR)
+                or (not ops.flag_unset(GH_HOSTS_VAR) and ops.has_gh_hosts()),
                 id="gh-hosts",
                 compact=True,
             )

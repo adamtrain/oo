@@ -1303,8 +1303,8 @@ time. To choose, use the options or set them in your shell profile:
 | **Project** | `-p, --project` | `OO_PROJECT` | An ID or name from `ona project list` |
 | **Class** | `-c, --class` | `OO_CLASS` | An ID from `ona environment list-classes`, or words that pick one out, like `frankfurt` or `tokyo m7i` |
 | **Name** | `-n, --name` | | Up to 80 characters, with its group. oo finds it by this name, as it does by branch |
-| **GitHub CLI logins** | `--gh-hosts` | `OO_GH_HOSTS` | Nothing as an option, `1` as a variable. Off unless you ask |
-| **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option, `1` as a variable. Off unless you ask |
+| **GitHub CLI logins** | `--gh-hosts` | `OO_GH_HOSTS` | Nothing as an option. On where you have logins to copy, unless you say `--no-gh-hosts` or set the variable to `0` |
+| **Buildkite CLI token** | `--bk-token` | `OO_BK_TOKEN` | Nothing as an option. On where `bk` has a token to copy, unless you say `--no-bk-token` or set the variable to `0` |
 | **pesterchum** | `--pesterchum` | `OO_PESTERCHUM` | Nothing as an option, `1` as a variable. Off unless you ask |
 | **oo** | `--oo` | `OO_OO` | Nothing as an option, `1` as a variable. Off unless you ask, and ticked in `oo ui`'s form |
 | **Trust the repo** | `--trust` | `OO_TRUST` | Nothing as an option, `1` as a variable. Off unless you ask, and ticked in `oo ui`'s form |
@@ -1376,13 +1376,17 @@ a session starts at its prompt. Only whether the token is there is looked at. Wi
 screens are left, since they're how you get to sign in, and that's yours to do in the first
 session there: `/login`, and `u` in `oo ui` copies the link it shows.
 
-To have `gh` signed in on each new environment as it is on your machine, set `OO_GH_HOSTS=1` in
-your shell profile. `oo new` then copies your `~/.config/gh/hosts.yml` to the same place in the
-environment before connecting, making the folder if it isn't there. `--gh-hosts` does it for one
-environment, and `--no-gh-hosts` skips it for one. If the copy fails, oo says so and connects
-anyway. That file can hold your GitHub tokens, so only turn this on for environments you'd trust
-with them. If `gh` keeps your token in your system's keychain instead, the file has no token in
-it, and `gh` in the environment will still ask you to log in.
+`gh` is signed in on each new environment as it is where `oo new` is run: oo copies your
+`~/.config/gh/hosts.yml` to the same place in the environment before connecting, making the
+folder if it isn't there. That goes for an `oo new` an agent runs inside an environment too, so
+the environments agents make for each other are signed in as the first one was. `--no-gh-hosts`
+skips it for one environment, and `OO_GH_HOSTS=0` in your shell profile skips it every time.
+Where there's no such file there's nothing to copy, and oo says nothing of it unless you asked
+with `--gh-hosts`. If the copy fails, oo says so and connects anyway. That file can hold your
+GitHub tokens, so turn this off for environments you wouldn't trust with them. If `gh` keeps
+your token in your system's keychain instead, the file has no token in it, and `gh` in the
+environment will still ask you to log in. The form in `oo ui` has it ticked where you have
+logins to copy, unless you untick it.
 
 For environments you already have, `oo gh-hosts` does the same copy whenever you like, say after
 logging in again on your machine. It replaces the environment's `hosts.yml` with yours:
@@ -1395,12 +1399,14 @@ oo gh-hosts --all             # every running one, leaving stopped ones stopped
 
 If one copy fails, oo says which, carries on with the rest, and exits with an error at the end.
 
-`bk`, the Buildkite CLI, works the same way, with `OO_BK_TOKEN=1` in your shell profile, or
-`--bk-token` and `--no-bk-token` for one environment. It keeps its token in your system's
-keychain rather than a file, so oo asks `bk` on your machine for the token, then has `bk` in the
-environment sign in with it for the same organization. If either step fails, say because `bk`
-isn't installed in the environment, oo says so and connects anyway. Only turn this on for
-environments you'd trust with the token.
+`bk`, the Buildkite CLI, works the same way: on unless you say `--no-bk-token` for one
+environment or set `OO_BK_TOKEN=0` in your shell profile, and from inside an environment too.
+It keeps its token in your system's keychain rather than a file, so oo asks `bk` where it's run
+for the token, then has `bk` in the new environment sign in with it for the same organization.
+Without `bk`, or with a `bk` that's signed out, there's nothing to copy, and oo says nothing of
+it unless you asked with `--bk-token`. If the sign-in fails, say because `bk` isn't installed
+in the environment, oo says so and connects anyway. Turn this off for environments you
+wouldn't trust with the token.
 
 The copy doesn't last as long as your login does. After `bk auth login` in a browser, the token
 expires about an hour after `bk` got it, and only your machine holds what renews it. oo says how
@@ -1422,8 +1428,8 @@ oo bk-token --all             # every running one, leaving stopped ones stopped
 | `OO_EDITOR` | Default editor for `oo open` and `oo new -t open`: an alias from `ona environment list-editors`, like `cursor` |
 | `OO_PROJECT` | Default project for `oo new` |
 | `OO_CLASS` | Default environment class for `oo new` |
-| `OO_GH_HOSTS` | Set to `1` to have `oo new` copy your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
-| `OO_BK_TOKEN` | Set to `1` to have `oo new` copy your Buildkite CLI token into each new environment |
+| `OO_GH_HOSTS` | Set to `0` to stop `oo new` copying your GitHub CLI logins, `~/.config/gh/hosts.yml`, into each new environment |
+| `OO_BK_TOKEN` | Set to `0` to stop `oo new` copying your Buildkite CLI token into each new environment |
 | `OO_PESTERCHUM` | Set to `1` to have `oo new` install pesterchum in each new environment, with `uv tool install` |
 | `OO_OO` | Set to `1` to have `oo new` install oo in each new environment, for [its sessions to reach the others](#sessions-that-work-together). Set to `0` to have the form in `oo ui` start with it unticked |
 | `OO_ONA_TOKEN` | Your Ona personal access token, for oo to be you with wherever it runs, [an environment included](#sessions-that-work-together). It's handed to each `ona` oo runs, and never written down |
@@ -1482,12 +1488,13 @@ that wasn't there before. It then runs `git pull origin main` in the repo with
 has the branch, then fetches it and runs `git switch`, or runs `git switch -c` to start it. If
 either step fails, oo warns and carries on.
 
-`oo gh-hosts`, and `oo new` with `OO_GH_HOSTS` set, set up SSH as `oo cp` does, then send
+`oo gh-hosts` and `oo new` set up SSH as `oo cp` does, then send
 `hosts.yml` down a single `ssh` connection that makes `~/.config/gh` and writes the file so only
 you can read it.
 
-`oo bk-token`, and `oo new` with `OO_BK_TOKEN` set, read your token, its organization and its
-expiry from `bk auth token --json`. The token goes down a single `ssh` connection's stdin to
+`oo bk-token` and `oo new` read your token, its organization and its expiry from
+`bk auth token --json`, or from `bk auth token` and `bk auth status` where `bk` is from before
+it took `--json`, as an environment's can be. The token goes down a single `ssh` connection's stdin to
 `bk auth login --org <org> --token <token>` in the environment, so it's never in a command line
 on your machine, and oo then asks `bk` there for the token back to check that it kept it. With
 no keychain in an environment, `bk` keeps the token in memory, under `/dev/shm`. oo leaves the

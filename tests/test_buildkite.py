@@ -58,6 +58,33 @@ def test_login_takes_a_token_that_never_expires(bk):
     assert login.expiry() == ""
 
 
+def test_login_asks_a_bk_from_before_it_took_json_for_the_token_and_then_the_rest(monkeypatch):
+    asked: list[list[str]] = []
+    status = {"organization_slug": "acme", "token": {"expires_at": "2026-11-24T20:00:00Z"}}
+    says = {
+        ("auth", "token", "--json"): (1, "bkua_secret\n" * 27, "Error: unknown flag --json\n"),
+        ("auth", "token"): (0, "bkua_secret\n", ""),
+        ("auth", "status"): (0, json.dumps(status), ""),
+    }
+
+    def run(args, **kwargs):
+        asked.append(args)
+        return subprocess.CompletedProcess(args, *says[tuple(args[1:])])
+
+    monkeypatch.setattr(shutil, "which", lambda name: f"/bin/{name}")
+    monkeypatch.setattr(subprocess, "run", run)
+    login = buildkite.login()
+    assert [args[1:] for args in asked] == [list(args) for args in says]
+    assert (login.token, login.org) == ("bkua_secret", "acme")
+    assert login.expires == datetime(2026, 11, 24, 20, 0, tzinfo=UTC)
+    # One that's signed out says so when it's asked what it's signed in as.
+    says[("auth", "status")] = (1, "", "Error: token is no longer valid\n")
+    with pytest.raises(BuildkiteError) as raised:
+        buildkite.login()
+    assert raised.value.hint == "Error: token is no longer valid"
+    assert "bkua_secret" not in f"{raised.value} {raised.value.hint}"
+
+
 def test_login_never_shows_its_token():
     assert "bkua_secret" not in repr(Login("bkua_secret", "acme"))
 

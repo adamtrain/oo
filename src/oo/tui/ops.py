@@ -379,6 +379,11 @@ def create(request: NewRequest, say: Say) -> Env:
     return created
 
 
+def has_gh_hosts() -> bool:
+    """Whether this machine has GitHub CLI logins to copy."""
+    return (Path.home() / GH_HOSTS).is_file()
+
+
 def _copy_gh_hosts(env: Env, say: Say) -> None:
     source = Path.home() / GH_HOSTS
     if not source.is_file():

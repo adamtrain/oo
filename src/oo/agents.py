@@ -284,9 +284,10 @@ STARTING MORE WORK
 
   oo new -b adam/fde-123 --on adam/fde-122 --group "Exports epic" --run "the task…"
                                   one command for a new agent: an environment on a new
-                                  branch, with oo in it and Claude Code set to start
-                                  unasked, and an agent begun there on the task. It takes
-                                  a few minutes. --on is the branch the new one starts
+                                  branch, with oo in it, gh and bk signed in as they are
+                                  where you are, and Claude Code set to start unasked,
+                                  and an agent begun there on the task. It takes a few
+                                  minutes. --on is the branch the new one starts
                                   from, as GitHub has it, for work stacked on that
                                   branch: leave it out to start from main. `--run -`
                                   reads the task from stdin, and --name gives the

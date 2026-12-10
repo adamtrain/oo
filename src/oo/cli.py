@@ -8,6 +8,7 @@ import difflib
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -527,6 +528,11 @@ def _set_up_ssh(env: Env) -> None:
     render.success(err, "Set up SSH for Ona environments", "with ona environment ssh-config")
 
 
+def _has(tool: str) -> bool:
+    """Whether `tool` is installed on this machine."""
+    return shutil.which(tool) is not None
+
+
 def _gh_hosts_file() -> Path | None:
     """Where your GitHub CLI logins are on this machine, if you have any."""
     path = Path.home() / GH_HOSTS
@@ -655,14 +661,17 @@ def _send_bk_token(env: Env, login: buildkite.Login) -> None:
         _cancelled()
 
 
-def _copy_bk_token_to_new(env: Env) -> None:
+def _copy_bk_token_to_new(env: Env, quiet: bool = False) -> None:
     """Sign bk in on an environment `oo new` just made, with your token from this machine.
 
     A copy that fails gets a warning rather than keeping you out of a new environment.
+    With `quiet`, having no token to copy is nothing to say.
     """
     try:
         login = _bk_login()
     except BuildkiteError as e:
+        if quiet:
+            return
         render.warning(err, f"No Buildkite CLI token to copy. {e}", detail=e.hint)
         return
     try:
@@ -1018,23 +1027,25 @@ def new(
     ] = None,
     editor: Editor = None,
     gh_hosts: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--gh-hosts/--no-gh-hosts",
             envvar=GH_HOSTS_VAR,
             help=f"Copy your GitHub CLI logins, [bold]~/{GH_HOSTS}[/], into it, so gh is signed "
-            "in there too.",
+            "in there too. On unless you say, where you have any.",
+            show_default=False,
         ),
-    ] = False,
+    ] = None,
     bk_token: Annotated[
-        bool,
+        bool | None,
         typer.Option(
             "--bk-token/--no-bk-token",
             envvar=BK_TOKEN_VAR,
             help="Copy your Buildkite CLI token into it, so bk is signed in there too, "
-            "until the token expires.",
+            "until the token expires. On unless you say, where bk has one.",
+            show_default=False,
         ),
-    ] = False,
+    ] = None,
     pesterchum: Annotated[
         bool,
         typer.Option(
@@ -1122,6 +1133,13 @@ def new(
         # Nobody's looking at a session that's started this way, so it can't stop to ask
         # about the folder, and it needs oo to say how it got on.
         oo = trust = True
+    # gh and bk are signed in there as they are here unless you say not to, wherever here
+    # is: an agent that makes an environment from inside one can't do much of its work
+    # without them, and nobody is there to sign them in. Where there's nothing to copy,
+    # that's only worth saying if you asked for it.
+    asked_gh, asked_bk = gh_hosts is not None, bk_token is not None
+    gh_hosts = True if gh_hosts is None else gh_hosts
+    bk_token = True if bk_token is None else bk_token
     steps = ["none"] if task is not None and not then else _then_steps(then)
     if "claude" in steps:
         try:
@@ -1171,10 +1189,10 @@ def new(
         )
     if group:
         render.success(err, f"Put it in {envs_.clean_group(group)}", "its group")
-    if gh_hosts:
+    if gh_hosts and (asked_gh or _gh_hosts_file()):
         _copy_gh_hosts_to_new(created)
-    if bk_token:
-        _copy_bk_token_to_new(created)
+    if bk_token and (asked_bk or _has("bk")):
+        _copy_bk_token_to_new(created, quiet=not asked_bk)
     render.heading(
         err, "Setting up", created, branch_prefix(), f"created in {render.duration(took)}"
     )

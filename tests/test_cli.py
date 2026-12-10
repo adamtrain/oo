@@ -56,8 +56,13 @@ def envs() -> list[Env]:
 
 @pytest.fixture
 def calls(monkeypatch, envs):
-    """Fake ona and GitHub: canned answers, and a record of what we asked ona to do."""
+    """Fake ona and GitHub: canned answers, and a record of what we asked ona to do.
+
+    It's a machine without bk, whatever this one has, so that no test hands on its token.
+    """
     record: list[tuple[str, ...]] = []
+    monkeypatch.setattr(cli, "_has", lambda tool: False)
+    monkeypatch.setattr(buildkite, "login", signed_out)
 
     def replace_with(*args):
         record.append(args)
@@ -568,9 +573,19 @@ def gh_hosts(calls, monkeypatch, tmp_path):
     return path
 
 
-def test_new_keeps_your_gh_logins_to_itself_unless_asked(calls, gh_hosts):
+def test_new_copies_your_gh_logins_without_being_asked(calls, gh_hosts):
     oo("new")
-    assert calls == [CREATE, PULL, CONNECT]
+    assert calls == [
+        CREATE,
+        ("put", "99999999-new", gh_hosts, ".config/gh/hosts.yml"),
+        PULL,
+        CONNECT,
+    ]
+
+
+def test_new_has_nothing_to_say_of_gh_logins_you_havent_got_unless_you_asked(calls):
+    result = oo("new")
+    assert "GitHub CLI logins" not in result.output and calls == [CREATE, PULL, CONNECT]
 
 
 def test_new_copies_your_gh_logins_before_connecting(calls, gh_hosts):
@@ -685,6 +700,7 @@ def test_gh_hosts_carries_on_past_one_that_fails_then_says_so(calls, gh_hosts, m
 def bk_token(calls, monkeypatch):
     """A Buildkite CLI token on this machine, and a fake sign-in that records where it goes."""
     login = Login("bkua_secret", "acme")
+    monkeypatch.setattr(cli, "_has", lambda tool: True)
     monkeypatch.setattr(buildkite, "login", lambda: login)
     monkeypatch.setattr(
         buildkite, "sign_in", lambda env_id, login: calls.append(("sign-in", env_id, login.org))
@@ -696,9 +712,19 @@ def signed_out():
     raise BuildkiteError("bk has no token to give.", hint="run `bk auth login` to authenticate")
 
 
-def test_new_keeps_your_bk_token_to_itself_unless_asked(calls, bk_token):
+def test_new_copies_your_bk_token_without_being_asked(calls, bk_token):
     oo("new")
-    assert calls == [CREATE, PULL, CONNECT]
+    assert calls == [CREATE, ("sign-in", "99999999-new", "acme"), PULL, CONNECT]
+
+
+@pytest.mark.parametrize("has_bk", [False, True], ids=["no bk", "a bk that's signed out"])
+def test_new_has_nothing_to_say_of_a_bk_token_you_havent_got_unless_you_asked(
+    calls, monkeypatch, has_bk
+):
+    monkeypatch.setattr(cli, "_has", lambda tool: has_bk)
+    result = oo("new", "-t", "none")
+    assert result.exit_code == 0 and "Buildkite" not in result.output
+    assert calls == [CREATE, PULL]
 
 
 def test_new_copies_your_bk_token_before_connecting(calls, bk_token):
@@ -729,6 +755,33 @@ def test_new_can_skip_copying_the_bk_token_for_once(calls, bk_token, monkeypatch
 def test_new_copies_gh_logins_and_the_bk_token_together(calls, gh_hosts, bk_token):
     oo("new", "--gh-hosts", "--bk-token")
     assert [c[0] for c in calls[1:3]] == ["put", "sign-in"]
+
+
+def test_new_signs_gh_and_bk_in_for_an_agent_made_from_inside_an_environment(
+    box, gh_hosts, bk_token, monkeypatch
+):
+    # The variables that turned these on are in your shell's profile, which isn't there.
+    monkeypatch.setenv("ONA_ID", "11111111-aaaa")
+    monkeypatch.setenv("OO_ONA_TOKEN", "a-token")
+    result = oo("new", "--run", "Fix the build.")
+    assert result.exit_code == 0
+    copies = [("put", "99999999-new", gh_hosts, ".config/gh/hosts.yml")]
+    copies += [("sign-in", "99999999-new", "acme")]
+    assert box.calls == [CREATE, *copies, PULL, INSTALL_OO, TRUST]
+
+
+def test_new_can_leave_out_both_sign_ins(calls, gh_hosts, bk_token):
+    assert oo("new", "-t", "none", "--no-gh-hosts", "--no-bk-token").exit_code == 0
+    assert calls == [CREATE, PULL]
+
+
+def test_new_leaves_out_both_sign_ins_every_time_once_the_variables_say_so(
+    calls, gh_hosts, bk_token, monkeypatch
+):
+    monkeypatch.setenv("OO_GH_HOSTS", "0")
+    monkeypatch.setenv("OO_BK_TOKEN", "0")
+    assert oo("new", "-t", "none").exit_code == 0
+    assert calls == [CREATE, PULL]
 
 
 def test_new_sets_up_ssh_before_copying_the_bk_token(calls, bk_token, monkeypatch):

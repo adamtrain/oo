@@ -82,6 +82,13 @@ def _clean_environment(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _own_home(monkeypatch, tmp_path_factory):
+    """Give each test a home of its own, with none of this machine's sign-ins in it: oo
+    copies the ones it finds into the environments it makes."""
+    monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
+
+
+@pytest.fixture(autouse=True)
 def _no_queue_seen(monkeypatch):
     """Start each test knowing of no merge queue's site, whatever an earlier one saw."""
     from oo import zippy
