@@ -2009,6 +2009,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "claude_args": "",
             "ticket_url": "",
             "messages": True,
+            "gists": True,
             "zippy": "",
             "auto_update": False,
             "update_method": "merge",
@@ -5256,6 +5257,52 @@ def test_what_agents_send_each_other_shows_as_claude_puts_it_in_italics(world):
                 "Rebased sam/idle; the export job pages now.",
             )
         }
+
+    drive(scenario)
+
+
+def test_w_shows_what_agents_send_each_other_as_written_or_as_claude_puts_it(world):
+    world.gists[LONG.strip()] = "Rebased sam/idle; the export job pages now."
+    later = LONG + "And the tests pass."
+    world.gists[later.strip()] = "Tests pass too."
+
+    async def scenario(pilot: Pilot) -> None:
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, LONG))
+        await until(pilot, lambda: lines_of(pilot) and lines_of(pilot)[0].said.summary, "a gist")
+        (line,) = lines_of(pilot)
+        await pilot.pause()
+        assert "Rebased sam/idle;" in reads(line)
+        assert line.has_class("-shut") and line.size.height <= 2
+        await pilot.press("w")
+        await pilot.pause()
+        assert "I've rebased sam/idle" in reads(line) and "Rebased sam/idle;" not in reads(line)
+        assert store.Settings.load().gists is False
+        # As written, it isn't cut short to two lines, and a click still opens and shuts it.
+        assert not line.has_class("-shut") and line.size.height > 2
+        assert reads(line).startswith("▸") and reads(line).endswith("pages its results now.")
+        line.toggle()
+        await pilot.pause()
+        assert reads(line).startswith("▾") and "\nI've rebased sam/idle" in reads(line)
+        line.toggle()
+        await pilot.pause()
+        assert reads(line).startswith("▸") and line.size.height > 2
+        # While it's off, Claude isn't asked about what comes, and the log shows it as written.
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, later))
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "the next one")
+        assert world.gisted == [[LONG.strip()]]
+        await pilot.press("L")
+        await until(pilot, lambda: isinstance(pilot.app.screen, LogScreen), "the log")
+        logged_lines = list(pilot.app.screen.query(MessageLine))
+        assert logged_lines and all(not each.gist for each in logged_lines)
+        await pilot.press("escape")
+        # Back on, the one that came meanwhile is asked about, and both show as Claude put them.
+        await pilot.press("w")
+        await until(pilot, lambda: all(each.said.summary for each in lines_of(pilot)), "gists")
+        await pilot.pause()
+        assert world.gisted == [[LONG.strip()], [later.strip()]]
+        assert "Rebased sam/idle;" in reads(line) and "Tests pass too." in reads(lines_of(pilot)[1])
+        assert line.has_class("-shut") and line.size.height <= 2
+        assert store.Settings.load().gists is True
 
     drive(scenario)
 

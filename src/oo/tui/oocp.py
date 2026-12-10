@@ -240,9 +240,10 @@ class Said:
         last.append("…", style=render.FAINT)
         return Text("\n").join(lines[:BRIEF])
 
-    def whole(self) -> Text:
-        """All of it after who it's from and to, as one to you is shown: not cut short."""
-        return self._head(WHOLE).append("  ").append(self.body.strip())
+    def whole(self, mark: str = WHOLE) -> Text:
+        """All of it after who it's from and to, as one to you is shown: not cut short.
+        `mark` leads it, for one that a click opens all the same."""
+        return self._head(mark).append("  ").append(self.body.strip())
 
     def full(self) -> Text:
         """All of it, as it was written: one Text, so it can be selected and copied."""
@@ -387,7 +388,8 @@ class Heard:
 
 class MessageLine(Static):
     """One message: the start of it, until it's clicked, and then all of it. One to you is
-    all of it all along."""
+    all of it all along. Shown as written rather than as Claude put it, it isn't cut short
+    before it's clicked either."""
 
     DEFAULT_CSS = """
     MessageLine { height: auto; }
@@ -397,25 +399,28 @@ class MessageLine(Static):
     MessageLine.-for-you:hover { background: $warning 22%; }
     """
 
-    def __init__(self, said: Said):
-        super().__init__(classes="-for-you" if said.for_you else "-shut")
+    def __init__(self, said: Said, gist: bool = True):
+        super().__init__(classes="-for-you" if said.for_you else "-shut" if gist else "")
         self.said = said
         self.open = False
+        self.gist = gist  # whether it shows as Claude put it, where Claude has
 
     def on_mount(self) -> None:
         self._show()
 
     def on_resize(self) -> None:
-        if not self.open:
-            self._show()
+        if not self.open and self.gist:
+            self._show()  # cut short to fit, again
 
     def _show(self) -> None:
-        if self.said.for_you:
-            self.update(self.said.whole())
+        cut = self.gist and not (self.open or self.said.for_you)
+        self.set_class(cut, "-shut")
+        if cut:
+            self.update(self.said.brief(self.size.width, self.app.console))
         elif self.open:
             self.update(self.said.full())
         else:
-            self.update(self.said.brief(self.size.width, self.app.console))
+            self.update(self.said.whole(WHOLE if self.said.for_you else SHUT))
 
     def again(self) -> None:
         """Show it anew: it may have a gist since, or who it's from or to a new name."""
@@ -425,7 +430,6 @@ class MessageLine(Static):
         if self.said.for_you:
             return  # it's shown whole already
         self.open = not self.open
-        self.set_class(not self.open, "-shut")
         self._show()
 
     def on_click(self, event: events.Click) -> None:
@@ -552,6 +556,7 @@ class Messages(Vertical):
         self.to = Choice(To(), "all", "")
         self.about = About()  # whose are showing
         self.yours = False  # whether only those to or from you are
+        self.gists = True  # whether those Claude has put in a line or two show that way
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="said", can_focus=False):
@@ -592,6 +597,15 @@ class Messages(Vertical):
         self.again()
         self.query_one("#said", VerticalScroll).scroll_end(animate=False)
 
+    def gist(self, gists: bool) -> None:
+        """Show the messages Claude has put in a line or two that way, or as written."""
+        if gists == self.gists:
+            return
+        self.gists = gists
+        for line in self.query(MessageLine):
+            line.gist = gists
+            line.again()
+
     def _shows(self, said: Said) -> bool:
         return self.about.heard(said) and (said.yours or not self.yours)
 
@@ -631,7 +645,7 @@ class Messages(Vertical):
                 line.remove()  # it's older than what's kept
         after = heard.said[heard.said.index(said) + 1 :]
         following = next((lines[id(each)] for each in after if id(each) in lines), None)
-        line = MessageLine(said)
+        line = MessageLine(said, self.gists)
         line.display = self._shows(said)
         scroll.mount(line, before=following)
         self._none_yet()

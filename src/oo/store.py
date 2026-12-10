@@ -124,6 +124,9 @@ class Settings:
     zippy: str = ""
     # Whether the messages agents send each other show under oo ui's list. m turns it.
     messages: bool = True
+    # Whether what agents send each other that's long shows as Claude puts it in a line or
+    # two, rather than as it was written. w turns it.
+    gists: bool = True
 
     @classmethod
     def load(cls) -> Settings:
@@ -152,6 +155,7 @@ class Settings:
             ticket_url=tickets.strip() if isinstance(tickets, str) else "",
             zippy=zippy.strip().rstrip("/") if isinstance(zippy, str) else "",
             messages=kept.get("messages") is not False,
+            gists=kept.get("gists") is not False,
         )
 
     def save(self) -> None:
@@ -161,6 +165,7 @@ class Settings:
         updates["max_updates"] = self.max_updates
         rest = {"claude_args": self.claude_args, "ticket_url": self.ticket_url}
         rest["messages"] = self.messages
+        rest["gists"] = self.gists
         rest["zippy"] = self.zippy
         _write(SETTINGS, {**kept, **checks, **rest, **updates})
 

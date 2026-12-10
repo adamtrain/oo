@@ -133,6 +133,7 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
         ("m", "Write a message to your agents. Tab picks who it's to."),
         ("M", "Hide the messages agents send each other, or show them"),
         ("y", "Show only the messages to or from you, or everyone's again"),
+        ("w", "Show agents' long messages to each other summed up, or as written"),
         *ALWAYS,
     )
     return (*under, ("The list", tuple(key for key in rest if key)))

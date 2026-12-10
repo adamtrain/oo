@@ -604,6 +604,7 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 ticket_url=tickets,
                 zippy=where,
                 messages=self.settings.messages,  # m's to turn, in the list
+                gists=self.settings.gists,  # and w's
             )
         )
 
@@ -812,9 +813,10 @@ class LogScreen(ModalScreen[None]):
     ]
     AUTO_FOCUS = None  # the search, only once it's asked for
 
-    def __init__(self, history: list[str | Said], abouts: Sequence[About] = ()):
+    def __init__(self, history: list[str | Said], abouts: Sequence[About] = (), gists: bool = True):
         super().__init__()
         self.history = history
+        self.gists = gists  # whether messages Claude has put in a line or two show that way
         self.abouts = list(abouts) or [About()]
         self.about = About()
         self.search = ""
@@ -886,7 +888,7 @@ class LogScreen(ModalScreen[None]):
             if lines:
                 widgets.append(Static(Text("\n").join(lines), classes="history"))
                 lines = []
-            widgets.append(MessageLine(shown))
+            widgets.append(MessageLine(shown, self.gists))
         if lines:
             widgets.append(Static(Text("\n").join(lines), classes="history"))
         if not widgets:

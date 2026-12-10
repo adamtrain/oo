@@ -298,6 +298,7 @@ class FleetScreen(Screen[None]):
         Binding("m", "write", show=False),
         Binding("M", "messages", show=False),
         Binding("y", "yours", show=False),
+        Binding("w", "gists", show=False),
         Binding("r", "reload", show=False),
         Binding("S", "shut_down", show=False),
         Binding("q", "leave", show=False),
@@ -408,6 +409,7 @@ class FleetScreen(Screen[None]):
         yield EnvTable(id="envs", cursor_type="row")
         messages = Messages(id="mail")
         messages.display = self.settings.messages
+        messages.gists = self.settings.gists
         yield messages
         yield Static("", id="detail")
         yield Static("", id="hints")
@@ -529,8 +531,8 @@ class FleetScreen(Screen[None]):
 
     def _gist_some(self) -> None:
         """Have Claude give the newest messages waiting their gist, off to one side, if it
-        isn't already busy with some."""
-        if self._gisting or not self._ungisted:
+        isn't already busy with some and they're to be shown that way."""
+        if self._gisting or not self._ungisted or not self.settings.gists:
             return
         newest = sorted(self._ungisted.items(), key=lambda each: each[1][-1].when)
         due = [(k, s[0].by, s[0].to, s[0].body) for k, s in newest[-gist.AT_ONCE :]]
@@ -640,19 +642,39 @@ class FleetScreen(Screen[None]):
         if said is None:
             messages.again()  # it may have been one more copy, given somewhere else
             return
-        if gist.wanted(said.by, said.to, said.body):
-            found = gist.key(said.said_by, said.said_to, said.body)
-            if found in self.oo.gists:
-                said.summary = self.oo.gists[found][1]
-            elif not self._gist_warned:
-                self._ungisted.setdefault(found, []).append(said)
-                self._gist_some()
+        self._want_gist(said)
         messages.add(said, self.heard)
         if said.when >= self._opened - RECENT:
             self.history.append(said)
             del self.history[:-HISTORY]
             if said.for_you:
                 self.toast(" ".join(said.body.split())[:TOLD], title=f"{said.by} to you")
+
+    def _want_gist(self, said: Said) -> None:
+        """Give `said` the gist kept for it, or have Claude asked for one, if it wants one.
+        Claude's only asked while they're to be shown that way."""
+        if said.summary or not gist.wanted(said.by, said.to, said.body):
+            return
+        found = gist.key(said.said_by, said.said_to, said.body)
+        if found in self.oo.gists:
+            said.summary = self.oo.gists[found][1]
+        elif not self._gist_warned:
+            waiting = self._ungisted.setdefault(found, [])
+            if not any(each is said for each in waiting):
+                waiting.append(said)
+            self._gist_some()
+
+    def action_gists(self) -> None:
+        """Show what agents send each other that's long as Claude puts it in a line or two,
+        or as it was written. It's remembered."""
+        self.settings = replace(self.settings, gists=not self.settings.gists)
+        self.settings.save()
+        if self.settings.gists:
+            for said in self.heard.said:  # ones heard while it was off may want theirs
+                self._want_gist(said)
+        self.query_one(Messages).gist(self.settings.gists)
+        way = "as Claude sums them up" if self.settings.gists else "as they were written"
+        self.toast(f"Agents' long messages to each other show {way}.")
 
     def action_messages(self) -> None:
         """Put the messages under the list away, or bring them back. It's remembered."""
@@ -2510,7 +2532,7 @@ class FleetScreen(Screen[None]):
     def action_log(self) -> None:
         where = lambda env: render.names([env])  # noqa: E731
         whose = abouts(self.envs, self.groups.of, where, branch_prefix(), self._old_names())
-        self.app.push_screen(LogScreen(self.history, whose))
+        self.app.push_screen(LogScreen(self.history, whose, self.settings.gists))
 
     def action_clear(self) -> None:
         """Empty the log and the messages under the list, and delete the messages in every
