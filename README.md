@@ -299,7 +299,7 @@ A place it can't be opened is greyed out, and says why under it: it has no pull 
 
 A `▲` marks an environment that wants something of you, and the Attention column says what.
 A pane too narrow for that column leaves it out, and the reason shows under the list instead.
-What's about the environment goes left of a `│`, and what's about its pull request goes to
+What's about the environment goes left of a `──`, and what's about its pull request goes to
 the right, with an Attention column of its own: a `▲` is for either.
 
 | | |
@@ -396,9 +396,9 @@ with the environment's own on the row of the one its branch is on, marked `◂`.
 the environment isn't repeated: the other rows have only their pull request. Environments
 on the same stack share its rows, each beside its own pull request. Where two pull
 requests are stacked on the same one, the newer comes straight after it, set in, and the
-older follows once that's done with. The `│` between the two sides brackets a stack's rows,
-from a `┌─` on its first to a `└─` on its last, so two stacks one after the other are told
-apart.
+older follows once that's done with. The `──` between the two sides becomes a bracket around a
+stack's rows, from a `┌─` on its first to a `└─` on its last, so two stacks one after the
+other are told apart.
 
 The cursor is still on one environment: up and down go from one to the next, past rows with
 none. It covers the environment and its own pull request, and the rest of the stack more

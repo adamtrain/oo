@@ -122,7 +122,9 @@ SPARE = ("Agents", "Attention", "PR attention", "Review", "Active", "CI", "Chang
 # What the columns whose headings aren't their names are headed. The divider has what's
 # about an environment to its left, and what's about a pull request to its right.
 LABELS = {"flag": "", "divider": "", "PR attention": "Attention"}
-DIVIDER = "│"
+# What the divider is on an environment's own row, an arm from it to its pull request, and
+# with no line down, so as not to look bound to the next.
+ALONE = "──"
 # What the divider is on a stack's rows, bracketing them: on the first, the ones between and
 # the last. A row past the stack's pull requests, with only an environment, has no arm.
 OPENS, AMID, CLOSES = "┌─", "├─", "└─"
@@ -2068,10 +2070,10 @@ class FleetScreen(Screen[None]):
     @staticmethod
     def _bracket(r: int, height: int, pulled: bool) -> str:
         """The divider on row `r` of a stack `height` rows tall, which binds its rows on
-        both sides together, or the plain one for an environment on its own. `pulled` is
+        both sides together, or just an arm for an environment on its own. `pulled` is
         whether the row has one of the stack's pull requests."""
         if height == 1:
-            return DIVIDER
+            return ALONE
         if r == 0:
             return OPENS
         if r == height - 1:

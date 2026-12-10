@@ -581,10 +581,10 @@ def test_lists_environments_with_what_wants_a_look(world):
             "", "Branch", "Status", "Active", "Changes", "Attention", "", "PR",
         ]  # fmt: skip
         assert rows(pilot) == [
-            ["", "sam/busy", "● running", "4m ago", "", "", "│", "#7 open"],
-            ["▲", "sam/idle", "● running", "3h ago", "", "idle 3h", "│", "-"],
-            ["▲", "sam/work", "○ stopped", "2d ago", "1 uncommitted", "not pushed", "│", "-"],
-            ["▲", "sam/wrapped", "○ stopped", "9d ago", "", "merged", "│", "#3 merged"],
+            ["", "sam/busy", "● running", "4m ago", "", "", "──", "#7 open"],
+            ["▲", "sam/idle", "● running", "3h ago", "", "idle 3h", "──", "-"],
+            ["▲", "sam/work", "○ stopped", "2d ago", "1 uncommitted", "not pushed", "──", "-"],
+            ["▲", "sam/wrapped", "○ stopped", "9d ago", "", "merged", "──", "#3 merged"],
         ]
         assert pilot.app.sub_title == "4 environments · 2 running · 3 to look at"
 
@@ -861,7 +861,7 @@ def test_the_list_says_how_each_pull_requests_checks_and_reviews_stand(world):
         busy, idle, work, wrapped = rows(pilot)
         assert busy[7:] == ["#7", "✕ 1", "in review · 2 open", "CI failing"] and busy[0] == "▲"
         # Good news isn't something to act on, so it gets no flag of its own.
-        assert idle[5:] == ["idle 3h", "│", "#8", "✓", "approved", "ready to merge"]
+        assert idle[5:] == ["idle 3h", "──", "#8", "✓", "approved", "ready to merge"]
         assert work[7:] == ["-", "", "", ""] and wrapped[7:] == ["#3 merged", "", "", ""]
 
     drive(scenario, size=(140, 40))
@@ -4900,8 +4900,8 @@ def test_each_stack_is_bracketed_so_two_side_by_side_are_told_apart(world):
             ("", "└─", "#9"),
             ("", "┌─", "#20"),
             ("sam/idle", "└─", "#21 ◂"),
-            ("sam/work", "│", "-"),
-            ("sam/wrapped", "│", "#3 merged"),
+            ("sam/work", "──", "-"),  # on its own, an arm and no line down
+            ("sam/wrapped", "──", "#3 merged"),
         ]
 
     drive(scenario, size=(140, 40))
