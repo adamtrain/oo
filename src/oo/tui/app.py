@@ -98,6 +98,8 @@ REVIVE_TRIES, REVIVE_IN = 3, 5.0
 # What turns at the end of the strip while something's under way, and how fast.
 SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPIN_EVERY = 0.1
+# The fewest lines the list has while the messages under it are showing.
+LIST_LEAST = 3
 
 FLAG = "▲"
 # What follows main in the list for an environment made this recently. It's on main for being
@@ -524,7 +526,22 @@ class FleetScreen(Screen[None]):
         if messages.writing:
             self.query_one(EnvTable).focus()
         messages.display = self.settings.messages
+        self._place_mail()
         self._keys()
+
+    def _place_mail(self) -> None:
+        """Fix where the messages start, two thirds of the way down what the list, the
+        messages and the detail under them share, as if the detail were as tall as it gets.
+        The detail is as tall as there is to say, so the messages give it what it takes,
+        and their top stays put. Put away, they leave the list all of it."""
+        envs = self.query_one(EnvTable)
+        if not self.settings.messages:
+            envs.styles.height = "1fr"
+            return
+        tallest = self.query_one("#detail", Static).styles.max_height
+        room = self.size.height - 2  # less the line at the top and the keys at the bottom
+        room -= int(tallest.value) if tallest else 0
+        envs.styles.height = max(room * 2 // 3, LIST_LEAST)
 
     def action_write(self) -> None:
         """Go to where a message to your agents is written, showing it if it's put away."""
@@ -2128,6 +2145,7 @@ class FleetScreen(Screen[None]):
         return Text("")
 
     def on_resize(self) -> None:
+        self._place_mail()
         if self._answered:
             self.draw()
         self._keys()
@@ -2834,8 +2852,8 @@ class OoApp(App[None]):
     #top { height: 1; background: $panel; }
     #strip { width: 1fr; }
     #asking { width: auto; padding: 0 1; }
-    /* The messages have the bottom third of where the list is, while they're showing. */
-    #envs { height: 2fr; }
+    /* While the messages are showing, the list's height is set to fit them (_place_mail). */
+    #envs { height: 1fr; }
     #mail { height: 1fr; }
     #detail {
         height: auto; max-height: 12; padding: 0 1; border-top: solid $panel;

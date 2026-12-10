@@ -4247,8 +4247,17 @@ def test_the_messages_agents_send_show_under_the_list_two_lines_each_until_click
         write = panel.query_one(Write)
         assert write.placeholder == "Message your agents: enter sends it, tab picks who it's to"
         assert going_to(panel) == "<all>"
-        table = fleet(pilot).query_one(EnvTable)
-        assert panel.size.height * 2 <= table.size.height + 2  # the bottom third
+        # Where they start stays put, however much the detail under them has to say.
+        # The messages give the detail what it takes.
+        detail = fleet(pilot).query_one("#detail", Static)
+        top, shared = panel.region.y, panel.outer_size.height + detail.outer_size.height
+        for said in ["Says a lot.\n" * 20, "Says little.", "Says\nsome\nthings."]:
+            detail.update(said.strip())
+            await pilot.pause()
+            assert panel.region.y == top
+            assert panel.outer_size.height + detail.outer_size.height == shared
+            assert panel.size.height >= 3  # even with the detail as tall as it gets
+        assert detail.outer_size.height == 4
 
         sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, long))
         await until(pilot, lambda: lines_of(pilot), "the message")
