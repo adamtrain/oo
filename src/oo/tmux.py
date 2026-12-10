@@ -419,7 +419,35 @@ def _telling() -> str:
     )
 
 
-def watching_script() -> str:
+def _forgetting(before: datetime) -> str:
+    """The shell that deletes every message left in an environment in a second before
+    `before`'s that has been handed over: what a session has had, and what's been left for
+    you. One still waiting for its session to be handed it is left to reach it, and goes
+    the next time this runs."""
+    box = f'"$HOME/{MAIL}"'
+    return (
+        f"stamp={before.astimezone(UTC):%Y%m%dT%H%M%S}; "
+        f"find {box} -path '*/seen/*.msg' 2>/dev/null | while IFS= read -r f; do "
+        'n=${f##*/}; if [ "${n%%-*}" \\< "$stamp" ]; then rm -f "$f"; fi; done'
+    )
+
+
+def forgetting_script(before: datetime) -> str:
+    """The shell that deletes the messages in an environment from before `before`."""
+    return f"bash -lc {shlex.quote(_forgetting(before) + '; true')}"
+
+
+def forget(env_id: str, before: datetime, timeout: float = 30) -> None:
+    """Delete the messages in an environment from before `before`, as `_forgetting` does."""
+    ssh.capture(
+        env_id,
+        forgetting_script(before),
+        failed="Couldn't delete the messages in the environment.",
+        timeout=timeout,
+    )
+
+
+def watching_script(before: datetime | None = None) -> str:
     """The shell that goes on saying what oo's sessions in an environment are doing, and
     what they're sent.
 
@@ -429,10 +457,14 @@ def watching_script() -> str:
     few there were before it began, so whoever is watching has something to go on, and then
     every new one. It stops when there's nobody left to send to, which it finds out by
     sending something.
+
+    With `before`, it first deletes the messages there from before then, which you've
+    cleared, so that they aren't among the ones it tells of.
     """
     latest = f"sort -t/ -k2 | tail -n {BACKLOG}"
+    forgetting = f"{_forgetting(before)}; " if before else ""
     script = (
-        f"{_telling()}{_filling()}; last=none; quiet=0; "
+        f"{forgetting}{_telling()}{_filling()}; last=none; quiet=0; "
         f"known=$(mailed); for k in $(printf '%s\\n' \"$known\" | {latest}); do "
         'tell "$k" || true; done; '
         "while :; do "
@@ -529,8 +561,9 @@ class Watch:
     to know, and what changes there is heard of within a moment.
     """
 
-    def __init__(self, env_id: str):
+    def __init__(self, env_id: str, before: datetime | None = None):
         self.env_id = env_id
+        self.before = before  # the messages there from before then are deleted as it starts
         self._process: subprocess.Popen[str] | None = None
         self._stopped = False
 
@@ -545,7 +578,7 @@ class Watch:
             return
         ssh_to = [ssh.binary("ssh"), "-o", "BatchMode=yes", *ALIVE, ssh.host(self.env_id)]
         process = subprocess.Popen(
-            [*ssh_to, watching_script()],
+            [*ssh_to, watching_script(self.before)],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,

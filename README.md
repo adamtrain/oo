@@ -269,6 +269,12 @@ whether the session they're for has read them yet or not. When oo opens, it show
 and `M` again brings them back: oo remembers which you left it at. `L` has every message sent
 while oo was open, among what oo did, to click open in the same way.
 
+`C` clears the log and deletes the messages: in each running environment at once, and in a
+stopped one when oo next reaches it, so they don't come back when oo opens again. That
+deletes them for the agents too, so `oo inbox` no longer has them. A message still waiting
+for its session to be handed it reaches it first, and is deleted after. When you last
+cleared them is kept in `cleared.json`, beside your library.
+
 **oo asks before anything is lost.** Stopping and deleting an environment, ending
 a session, shutting down and quitting while agents are at work all ask first, and say what would go, like
 the Claude Code sessions that stopping an environment ends. Where something would, the

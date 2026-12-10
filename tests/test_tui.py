@@ -174,11 +174,14 @@ class FakeSession:
 class FakeWatch:
     """A watch on an environment's sessions: what the world has there, each time it changes."""
 
-    def __init__(self, world: World, env_id: str):
+    def __init__(self, world: World, env_id: str, before: datetime | None = None):
         self.world = world
         self.env_id = env_id
+        self.before = before
         self.stopped = threading.Event()
         world.watches.append(self)
+        if before is not None:
+            world.forget(env_id, before)
 
     def listings(self, mail=None):
         last, told = None, 0
@@ -233,6 +236,7 @@ class World:
         self.kept: dict[str, list[tmux.Kept]] = {}
         # What each environment's sessions have been sent, as its watch tells of it.
         self.mail: dict[str, list[tmux.Mailed]] = {}
+        self.forgotten_mail: list[tuple[str, datetime]] = []
         self.posted: list[tuple[str, str, str]] = []  # the environment, the message, to whom
         # What GitHub says of a pull request's checks and threads, and the numbers asked about.
         self.pull = github.Detail(7, PR_URL, "open")
@@ -318,8 +322,15 @@ class World:
         if self.wont_merge:
             raise self.wont_merge
 
-    def watch(self, env_id):
-        return FakeWatch(self, env_id)
+    def watch(self, env_id, before=None):
+        return FakeWatch(self, env_id, before)
+
+    def forget(self, env_id, before, timeout=30):
+        """The messages there from before `before`'s second are deleted."""
+        self.forgotten_mail.append((env_id, before))
+        stamp = f"{before:%Y%m%dT%H%M%S}"
+        kept = [m for m in self.mail.get(env_id, []) if m.id.split("-")[0] >= stamp]
+        self.mail[env_id] = kept
 
     def end(self, env_id, name, timeout=30):
         self.ended.append((env_id, name))
@@ -438,6 +449,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(asking, "BEAT", 0)  # nobody here types before they've read
     monkeypatch.setattr(tmux, "Watch", world.watch)
     monkeypatch.setattr(tmux, "end", world.end)
+    monkeypatch.setattr(tmux, "forget", world.forget)
     monkeypatch.setattr(tmux, "post", world.post)
     monkeypatch.setattr(tmux, "end_all", world.end_all)
     monkeypatch.setattr(tmux, "revive", world.revive)
@@ -4634,6 +4646,36 @@ def test_c_clears_the_log_and_the_messages_and_what_was_sent_before_stays_out(wo
         assert not panel.query("#none-yet") and "From before." not in logged(pilot)
 
     drive(scenario)
+
+
+def test_c_deletes_the_messages_so_they_stay_gone_when_oo_opens_again(world):
+    asleep = datetime.now(UTC) - timedelta(minutes=5)
+    sent(world, "3333-work", "oo-1", from_agent(agents.YOU, "Left in a stopped one."), asleep)
+
+    async def clearing(pilot: Pilot) -> None:
+        just = datetime.now(UTC) - timedelta(seconds=2)
+        sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, "Checks are red."), just)
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        await pilot.press("C")
+        # It's deleted in each running environment, and kept in the stopped one for now.
+        await until(pilot, lambda: len(world.forgotten_mail) == 2, "the deletions")
+        assert {env_id for env_id, _ in world.forgotten_mail} == {"1111-busy", "2222-idle"}
+        assert world.mail["2222-idle"] == [] and len(world.mail["3333-work"]) == 1
+
+    drive(clearing)
+    world.forgotten_mail.clear()
+    world.envs = [replace(e, phase="running") for e in world.envs]
+
+    async def again(pilot: Pilot) -> None:
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Checks are green."))
+        await until(pilot, lambda: lines_of(pilot), "the new message")
+        await pilot.pause()
+        assert [line.said.body for line in lines_of(pilot)] == ["Checks are green."]
+        # The one in the environment that was stopped is deleted as it's watched.
+        assert world.mail["3333-work"] == []
+        assert "3333-work" in {env_id for env_id, _ in world.forgotten_mail}
+
+    drive(again)
 
 
 # Stacks of pull requests.

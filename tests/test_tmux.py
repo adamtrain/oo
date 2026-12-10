@@ -470,6 +470,42 @@ def test_the_real_watch_tells_of_the_last_messages_from_before_and_each_new_one_
         watching.wait()
 
 
+def test_the_real_watch_first_deletes_what_was_handed_over_before_it_was_cleared(
+    monkeypatch, tmp_path
+):
+    monkeypatch.setattr(tmux, "SERVER", f"oo-test-{uuid.uuid4().hex[:8]}")
+    mail = tmp_path / tmux.MAIL
+    for box in ("oo-1/new", "oo-1/seen", "person/seen"):
+        (mail / box).mkdir(parents=True)
+    (mail / "oo-1/seen/20261209T100000-1-1.msg").write_text("Had.")
+    (mail / "person/seen/20261209T100100-1-1.msg").write_text("For you.")
+    (mail / "oo-1/new/20261209T100200-1-1.msg").write_text("On its way.")
+    (mail / "person/seen/20261209T101500-1-1.msg").write_text("In the second it was cleared.")
+    (mail / "oo-1/seen/20261209T103000-1-1.msg").write_text("Since.")
+    env = {**os.environ, "HOME": str(tmp_path)}
+    cleared = datetime(2026, 12, 9, 10, 15, 0, 500, tzinfo=UTC)
+    watching = subprocess.Popen(
+        tmux.watching_script(cleared), shell=True, stdout=subprocess.PIPE, text=True, env=env
+    )
+    assert watching.stdout
+    told: list[tmux.Mailed] = []
+    try:
+        assert next(tmux.frames(watching.stdout, told.append)) == []
+    finally:
+        watching.kill()
+        watching.wait()
+    # What hasn't reached its session yet is left to, and goes the next time.
+    assert [m.text for m in told] == ["On its way.", "In the second it was cleared.", "Since."]
+    left = sorted(path.name for path in mail.rglob("*.msg"))
+    assert left == [
+        "20261209T100200-1-1.msg", "20261209T101500-1-1.msg", "20261209T103000-1-1.msg",
+    ]  # fmt: skip
+    (mail / "oo-1/new/20261209T100200-1-1.msg").rename(mail / "oo-1/seen/20261209T100200-1-1.msg")
+    done = subprocess.run(tmux.forgetting_script(cleared), shell=True, env=env, check=True)
+    assert done.returncode == 0
+    assert sorted(path.name for path in mail.rglob("*.msg")) == left[1:]
+
+
 def test_a_watch_is_one_ssh_connection_that_hears_when_its_gone_quiet(monkeypatch):
     started = []
 

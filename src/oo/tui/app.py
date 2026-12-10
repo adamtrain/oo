@@ -330,6 +330,11 @@ class FleetScreen(Screen[None]):
         self.history: list[str | Said] = []
         # What the agents in your environments have sent each other, as the watches tell it.
         self.heard = Heard()
+        # When you last cleared them. Every message from before then is deleted in each
+        # environment as it's watched, and kept out of the list until it's gone.
+        self.cleared = store.load_cleared()
+        if self.cleared:
+            self.heard.clear(self.cleared)
         self._opened = datetime.now(UTC)
         self._working: Text | None = None  # what's under way just now, if anything is
         self._deleting: set[str] = set()  # the environments you've had oo delete, till they go
@@ -482,7 +487,7 @@ class FleetScreen(Screen[None]):
                 details.lose_kept()
         for env_id, env in running.items():
             if env_id not in self._watches:
-                watch = self._watches[env_id] = tmux.Watch(env_id)
+                watch = self._watches[env_id] = tmux.Watch(env_id, self.cleared)
                 # It's there for as long as the environment runs, so it isn't one of the
                 # threads the list is waiting to hear back from.
                 threading.Thread(target=self._watch, args=(env, watch), daemon=True).start()
@@ -2299,12 +2304,26 @@ class FleetScreen(Screen[None]):
         self.app.push_screen(LogScreen(self.history))
 
     def action_clear(self) -> None:
-        """Empty the log and the messages under the list. A message sent before now that's
-        only heard of later stays out of both."""
+        """Empty the log and the messages under the list, and delete the messages in every
+        environment, as far as they've been sent: now in the running ones, and in the rest
+        when they're next watched. A message sent before now that's only heard of later
+        stays out of both. Messages say when they were sent to the second, and one sent in
+        this one is kept, rather than one sent just after being lost."""
+        self.cleared = datetime.now(UTC).replace(microsecond=0)
+        store.save_cleared(self.cleared)
         self.history.clear()
-        self.heard.clear(datetime.now(UTC) - RECENT)
+        self.heard.clear(self.cleared)
         self.query_one(Messages).clear()
-        self.toast("Cleared the log and the messages.")
+        for env in self.envs:
+            if env.running:
+                self.spawn(partial(self._forget_mail, env.id, self.cleared))
+        self.toast("Cleared the log and deleted the messages.")
+
+    def _forget_mail(self, env_id: str, before: datetime) -> None:
+        """Delete the messages in an environment from before `before`. Runs off to one side.
+        If it can't be reached, they go when its watch next starts."""
+        with contextlib.suppress(*ops.ERRORS):
+            tmux.forget(env_id, before)
 
     def toast(self, message: str, severity: SeverityLevel = "information", title: str = "") -> None:
         self.app.notify(message, title=title, severity=severity, markup=False)

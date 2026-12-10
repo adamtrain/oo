@@ -35,7 +35,7 @@ OVERVIEW, SESSION, AGENT, PERMISSION, QUESTION, REPORT = (
 ALWAYS = (
     ("b", "What oo has run in the background, and what came of it"),
     ("L", "What oo has done since it opened, and the messages agents were sent"),
-    ("C", "Clear that log, and the messages under the list"),
+    ("C", "Clear that log, and delete the messages under the list everywhere"),
     (",", "Settings"),
     ("S", "Shut down for the day: stop everything, until you start up again"),
     ("?", "These keys"),

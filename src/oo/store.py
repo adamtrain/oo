@@ -31,6 +31,7 @@ STACKED = "stacked.json"
 RAN = "ran.json"
 ASLEEP = "asleep.json"
 SESSIONS = "sessions.json"
+CLEARED = "cleared.json"
 # The folder, beside them, that evidence copied from environments goes in.
 EVIDENCE = "evidence"
 
@@ -249,6 +250,21 @@ def load_manual() -> set[str]:
 
 def save_manual(manual: set[str]) -> None:
     _write(MANUAL, {"pulls": sorted(manual)})
+
+
+def load_cleared() -> datetime | None:
+    """When you last cleared the messages agents send each other, if you ever have: every
+    one from before then is deleted in each environment as oo reaches it."""
+    at = _read(CLEARED).get("at")
+    try:
+        when = datetime.fromisoformat(at) if isinstance(at, str) else None
+    except ValueError:
+        return None
+    return when if when is None or when.tzinfo else when.replace(tzinfo=UTC)
+
+
+def save_cleared(at: datetime) -> None:
+    _write(CLEARED, {"at": at.isoformat()})
 
 
 def load_stacked() -> dict[str, str]:
