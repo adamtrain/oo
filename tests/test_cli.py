@@ -1083,6 +1083,127 @@ def test_check_out_script_takes_githubs_branch_or_starts_a_new_one():
 
 def test_check_out_script_quotes_what_the_shell_would_read():
     assert "git switch -c 'x;reboot'" in cli.check_out_script("x;reboot")
+    assert "--no-track origin/'y;halt'" in cli.check_out_script("x", "y;halt")
+
+
+def git(where, *args: str) -> str:
+    done = subprocess.run(
+        ["git", "-c", "user.name=t", "-c", "user.email=t@example.com", *args],
+        cwd=where,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return done.stdout.strip()
+
+
+def test_a_new_branch_can_start_from_another_on_github_without_following_it(tmp_path):
+    origin, work, clone = tmp_path / "origin.git", tmp_path / "work", tmp_path / "clone"
+    git(tmp_path, "init", "-q", "--bare", "-b", "main", str(origin))
+    git(tmp_path, "init", "-q", "-b", "main", str(work))
+    git(work, "commit", "-q", "--allow-empty", "-m", "first")
+    git(work, "switch", "-q", "-c", "sam/fde-1")
+    git(work, "commit", "-q", "--allow-empty", "-m", "the one under it")
+    git(work, "push", "-q", str(origin), "main", "sam/fde-1")
+    under = git(work, "rev-parse", "HEAD")
+    # An environment's clone has main alone, and is on it.
+    git(tmp_path, "clone", "-q", "--single-branch", "-b", "main", str(origin), str(clone))
+
+    def check_out(*branches: str) -> subprocess.CompletedProcess:
+        return subprocess.run(
+            ["sh", "-c", cli.check_out_script(*branches)], cwd=clone, capture_output=True, text=True
+        )
+
+    done = check_out("sam/fde-2", "sam/fde-1")
+    assert done.returncode == 0 and cli.NEW_BRANCH in done.stdout, done.stderr
+    assert git(clone, "branch", "--show-current") == "sam/fde-2"
+    assert git(clone, "rev-parse", "HEAD") == under
+    # It doesn't follow the one under it, so a push from it can't be taken for that one's.
+    assert git(clone, "for-each-ref", "--format=%(upstream)", "refs/heads/sam/fde-2") == ""
+    # One GitHub hasn't got can't be started from, and nothing is switched to.
+    git(clone, "switch", "-q", "main")
+    done = check_out("sam/fde-3", "sam/nowhere")
+    assert done.returncode != 0 and "sam/nowhere" in done.stderr
+    assert git(clone, "branch", "--show-current") == "main"
+
+
+def stacking(monkeypatch, on: tuple[str, ...], prints: str) -> None:
+    """Have the checkout `on` in the new environment print `prints`."""
+    fake = ona.quietly
+
+    def quietly(*args, failed, on_tick=None):
+        took, output = fake(*args, failed=failed, on_tick=on_tick)
+        return took, prints if args == on else output
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+
+
+STACKED = in_the_new_one(cli.check_out_script("sam/fde-2", "sam/fde-1"), "600")
+NEW_ONE = ("99999999-new", "/workspaces/widgets")
+
+
+def test_new_sets_up_an_agent_on_a_branch_stacked_on_another_in_one_go(box, monkeypatch):
+    stacking(monkeypatch, STACKED, "oo: new branch\n")
+    result = oo("new", "-b", "sam/fde-2", "--on", "sam/fde-1", "--run", "Build the API.")
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0, said
+    # It has oo to answer with and nothing to stop at, and nobody is connected to it.
+    assert box.calls == [CREATE, PULL, INSTALL_OO, TRUST, STACKED]
+    assert "Started sam/fde-2 as a new branch from sam/fde-1" in said
+    assert box.started == [(*NEW_ONE, "oo-1", "Claude 1", "Build the API.", ())]
+    assert "Started Claude 1 in sam/fde-2 oo-1" in said
+    assert result.stdout == "99999999-new\n"
+
+
+def test_new_reads_what_to_run_from_stdin_and_starts_from_main_without_on(box):
+    result = oo("new", "--run", "-", input="Fix the build.\nThen say so.\n")
+    assert result.exit_code == 0
+    assert box.calls == [CREATE, PULL, INSTALL_OO, TRUST]
+    assert box.started == [(*NEW_ONE, "oo-1", "Claude 1", "Fix the build.\nThen say so.", ())]
+
+
+def test_new_can_run_an_agent_and_connect_you_to_the_environment_too(box):
+    result = oo("new", "--run", "Fix the build.", "-t", "ssh")
+    assert isinstance(result.exception, Called)
+    assert len(box.started) == 1 and box.calls[-1] == CONNECT
+
+
+def test_new_starts_no_agent_in_an_environment_that_isnt_on_its_branch(box, monkeypatch):
+    failing(box.calls, monkeypatch, STACKED[-1], "fatal: couldn't find remote ref sam/fde-1")
+    result = oo("new", "-b", "sam/fde-2", "--on", "sam/fde-1", "--run", "Build the API.")
+    said = " ".join(result.output.split())
+    assert result.exit_code == 1 and box.started == []
+    assert "couldn't find remote ref sam/fde-1" in said
+    assert "but didn't start a session in it, as it isn't on sam/fde-2" in said
+
+
+def test_new_says_so_when_the_branch_is_on_github_already_and_so_not_started_from_on(box):
+    result = oo("new", "-b", "sam/fde-2", "--on", "sam/fde-1", "-t", "none")
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0
+    assert "GitHub has sam/fde-2 already, so it's as it is there, not started from" in said
+
+
+def test_new_says_what_the_agent_it_started_is_stopped_at(box):
+    box.begins = False
+    box.screens = {"oo-1": " Select login method:"}
+    result = oo("new", "--run", "Fix the build.")
+    said = " ".join(result.output.split())
+    assert result.exit_code == 0
+    assert "Claude 1 hasn't begun on it. Claude Code there isn't signed in" in said
+
+
+@pytest.mark.parametrize(
+    ("args", "says"),
+    [
+        (("--on", "sam/fde-1"), "--on is the branch a new one starts from, so it needs --branch"),
+        (("-b", "sam/fde-2", "--on", "a b"), "'a b' can't be a branch name"),
+    ],
+)
+def test_new_refuses_a_branch_to_start_from_it_cant_use_before_creating(calls, args, says):
+    result = oo("new", *args)
+    assert result.exit_code == 1 and calls == []
+    assert says in " ".join(result.output.split())
 
 
 @pytest.mark.parametrize("branch", ["", "-x", "a b"])

@@ -1311,6 +1311,8 @@ time. To choose, use the options or set them in your shell profile:
 | **Group** | `-g, --group` | | A [group](#groups) of yours, by name. A new name makes the group |
 
 | **Branch** | `-b, --branch` | | A branch on GitHub, or a new one to start, like `adam/fde-123` |
+| **Start from** | `--on` | | With `-b` for a new branch: the branch on GitHub to start it from, in place of `main` |
+| **Run** | `--run` | | What to start a Claude Code session there on, or `-` to read it from stdin |
 
 Class words prefer the classes the project offers, the same choices as Ona's region picker.
 
@@ -1328,6 +1330,24 @@ GitHub's. If not, oo starts a new branch of that name from the `main` it just pu
 you it did. The switch only happens once the pull has worked, so that a new branch starts from
 the latest `main`. If the pull failed, oo leaves the environment on the project's default branch
 and says so. After all that, oo connects to it.
+
+With `--on` as well, a new branch starts from another branch in place of `main`: the one it's
+stacked on, as GitHub has it, so that one has to be pushed. The new branch isn't set to follow
+it, so nothing pushed from the new one lands on the one under it. If GitHub already has the
+branch you asked for, you get that as it is, and oo says it wasn't started from the other.
+
+With `--run`, `oo new` is one command for a new agent:
+
+```sh
+oo new -b adam/fde-123 --on adam/fde-122 --group "Exports epic" --run "the task…"
+```
+
+Once the environment is set up and on its branch, oo starts a Claude Code session there on
+what you gave it, as `oo run` does, and leaves it running. `--run -` reads it from stdin.
+Nobody is looking at that session, so `--run` turns on `--oo`, for it to say how it got on,
+and `--trust`, for it not to stop first. It doesn't connect you unless you say with `-t`, and
+prints the environment's ID as `-t none` does. If the environment didn't end up on its branch,
+no session is started, since its work would go on the wrong one, and oo says so and fails.
 
 To have [pesterchum](https://github.com/adamtrain/pesterchum) in each new environment, set
 `OO_PESTERCHUM=1` in your shell profile. After the pull, whether or not it worked, `oo new` then

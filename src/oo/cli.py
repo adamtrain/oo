@@ -1071,20 +1071,58 @@ def new(
             show_default=False,
         ),
     ] = None,
+    on: Annotated[
+        str | None,
+        typer.Option(
+            "--on",
+            help="The branch on GitHub to start a new [bold]--branch[/] from, in place of "
+            "main: the one it's stacked on, like [bold]adam/fde-122[/].",
+            show_default=False,
+        ),
+    ] = None,
+    run: Annotated[
+        str | None,
+        typer.Option(
+            "--run",
+            help="Start a Claude Code session in it on this once it's set up, as [bold]oo "
+            "run[/] does, and leave it running. [bold]-[/] reads it from stdin. It turns on "
+            "[bold]--oo[/] and [bold]--trust[/], and [bold]--then[/] is [bold]none[/] unless "
+            "you say.",
+            show_default=False,
+        ),
+    ] = None,
 ) -> None:
     """Create an environment, then connect to it or open it (see [bold]--then[/]).
 
     With [bold]--then none[/], its ID is printed once it's set up, for a script to go on with.
+
+    With [bold]--run[/], it's one command for a new agent: an environment on its own
+    branch, started from the one it's stacked on with [bold]--on[/], with a Claude Code
+    session begun on what you give it. That session has oo to answer with, and nothing of
+    Claude Code's own to stop at first.
     """
     name = (name or "").strip()
     group = (group or "").strip()
     name = _title(group, name)
-    if branch is not None and not safe_branch(branch):
+    for given in (branch, on):
+        if given is not None and not safe_branch(given):
+            _fail(
+                f"{given!r} can't be a branch name.",
+                hint="Give a branch without spaces that doesn't start with a hyphen.",
+            )
+    if on is not None and branch is None:
         _fail(
-            f"{branch!r} can't be a branch name.",
-            hint="Give a branch without spaces that doesn't start with a hyphen.",
+            "--on is the branch a new one starts from, so it needs --branch.",
+            hint="Like [bold]oo new -b adam/fde-123 --on adam/fde-122[/].",
         )
-    steps = _then_steps(then)
+    task = None
+    if run is not None:
+        # It's read before anything else runs, as what runs could take stdin for its own.
+        task = (sys.stdin.read() if run == "-" else run).strip()
+        # Nobody's looking at a session that's started this way, so it can't stop to ask
+        # about the folder, and it needs oo to say how it got on.
+        oo = trust = True
+    steps = ["none"] if task is not None and not then else _then_steps(then)
     if "claude" in steps:
         try:
             claude.check_installed()
@@ -1149,10 +1187,23 @@ def new(
         _install_oo(created)
     if trust:
         _trust(created)
+    there = True
     if branch and on_latest:
-        _check_out(created, branch)
+        there = _check_out(created, branch, on=on or "")
     elif branch:
         render.warning(err, f"Left it on the default branch rather than checking out {branch}.")
+        there = False
+    if task is not None:
+        if not there:
+            # An agent that starts on the wrong branch does its work on the wrong branch.
+            _fail(
+                f"Created {render.names([created])}, but didn't start a session in it, as "
+                f"it isn't on {branch}.",
+                hint="Once it is, start one with [bold]oo run[/].",
+            )
+        if branch:
+            created = dataclasses.replace(created, branch=branch)
+        _run_in_new(created, task)
     if steps == ["none"]:
         render.success(err, f"Created {render.names([created])}", note)
         print(created.id)
@@ -1412,21 +1463,32 @@ NEW_BRANCH = "oo: new branch"
 CHECK_OUT_TIMEOUT = 600
 
 
-def check_out_script(branch: str) -> str:
-    """The shell that switches to `branch`: GitHub's if it has one, else a new one from here.
+def check_out_script(branch: str, on: str = "") -> str:
+    """The shell that switches to `branch`: GitHub's if it has one, else a new one from here,
+    or from GitHub's `on` if that's given.
 
     ls-remote exits with 2 when GitHub has no such branch, and that alone starts a new one, so
     not reaching GitHub is a failure. An existing branch is fetched by name, and its switch
     retried once git has been told to track it, so it works on single-branch clones too.
+
+    A new branch that starts from `on` starts from what GitHub has of it, and isn't set to
+    follow it: what's pushed from the new one is never to land on the one under it.
     """
     b = shlex.quote(branch)
+    new = f"git switch -c {b}"
+    if on:
+        o = shlex.quote(on)
+        new = (
+            f"git fetch origin {o}:refs/remotes/origin/{o} && "
+            f"git switch -c {b} --no-track origin/{o}"
+        )
     return (
         f"git ls-remote --exit-code --heads origin refs/heads/{b} >/dev/null; "
         "case $? in "
         f"0) git fetch origin {b}:refs/remotes/origin/{b} && "
         f"{{ git switch {b} 2>/dev/null || "
         f"{{ git remote set-branches --add origin {b} && git switch {b}; }}; }} ;; "
-        f"2) git switch -c {b} && echo {shlex.quote(NEW_BRANCH)} ;; "
+        f"2) {new} && echo {shlex.quote(NEW_BRANCH)} ;; "
         "*) exit 1 ;; "
         "esac"
     )
@@ -1437,20 +1499,46 @@ def safe_branch(branch: str) -> bool:
     return bool(branch) and not branch.startswith("-") and not any(c.isspace() for c in branch)
 
 
-def _check_out(env: Env, branch: str, note: str = "") -> None:
-    """Have ona switch `env` to `branch`, and carry on. Only warns if it can't."""
+def _check_out(env: Env, branch: str, note: str = "", on: str = "") -> bool:
+    """Have ona switch `env` to `branch`, a new one starting from `on` if that's given, and
+    carry on. Only warns if it can't. Returns whether it's on the branch."""
     render.heading(
         err, "Checking out", env, branch_prefix(), ", ".join(n for n in (note, branch) if n)
     )
     done = _run_in(
         env,
         f"Checking out {branch}…",
-        check_out_script(branch),
+        check_out_script(branch, on),
         timeout=CHECK_OUT_TIMEOUT,
         failed=f"Ona couldn't check out {branch}.",
     )
     if done and NEW_BRANCH in done[1]:
-        render.success(err, f"Started {branch} as a new branch", "GitHub doesn't have one yet")
+        render.success(
+            err,
+            f"Started {branch} as a new branch",
+            f"from {on}" if on else "GitHub doesn't have one yet",
+        )
+    elif done and on:
+        render.warning(
+            err, f"GitHub has {branch} already, so it's as it is there, not started from {on}."
+        )
+    return done is not None
+
+
+def _run_in_new(env: Env, task: str) -> None:
+    """Start the first Claude Code session in `env`, which has just been created, on `task`,
+    and say how it's getting on. Fails if it can't be started."""
+    _set_up_ssh(env)
+    name = tmux.next_name(set())
+    called = f"Claude {tmux.number(name)}"
+    try:
+        with err.status(render.working(f"Starting Claude Code in {render.names([env])}…")):
+            now = tmux.start(env.id, env.checkout, name, called, task, store.Settings.load().args)
+    except ssh.SshError as e:
+        _fail(str(e), hint=e.hint)
+    except KeyboardInterrupt:
+        _cancelled()
+    _begun(env, now, name)
 
 
 @app.command()
@@ -1880,6 +1968,18 @@ def run_(
         _cancelled()
     if now is None:
         _has_one_already(env, envs, there)
+    started, needs = _begun(env, now, name, note)
+    if as_json:
+        _print_json(report.session(env, started, needs))
+    else:
+        print(name)
+
+
+def _begun(env: Env, now: list[tmux.Kept], name: str, note: str = "") -> tuple[tmux.Kept, str]:
+    """Say that the session `name` has been started in `env`, where `now` is what's running
+    there, and whether it has begun. Returns it, and what it's stopped at if it hasn't.
+    Fails if it isn't running at all."""
+    names = render.names([env])
     started = next((kept for kept in now if kept.name == name), None)
     if started is None:
         _fail(
@@ -1897,10 +1997,7 @@ def run_(
             + NEEDED.get(needs, "It's at a screen of Claude Code's own."),
             detail=FOR_A_PERSON,
         )
-    if as_json:
-        _print_json(report.session(env, started, needs))
-    else:
-        print(name)
+    return started, needs
 
 
 # How long a session that's just been started is given to begin its conversation, in
