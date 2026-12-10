@@ -133,7 +133,9 @@ def capture(
     try:
         done = subprocess.run(
             [binary("ssh"), "-o", "BatchMode=yes", host(env_id), command],
-            **({"stdin": subprocess.DEVNULL} if data is None else {"input": data}),
+            # Without `data`, nothing: not oo's own stdin, which ssh would otherwise read.
+            stdin=subprocess.DEVNULL if data is None else None,
+            input=data,
             capture_output=True,
             timeout=timeout,
         )
