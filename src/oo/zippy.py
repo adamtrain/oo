@@ -135,27 +135,41 @@ def ask(env_id: str, repo: tuple[str, str], site: str) -> Line | None:
     return parse(said, repo)
 
 
-def _boxed(status: BranchStatus | None) -> PullRequest | None:
-    """The pull request, if it's open and has a merge queue's box to tick under it, which
-    is what says its repository's queue isn't GitHub's."""
-    pull = status.pr if status is not None else None
-    return pull if pull is not None and pull.open and pull.box else None
+def _boxed(status: BranchStatus | None) -> list[PullRequest]:
+    """Its pull request and the rest of its stack that are open and have a merge queue's
+    box to tick under them, which is what says their repository's queue isn't GitHub's."""
+    pulls = (status.pr, *status.stack) if status is not None else ()
+    return [pull for pull in pulls if pull is not None and pull.open and pull.box]
+
+
+def _placed(pull: PullRequest | None, line: Line) -> PullRequest | None:
+    """`pull` with what Zippy's `line` says of it: its place there, or that it's waiting to
+    go in and why, and how long the line is. Left as it is without the queue's box, or
+    where GitHub's own queue has given it a place."""
+    if pull is None or not pull.box or pull.queued is not None:
+        return pull
+    place = line.places.get(pull.number, 0)
+    waiting = pull.number in line.held and not place
+    held = line.held[pull.number] if waiting else ()
+    return replace(pull, place=place, queue=line.long, waiting=waiting, held=held)
 
 
 def _repos(
     envs: list[Env], statuses: Mapping[str, BranchStatus], site: str
 ) -> dict[tuple[str, str], tuple[str, list[Env]]]:
     """The repositories to ask Zippy about, each with where to ask and its environments
-    that have a pull request with the queue's box. Where to ask is `site`, if you've said.
+    that have a pull request with the queue's box, of their own or in their stack. Where
+    to ask is `site`, if you've said.
     Otherwise it's where one of those pull requests' comments says the queue is, now or
     when one was seen earlier, and a repository whose queue hasn't said is left out."""
     found: dict[tuple[str, str], list[Env]] = {}
     for env in envs:
-        pull = _boxed(statuses.get(env.id))
-        if pull is not None and (match := REPO_URL.match(env.repo_url)):
+        pulls = _boxed(statuses.get(env.id))
+        if pulls and (match := REPO_URL.match(env.repo_url)):
             found.setdefault((match[1], match[2]), []).append(env)
-            if pull.site:
-                KNOWN[match[1], match[2]] = pull.site
+            for pull in pulls:
+                if pull.site:
+                    KNOWN[match[1], match[2]] = pull.site
     return {
         repo: (where, boxed)
         for repo, boxed in found.items()
@@ -174,8 +188,8 @@ def placed(
     envs: list[Env], statuses: Mapping[str, BranchStatus], site: str = ""
 ) -> dict[str, BranchStatus]:
     """`statuses`, as GitHub gave them for `envs`, with what Zippy says of its line added:
-    each pull request's place in it, and how long it is. `site` is where you've said
-    Zippy's site is, if you have.
+    each pull request's place in it, in each stack as well, and how long it is. `site` is
+    where you've said Zippy's site is, if you have.
 
     Each repository with a pull request that has the queue's box is asked about, from
     inside one of its environments that's running: one whose pull request is in the queue
@@ -198,13 +212,11 @@ def placed(
             continue
         for env in boxed:
             status = found[env.id]
-            pull = status.pr
-            if pull is not None and pull.queued is None:
-                place = line.places.get(pull.number, 0)
-                held = line.held.get(pull.number, ()) if not place else ()
-                waiting = pull.number in line.held and not place
-                pull = replace(pull, place=place, queue=line.long, waiting=waiting, held=held)
-                status = replace(status, pr=pull)
+            # The rest of its stack too, which is what a stack's rows show. Its own is the
+            # one in the stack, so the two stay the same.
+            pull = _placed(status.pr, line)
+            stack = tuple(pull if q is status.pr else _placed(q, line) for q in status.stack)
+            status = replace(status, pr=pull, stack=stack)
             if status.queue is None:
                 status = replace(status, queue=line.long)
             found[env.id] = status

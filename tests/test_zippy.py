@@ -226,6 +226,37 @@ def test_its_asked_from_an_environment_thats_running_and_another_if_that_one_can
     assert zippy.placed(envs[:1], statuses) == statuses
 
 
+def test_each_pull_request_in_a_stack_gets_its_place_too(asked):
+    _, answers = asked
+    answers[""] = json.dumps(
+        {
+            "queue": {"owner": "acme", "repo": "widgets"},
+            "entries": [{"position": 5, "pr": {"number": 4}}],
+            "waiting": [{"pr": {"number": 5}, "reasons": [{"code": "pr_checks_pending"}]}],
+        }
+    )
+    envs = [
+        Env.from_json(raw_env("e1", "sam/top", "running")),
+        Env.from_json(raw_env("e2", "sam/middle", "running")),
+    ]
+    # The top of the stack is a draft with no box of its own, and the queue's comment calls
+    # both below it queued.
+    top = PullRequest(6, "draft", f"{URL}6")
+    bottom, middle = boxed(4), boxed(5)
+    statuses = {
+        "e1": BranchStatus(pr=top, stack=(bottom, middle, top)),
+        "e2": BranchStatus(pr=middle, stack=(bottom, middle, top)),
+    }
+    found = zippy.placed(envs, statuses)
+    for env_id in ("e1", "e2"):
+        layers = found[env_id].stack
+        assert layers[0] == boxed(4, place=5, queue=1)
+        assert layers[1] == boxed(5, queue=1, waiting=True, held=("waiting on checks",))
+        assert layers[2] == top
+    # Its own is still the one in its stack.
+    assert found["e2"].pr is found["e2"].stack[1] and found["e1"].pr is top
+
+
 def test_a_queue_of_githubs_own_keeps_what_github_said(asked):
     _, answers = asked
     answers[""] = said(7, 12)
