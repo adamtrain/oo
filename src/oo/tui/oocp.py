@@ -143,16 +143,28 @@ def _to(to: str, who: str) -> str:
     return to.removeprefix(agents.IN)
 
 
+def _to_one(to: str) -> bool:
+    """Whether a message that says it's to `to` went to every agent in one environment."""
+    wider = to == agents.EVERYONE or to.startswith((agents.IN_GROUP, agents.ON_BRANCH))
+    return to.startswith(agents.IN) and not wider
+
+
 @dataclass(slots=True)
 class Said:
-    """One message: when it was sent, who by, who to, and what it says."""
+    """One message: when it was sent, who by, who to, and what it says.
+
+    Who it's from and to are each an environment, where that's known, and a session there,
+    and are called what the environment's called now, from `names`. What the message
+    itself called them stands for any that isn't known.
+    """
 
     when: datetime
-    by: str
-    to: str
+    said_by: str  # who it's from, as it said
+    said_to: str  # and who to, in a few words
     body: str
-    # Every agent known to have been given it, by its environment and its session.
-    reached: list[str] = field(default_factory=list)
+    # Every agent known to have been given it: its environment's ID, what the environment
+    # was called then, and the session.
+    given: list[tuple[str, str, str]] = field(default_factory=list)
     for_you: bool = False  # a session wrote it to you
     from_you: bool = False  # you wrote it
     # The IDs of the environments it's to do with: the one it came from, if that's known,
@@ -160,6 +172,33 @@ class Said:
     envs: set[str] = field(default_factory=set)
     # What it comes down to, as Claude put it, for one agent's to others that's long.
     summary: str = ""
+    # The environment it's from and the session there, and the one it's to and the session,
+    # where it's to one environment or one session.
+    by_env: str = ""
+    by_session: str = ""
+    to_env: str = ""
+    to_session: str = ""
+    # What each environment's called now, by its ID.
+    names: Mapping[str, str] = field(default_factory=dict)
+
+    @property
+    def by(self) -> str:
+        """Who it's from, as they're called now."""
+        if self.by_env in self.names:
+            return f"{self.names[self.by_env]} {self.by_session}".strip()
+        return self.said_by
+
+    @property
+    def to(self) -> str:
+        """Who it's to, as they're called now."""
+        if self.to_env in self.names:
+            return f"{self.names[self.to_env]} {self.to_session}".strip()
+        return self.said_to
+
+    @property
+    def reached(self) -> list[str]:
+        """Every agent known to have been given it, as they're called now."""
+        return [f"{self.names.get(env, then)} {session}" for env, then, session in self.given]
 
     def _stamp(self, now: datetime | None = None) -> str:
         when, now = self.when.astimezone(), (now or datetime.now(UTC)).astimezone()
@@ -256,16 +295,23 @@ def about(label: str, envs: Sequence[Env], prefix: str, *more: str) -> About:
 
 
 def abouts(
-    envs: Sequence[Env], groups: Mapping[str, str], where: Callable[[Env], str], prefix: str
+    envs: Sequence[Env],
+    groups: Mapping[str, str],
+    where: Callable[[Env], str],
+    prefix: str,
+    old: Mapping[str, Sequence[str]] | None = None,
 ) -> list[About]:
     """Every way the log can be narrowed: to nothing, each group, and each environment.
-    `groups` is the group of each environment that's in one, by its ID."""
+    `groups` is the group of each environment that's in one, by its ID, and `old` what
+    each has been called before now, which the log may call it."""
+    old = old or {}
     found = [About()]
     for group in sorted(set(groups.values()), key=str.lower):
         members = [env for env in envs if groups.get(env.id) == group]
-        found.append(about(f"group {group}", members, prefix, group))
+        more = [name for env in members for name in old.get(env.id, [])]
+        found.append(about(f"group {group}", members, prefix, group, *more))
     for env in sorted(envs, key=where):
-        found.append(about(where(env), [env], prefix))
+        found.append(about(where(env), [env], prefix, *old.get(env.id, [])))
     return found
 
 
@@ -277,6 +323,8 @@ class Heard:
         self._told: set[tuple[str, str, str]] = set()
         self._wide: dict[str, Said] = {}
         self._since = datetime.min.replace(tzinfo=UTC)  # what was sent before this is cleared
+        # What each environment's called now, by its ID, which every message goes by.
+        self.names: dict[str, str] = {}
 
     def clear(self, since: datetime) -> None:
         """Forget the messages told of so far, and have any sent before `since` that a watch
@@ -295,7 +343,8 @@ class Heard:
         """Take in a message a session in the environment at `where` was sent. Returns it if
         it's new: not one already told of, and not one more agent's copy of a message that
         went to several, which is added to who that one reached. `sender` is the ID of the
-        environment a message says it's from, as it names it, if that's one of yours."""
+        environment a message says it's from, as it names it, if that's one of yours: its
+        name says, for one sent by an oo that puts it there."""
         key = (env_id, mailed.session, mailed.id)
         read = agents.read(mailed.text)
         if key in self._told or read is None:
@@ -306,21 +355,29 @@ class Heard:
             return None
         if mailed.session == tmux.FOR_PERSON:
             said = Said(when, read.by, "you", read.body, for_you=True, envs={env_id})
+            said.by_env, said.by_session, said.names = env_id, read.session, self.names
             insort(self.said, said, key=lambda each: each.when)
             del self.said[:-KEPT]
             return said if said in self.said else None
         who = f"{where} {mailed.session}"
+        given = (env_id, where, mailed.session)
         wide = read.to != agents.YOU
         same = self._wide.get(mailed.text) if wide else None
         # The same words to an agent that has had them are the same thing said again.
-        if same and who not in same.reached and abs(same.when - when) < SAME:
-            same.reached.append(who)
+        if same and given not in same.given and abs(same.when - when) < SAME:
+            same.given.append(given)
             same.envs.add(env_id)
             return None
-        said = Said(when, read.by, _to(read.to, who), read.body, [who], envs={env_id})
+        said = Said(when, read.by, _to(read.to, who), read.body, [given], envs={env_id})
         said.from_you = not read.sender
-        if read.sender and (found := sender(read.sender)):
+        said.names = self.names
+        if not wide:
+            said.to_env, said.to_session = env_id, mailed.session
+        elif _to_one(read.to):
+            said.to_env = env_id  # every agent in the one environment, this one
+        if read.sender and (found := mailed.sender or sender(read.sender)):
             said.envs.add(found)
+            said.by_env, said.by_session = found, read.session
         if wide:
             self._wide[mailed.text] = said
         insort(self.said, said, key=lambda each: each.when)
@@ -361,9 +418,8 @@ class MessageLine(Static):
             self.update(self.said.brief(self.size.width, self.app.console))
 
     def again(self) -> None:
-        """Show it anew: it may have a gist since."""
-        if not self.open:
-            self._show()
+        """Show it anew: it may have a gist since, or who it's from or to a new name."""
+        self._show()
 
     def toggle(self) -> None:
         if self.said.for_you:

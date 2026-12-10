@@ -2168,7 +2168,7 @@ def _me(envs: list[Env]) -> agents.Sender | None:
     if env is None:
         return None
     name, label = agents.session_here()
-    return agents.Sender(agents.address(env, envs, branch_prefix()), name, label)
+    return agents.Sender(agents.address(env, envs, branch_prefix()), name, label, env.id)
 
 
 @app.command("me")
@@ -2283,7 +2283,11 @@ def _say_renamed(before: list[Env], now: list[Env], done: set[str]) -> None:
             "Nothing else about it has changed, and this needs no answer."
         )
         with contextlib.suppress(ssh.SshError):
-            tmux.post(env.id, agents.envelope(sender, f"every agent in {where}", said))
+            tmux.post(
+                env.id,
+                agents.envelope(sender, f"every agent in {where}", said),
+                sender=sender.env_id if sender else "",
+            )
 
     with ThreadPoolExecutor() as pool:
         list(pool.map(tell, told))
@@ -2612,7 +2616,9 @@ def send(
     def post(env: Env) -> list[tmux.Posted] | ssh.SshError:
         skip = sender.session if sender and mine and env.id == mine.id else ""
         try:
-            return tmux.post(env.id, message, only=only, skip=skip)
+            return tmux.post(
+                env.id, message, only=only, skip=skip, sender=sender.env_id if sender else ""
+            )
         except ssh.SshError as e:
             return e
 

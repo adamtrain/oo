@@ -378,6 +378,9 @@ class FleetScreen(Screen[None]):
         # The messages waiting on Claude for their gist, by their key, and whether some are
         # with it now. Once it can't be asked, the rest are read as they were written.
         self._ungisted: dict[str, list[Said]] = {}
+        # Every name each environment has gone by while oo's been open, for the ID of the
+        # environment a message from it under an old one is from.
+        self._went_by: dict[str, str] = {}
         self._gisting = False
         self._gist_warned = False
         self._swept: float | None = None  # when oo last forgot what nothing wants, if it has
@@ -571,24 +574,57 @@ class FleetScreen(Screen[None]):
         self._gist_some()
 
     def _sender(self, named: str) -> str | None:
-        """The ID of the environment a message says it's from, as its sender named it."""
+        """The ID of the environment a message says it's from, as its sender named it: now,
+        or since oo opened."""
         found = matches(self.envs, named, branch_prefix())
-        return found[0].id if len(found) == 1 else None
+        return found[0].id if len(found) == 1 else self._went_by.get(named)
+
+    def _names(self, env: Env) -> list[str]:
+        """Every name `env` can be called by right now."""
+        prefix = branch_prefix()
+        named = [agents.address(env, self.envs, prefix), env.branch, env.short_branch(prefix)]
+        return [name for name in [*named, env.name or ""] if name]
+
+    def _renamed(self) -> None:
+        """Have the messages call each environment what it's called now, and remember what
+        it's been called, for one sent under a name it's since dropped."""
+        names = self.heard.names
+        was = dict(names)
+        for env in self.envs:
+            names[env.id] = agents.address(env, self.envs, branch_prefix())
+            for name in self._names(env):
+                self._went_by[name] = env.id
+        if names != was:
+            for screen in self.app.screen_stack:
+                for line in screen.query(MessageLine):
+                    line.again()
+
+    def _old_names(self) -> dict[str, list[str]]:
+        """What each environment's been called since oo opened, besides what it is now."""
+        now = {env.id: set(self._names(env)) for env in self.envs}
+        old: dict[str, list[str]] = {}
+        for name, env_id in self._went_by.items():
+            if name not in now.get(env_id, {name}):
+                old.setdefault(env_id, []).append(name)
+        return old
 
     def _about(self) -> About:
         """Whose messages to show under the list: those to do with the environment the
         cursor is on, or every one in the group whose heading it's on."""
         prefix = branch_prefix()
+        old = self._old_names()
         if env := self.selected:
-            return about(render.names([env]), [env], prefix)
+            return about(render.names([env]), [env], prefix, *old.get(env.id, []))
         chosen = self._under_cursor()
         if not chosen.startswith(GROUP):
             return About()
         if group := self.selected_group:
             members = [e for e in self.envs if self.groups.of.get(e.id) == group]
-            return about(f"the group {group}", members, prefix, group)
+            more = [name for e in members for name in old.get(e.id, [])]
+            return about(f"the group {group}", members, prefix, group, *more)
         members = [e for e in self.envs if e.id not in self.groups.of]
-        return about("environments in no group", members, prefix)
+        more = [name for e in members for name in old.get(e.id, [])]
+        return about("environments in no group", members, prefix, *more)
 
     def _watch_over(self, env_id: str, watch: tmux.Watch) -> None:
         if self._watches.get(env_id) is watch:
@@ -605,7 +641,7 @@ class FleetScreen(Screen[None]):
             messages.again()  # it may have been one more copy, given somewhere else
             return
         if gist.wanted(said.by, said.to, said.body):
-            found = gist.key(said.by, said.to, said.body)
+            found = gist.key(said.said_by, said.said_to, said.body)
             if found in self.oo.gists:
                 said.summary = self.oo.gists[found][1]
             elif not self._gist_warned:
@@ -987,6 +1023,7 @@ class FleetScreen(Screen[None]):
         self.envs = envs
         self.groups.take(envs)
         self._answered = True
+        self._renamed()
         if self._problem:
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
@@ -1118,6 +1155,8 @@ class FleetScreen(Screen[None]):
         # Ona listing nothing at all is likelier you signed in somewhere else than every
         # environment gone, so nothing is forgotten on the strength of that.
         here = {env.id for env in self.envs}
+        if here:  # what an environment that's gone went by
+            self._went_by = {k: v for k, v in self._went_by.items() if v in here}
         # The sessions kept for an environment that's gone have nothing to come back in.
         orphans = (self.left.keys() - here) if here else set()
         sessions = sum(len(self.left.pop(env_id).sessions) for env_id in orphans)
@@ -2470,7 +2509,7 @@ class FleetScreen(Screen[None]):
 
     def action_log(self) -> None:
         where = lambda env: render.names([env])  # noqa: E731
-        whose = abouts(self.envs, self.groups.of, where, branch_prefix())
+        whose = abouts(self.envs, self.groups.of, where, branch_prefix(), self._old_names())
         self.app.push_screen(LogScreen(self.history, whose))
 
     def action_clear(self) -> None:

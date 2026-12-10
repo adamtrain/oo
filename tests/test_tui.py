@@ -5291,3 +5291,33 @@ def test_what_wants_you_in_a_stack_is_flagged_on_its_environments_row(world):
         ]
 
     drive(scenario, size=(140, 40))
+
+
+def test_messages_call_an_environment_what_its_called_now_and_follow_it_when_it_changes(world):
+    async def scenario(pilot: Pilot) -> None:
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, "Busy to idle."))
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        (line,) = lines_of(pilot)
+        assert (line.said.by, line.said.to) == ("busy oo-1", "idle oo-1")
+        # sam/busy moves to another branch, and the message goes with it.
+        renamed = {"1111-busy": "sam/busier"}
+        world.envs = [replace(e, branch=renamed.get(e.id, e.branch)) for e in world.envs]
+        await pilot.press("r")
+        await until(pilot, lambda: line.said.by == "busier oo-1", "the new name")
+        assert "busier oo-1 → idle oo-1" in reads(line)
+        await onto(pilot, "1111-busy")
+        assert bodies(pilot) == ["Busy to idle."]
+        assert fleet(pilot).query_one(Messages).border_title == (
+            "OOCP · messages to and from sam/busier"
+        )
+        # One sent under the name it had, heard of only now, is still from it.
+        sent(world, "2222-idle", "oo-2", from_agent(agents.YOU, "Sent before the move."))
+        # And one whose name says where it's from is, whatever it calls it.
+        mailed = from_agent(agents.YOU, "From nobody known.", address="who-knows")
+        world.mail["2222-idle"].append(
+            tmux.Mailed("oo-1", f"{datetime.now(UTC):%Y%m%dT%H%M%S}-1-99-from-1111-busy", mailed)
+        )
+        await until(pilot, lambda: len(lines_of(pilot)) == 3, "both")
+        assert bodies(pilot) == ["Busy to idle.", "From nobody known.", "Sent before the move."]
+
+    drive(scenario)

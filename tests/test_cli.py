@@ -1486,6 +1486,7 @@ class Box:
         self.started: list[tuple] = []
         self.told: list[tuple] = []
         self.posted: list[tuple] = []
+        self.senders: list[str] = []  # the environment each was sent from, by its ID
         self.calls: list[tuple[str, ...]] = []  # what Ona was asked to do
         self.starts = True  # whether Claude Code stays up once it's started
         self.begins = True  # whether it then gets as far as starting its conversation
@@ -1520,8 +1521,9 @@ def box(monkeypatch, tmp_path, calls):
     )
     monkeypatch.setattr(cli.time, "sleep", lambda seconds: None)
 
-    def post(env_id, said, *, only="", skip=""):
+    def post(env_id, said, *, only="", skip="", sender=""):
         box.posted.append((env_id, said, only, skip))
+        box.senders.append(sender)
         how = {"idle": tmux.TYPED_IN, "working": tmux.QUEUED, "": tmux.UNKNOWN}
         return [
             tmux.Posted(kept.name, how[kept.state], kept.label)
@@ -1634,6 +1636,8 @@ def test_a_session_that_sends_says_who_it_is_and_isnt_sent_its_own_message(box, 
     assert result.exit_code == 0, result.output
     [(_, said, _, skip)] = box.posted
     assert skip == "oo-1"
+    # Which environment it's from goes with it, as an ID, which renaming it doesn't change.
+    assert box.senders == ["11111111-aaaa"]
     assert said.startswith("[oo message] From: feat-10, session oo-1 (Claude 1). To: every agent")
     assert said.endswith('[To answer: oo send feat-10 -s oo-1 "…"   `oo guide` explains oo.]')
     assert "oo-1" not in result.stderr and "oo-2" in result.stderr

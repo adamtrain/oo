@@ -245,7 +245,8 @@ The bottom third of the list is what the Claude Code sessions in your environmen
 each other with [`oo send`](#sessions-that-work-together), and what you've sent them: OOCP,
 the oo communication protocol. It has only the messages to do with the environment the
 cursor is on, from it or to it, or, on a group's heading, with any environment in the group,
-and its title says whose they are. Each message is a line or two, of when it was sent, who
+and its title says whose they are. Each environment is called what it's called now, in messages from
+before too, and one that moves to another branch keeps its messages. Each message is a line or two, of when it was sent, who
 it's from, who it's to, and how it starts:
 
 ```

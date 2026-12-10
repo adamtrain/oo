@@ -173,7 +173,7 @@ def test_the_real_tmux_types_a_message_at_a_prompt_and_leaves_it_for_a_session_a
         state("oo-2", "working")
         state("oo-3", "waiting")  # oo-4 has no hooks to say what it's doing
         said = "[oo message] From: feat-10.\n\nThe API changed; it's `v2` now."
-        done = run(tmux.posting_script(skip="oo-3"), input=said)
+        done = run(tmux.posting_script(skip="oo-3", sender="1111-busy"), input=said)
         assert done.returncode == 0, done.stderr
         assert done.stdout.splitlines() == [
             "oo-1|typed|Agent 1",
@@ -193,6 +193,9 @@ def test_the_real_tmux_types_a_message_at_a_prompt_and_leaves_it_for_a_session_a
         # The one at work has it waiting, and nothing typed at it.
         [waiting] = (box / "oo-2" / "new").iterdir()
         assert waiting.read_text() == said and waiting.suffix == ".msg"
+        # Its name says which environment it's from, however that's called by then.
+        assert tmux.Mailed("oo-2", waiting.stem, said).sender == "1111-busy"
+        assert tmux.Mailed("oo-2", "20261210T090000-1-2", said).sender == ""
         assert "oo message" not in run(f"tmux -L {server} capture-pane -p -t oo-2").stdout
         # Its hooks hand it over the way Claude Code takes more to read after a tool, once.
         hooks = json.loads(tmux.hooks("oo-2"))["hooks"]

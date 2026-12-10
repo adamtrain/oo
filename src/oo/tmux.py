@@ -523,6 +523,12 @@ class Mailed:
     text: str  # all of it, as the session reads it
 
     @property
+    def sender(self) -> str:
+        """The ID of the environment it was sent from, where its name says: whatever that
+        environment's called now, or was called then."""
+        return self.id.partition(FROM)[2]
+
+    @property
     def when(self) -> datetime | None:
         try:
             sent = datetime.strptime(self.id.split("-")[0], "%Y%m%dT%H%M%S")
@@ -850,12 +856,18 @@ class Posted:
         return self.how in (TYPED_IN, QUEUED)
 
 
-def posting_script(only: str = "", skip: str = "") -> str:
+# What comes before the ID of the environment a message is from, at the end of its name.
+FROM = "-from-"
+
+
+def posting_script(only: str = "", skip: str = "", sender: str = "") -> str:
     """The shell that gives what's on its stdin to oo's sessions in an environment, as a
     message for each, and says what came of it: a line a session, of its name, how, and
     its label.
 
     That's every session, or just the one called `only`, and never the one called `skip`.
+    Each message's name ends with `sender`, the ID of the environment it's from, if it's
+    from one.
     One back at its prompt has it typed there and sent, as `oo tell` would. One in the
     middle of a turn can stop for a person's say-so at any moment, and what was typed would
     answer that instead, so nothing is typed: the message is left where the session's hooks
@@ -865,7 +877,7 @@ def posting_script(only: str = "", skip: str = "") -> str:
     tmux = f"tmux -L {SERVER} -f /dev/null"
     script = f"""said=$(cat)
 command -v tmux >/dev/null || {{ echo {shlex.quote(NO_TMUX_AT_ALL)} >&2; exit 127; }}
-only={shlex.quote(only)}; skip={shlex.quote(skip)}
+only={shlex.quote(only)}; skip={shlex.quote(skip)}; from={shlex.quote(sender)}
 option() {{ {tmux} show-options -t "=$1:" -qv "$2" 2>/dev/null; }}
 type_it() {{
   printf %s "$said" > "$box/seen/.$id" && mv "$box/seen/.$id" "$box/seen/$id.msg"
@@ -876,7 +888,8 @@ type_it() {{
 for s in $({tmux} list-sessions -F '#{{session_name}}' 2>/dev/null); do
   [ "$s" = "$skip" ] && continue
   [ -n "$only" ] && [ "$s" != "$only" ] && continue
-  state=$(option "$s" {STATE}); box="$HOME/{MAIL}/$s"; id="$(date -u +%Y%m%dT%H%M%S)-$$-$RANDOM"
+  state=$(option "$s" {STATE}); box="$HOME/{MAIL}/$s"
+  id="$(date -u +%Y%m%dT%H%M%S)-$$-$RANDOM${{from:+{FROM}$from}}"
   mkdir -p "$box/new" "$box/seen"
   how={BUSY}
   if [ "$state" = {IDLE} ]; then
@@ -897,13 +910,19 @@ done
 
 
 def post(
-    env_id: str, said: str, *, only: str = "", skip: str = "", timeout: float = 120
+    env_id: str,
+    said: str,
+    *,
+    only: str = "",
+    skip: str = "",
+    sender: str = "",
+    timeout: float = 120,
 ) -> list[Posted]:
     """Give `said` to oo's sessions in an environment as a message, and say what came of it
     for each. See `posting_script`."""
     found = ssh.capture(
         env_id,
-        posting_script(only, skip),
+        posting_script(only, skip, sender),
         data=said.encode(),
         failed="Couldn't leave the message in the environment.",
         timeout=timeout,

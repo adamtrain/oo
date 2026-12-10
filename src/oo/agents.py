@@ -35,6 +35,7 @@ class Sender:
     address: str
     session: str = ""
     label: str = ""
+    env_id: str = ""  # its environment's ID, which never changes, if it's in one of yours
 
     @property
     def shown(self) -> str:
