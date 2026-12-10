@@ -2053,6 +2053,17 @@ class FleetScreen(Screen[None]):
                 height = max(len(block_pulls), max(seats) + 1)
                 first = len(rows)
                 worked = set(theirs.values())
+                # The flag goes on an environment's own row: for a pull request in its stack
+                # that wants you, the one it's on, or else the nearest.
+                flags: set[int] = set()
+                for r in range(height):
+                    env = seats.get(r)
+                    if env and self._wants_you(env, own[env.id]):
+                        flags.add(r)
+                    pull = block_pulls[r] if r < len(block_pulls) else None
+                    address = self._address(block_envs[0], pull) if pull else ""
+                    if pull and any(not flag.good for flag in needs.get(address, [])):
+                        flags.add(self._nearest(seats, r))
                 for r in range(height):
                     env = seats.get(r)
                     pull = block_pulls[r] if r < len(block_pulls) else None
@@ -2080,10 +2091,7 @@ class FleetScreen(Screen[None]):
                             ),
                             *cells_right,
                         ]
-                    troubled = pull is not None and any(
-                        not flag.good for flag in needs.get(self._address(block_envs[0], pull), [])
-                    )
-                    wants = bool(env and self._wants_you(env, own[env.id])) or troubled
+                    wants = r in flags
                     flagged += wants
                     rows.append([Text(FLAG if wants else "", style=render.AMBER), *row])
                     if env:
@@ -2091,7 +2099,7 @@ class FleetScreen(Screen[None]):
                         stands.append(env.id)
                     else:
                         # It stands for the nearest environment in its stack.
-                        near = min(seats, key=lambda seat, r=r: (abs(seat - r), seat))
+                        near = self._nearest(seats, r)
                         keys.append(f"{block_envs[0].id}:{r}")
                         stands.append(seats[near].id)
                         lands[first + r] = first + near
@@ -2175,6 +2183,11 @@ class FleetScreen(Screen[None]):
 
                 block_envs.sort(key=place)
         return blocks
+
+    @staticmethod
+    def _nearest(seats: Mapping[int, Env], r: int) -> int:
+        """The row of a stack's nearest environment to its row `r`, the higher of two as near."""
+        return min(seats, key=lambda seat: (abs(seat - r), seat))
 
     @staticmethod
     def _bracket(r: int, height: int, pulled: bool) -> str:

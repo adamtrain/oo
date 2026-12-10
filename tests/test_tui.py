@@ -5274,3 +5274,20 @@ def test_where_claude_cant_put_them_another_way_messages_show_as_written(world):
         assert len(world.gisted) == 1
 
     drive(scenario)
+
+
+def test_what_wants_you_in_a_stack_is_flagged_on_its_environments_row(world):
+    bottom, middle, top = stacked(world)
+    failing = replace(top, checks=github.Checks("failing", failed=1))
+    world.github["1111-busy"] = replace(world.github["1111-busy"], stack=(bottom, middle, failing))
+
+    async def scenario(pilot: Pilot) -> None:
+        # #9's checks fail, and it's nobody's here, so it's sam/busy's to see to: the flag
+        # is beside sam/busy, and what's wrong beside #9.
+        assert [(row[0], row[1]) for row in rows(pilot)][:3] == [
+            ("", ""),
+            ("▲", "sam/busy"),
+            ("", ""),
+        ]
+
+    drive(scenario, size=(140, 40))
