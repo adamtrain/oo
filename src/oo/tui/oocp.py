@@ -4,10 +4,12 @@ one under them, as a chat has."""
 
 from __future__ import annotations
 
+import re
 from bisect import insort
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime, timedelta
+from functools import cache
 from typing import ClassVar
 
 from rich.console import Console, Group, RenderableType
@@ -27,6 +29,8 @@ from ..envs import Env
 from . import footer
 
 TITLE = "OOCP · messages between agents"
+# What it's headed while it has only what's to do with some of your environments.
+TITLE_OF = "OOCP · messages to and from {}"
 # How many messages are kept to show, and how far apart in time two copies of one message
 # to several agents can have been left and still be the one message.
 KEPT = 200
@@ -35,6 +39,7 @@ SAME = timedelta(minutes=5)
 BRIEF = 2
 SHUT, OPEN = "▸ ", "▾ "
 NONE_YET = "No messages yet."
+NONE_OF = "No messages to or from {} yet."
 # What the line to write a message on says while it's empty.
 WRITE = "Message your agents: enter sends it, tab picks who it's to"
 # Who a message you write can be for: every agent, the ones in a group's environments, the
@@ -110,6 +115,11 @@ class Said:
     # Every agent known to have been given it, by its environment and its session.
     reached: list[str] = field(default_factory=list)
     for_you: bool = False  # a session wrote it to you
+    # The IDs of the environments it's to do with: the one it came from, if that's known,
+    # and every one it was given in.
+    envs: set[str] = field(default_factory=set)
+    # What it comes down to, as Claude put it, for one agent's to others that's long.
+    summary: str = ""
 
     def _stamp(self, now: datetime | None = None) -> str:
         when, now = self.when.astimezone(), (now or datetime.now(UTC)).astimezone()
@@ -127,8 +137,13 @@ class Said:
         )
 
     def brief(self, width: int = 0, console: Console | None = None) -> Text:
-        """The start of it, in `BRIEF` lines of `width` at the most."""
-        line = self._head(SHUT).append("  ").append(" ".join(self.body.split()))
+        """The start of it, in `BRIEF` lines of `width` at the most: what it comes down to,
+        in italics, where Claude has said."""
+        line = self._head(SHUT).append("  ")
+        if self.summary:
+            line.append(" ".join(self.summary.split()), style="italic")
+        else:
+            line.append(" ".join(self.body.split()))
         if console is None or width < 20:
             return line
         lines = line.wrap(console, width)
@@ -152,6 +167,58 @@ class Said:
         return f"✉ {self.by} → {self.to}: {' '.join(self.body.split())}"
 
 
+@cache
+def _named(name: str) -> re.Pattern[str]:
+    """`name` as a word of its own, not part of a longer branch or name."""
+    return re.compile(rf"(?<![\w/.-]){re.escape(name)}(?![\w/-])", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class About:
+    """Whose messages and doings to show: one environment's, a group's, or everybody's.
+    `ids` are the environments', and `names` what a line of the log may call them."""
+
+    label: str = ""  # nothing for everybody's
+    ids: frozenset[str] = frozenset()
+    names: tuple[str, ...] = ()
+
+    @property
+    def everybody(self) -> bool:
+        return not self.label
+
+    def heard(self, said: Said) -> bool:
+        """Whether `said` is to do with these environments: from or to any of them."""
+        return self.everybody or bool(self.ids & said.envs)
+
+    def done(self, line: str) -> bool:
+        """Whether a line of the log is about these environments: names one of them."""
+        return self.everybody or any(_named(name).search(line) for name in self.names)
+
+
+def about(label: str, envs: Sequence[Env], prefix: str, *more: str) -> About:
+    """What's to do with `envs`, called `label`, and also with what's in `more`."""
+    names: dict[str, None] = dict.fromkeys(more)
+    for env in envs:
+        for name in (env.branch, env.short_branch(prefix), env.name or "", env.id[:8]):
+            if name:
+                names[name] = None
+    return About(label, frozenset(env.id for env in envs), tuple(names))
+
+
+def abouts(
+    envs: Sequence[Env], groups: Mapping[str, str], where: Callable[[Env], str], prefix: str
+) -> list[About]:
+    """Every way the log can be narrowed: to nothing, each group, and each environment.
+    `groups` is the group of each environment that's in one, by its ID."""
+    found = [About()]
+    for group in sorted(set(groups.values()), key=str.lower):
+        members = [env for env in envs if groups.get(env.id) == group]
+        found.append(about(f"group {group}", members, prefix, group))
+    for env in sorted(envs, key=where):
+        found.append(about(where(env), [env], prefix))
+    return found
+
+
 class Heard:
     """Every message the watches on your environments have told of, oldest first, each once."""
 
@@ -168,10 +235,17 @@ class Heard:
         self._wide.clear()
         self._since = since
 
-    def take(self, env_id: str, where: str, mailed: tmux.Mailed) -> Said | None:
+    def take(
+        self,
+        env_id: str,
+        where: str,
+        mailed: tmux.Mailed,
+        sender: Callable[[str], str | None] = lambda _: None,
+    ) -> Said | None:
         """Take in a message a session in the environment at `where` was sent. Returns it if
         it's new: not one already told of, and not one more agent's copy of a message that
-        went to several, which is added to who that one reached."""
+        went to several, which is added to who that one reached. `sender` is the ID of the
+        environment a message says it's from, as it names it, if that's one of yours."""
         key = (env_id, mailed.session, mailed.id)
         read = agents.read(mailed.text)
         if key in self._told or read is None:
@@ -181,7 +255,7 @@ class Heard:
         if when < self._since:
             return None
         if mailed.session == tmux.FOR_PERSON:
-            said = Said(when, read.by, "you", read.body, for_you=True)
+            said = Said(when, read.by, "you", read.body, for_you=True, envs={env_id})
             insort(self.said, said, key=lambda each: each.when)
             del self.said[:-KEPT]
             return said if said in self.said else None
@@ -191,8 +265,11 @@ class Heard:
         # The same words to an agent that has had them are the same thing said again.
         if same and who not in same.reached and abs(same.when - when) < SAME:
             same.reached.append(who)
+            same.envs.add(env_id)
             return None
-        said = Said(when, read.by, _to(read.to, who), read.body, [who])
+        said = Said(when, read.by, _to(read.to, who), read.body, [who], envs={env_id})
+        if read.sender and (found := sender(read.sender)):
+            said.envs.add(found)
         if wide:
             self._wide[mailed.text] = said
         insort(self.said, said, key=lambda each: each.when)
@@ -227,6 +304,11 @@ class MessageLine(Static):
         else:
             self.update(self.said.brief(self.size.width, self.app.console))
 
+    def again(self) -> None:
+        """Show it anew: it may have a gist since."""
+        if not self.open:
+            self._show()
+
     def toggle(self) -> None:
         self.open = not self.open
         self.set_class(not self.open, "-shut")
@@ -252,14 +334,15 @@ class ToScreen(ModalScreen[Choice | None]):
         Binding("shift+tab", "move(-1)", show=False, priority=True),
     ]
 
-    def __init__(self, choices: Sequence[Choice], current: To):
+    def __init__(self, choices: Sequence[Choice], current: To, heading: str = "Who it's to"):
         super().__init__()
         self.choices = list(choices)
         self.current = current
+        self.heading = heading
 
     def compose(self) -> ComposeResult:
         with Vertical(classes="box fit"):
-            yield Label("Who it's to", classes="title")
+            yield Label(self.heading, classes="title")
             options = [
                 Option(self._prompt(i, lit=False), id=f"to{i}") for i in range(len(self.choices))
             ]
@@ -351,6 +434,7 @@ class Messages(Vertical):
     def __init__(self, id: str | None = None):
         super().__init__(id=id)
         self.to = Choice(To(), "all", "")
+        self.about = About()  # whose are showing
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="said", can_focus=False):
@@ -362,9 +446,43 @@ class Messages(Vertical):
     def on_mount(self) -> None:
         self.border_title = TITLE
 
+    def show(self, about: About) -> None:
+        """Show only the messages to do with `about`, or all of them."""
+        if about == self.about:
+            return
+        self.about = about
+        self.border_title = TITLE if about.everybody else TITLE_OF.format(about.label)
+        for none in self.query("#none-yet").results(Static):
+            none.update(self._none())  # it says whose there are none of
+        self.again()
+        self.query_one("#said", VerticalScroll).scroll_end(animate=False)
+
+    def again(self) -> None:
+        """Have the messages that are showing be the ones to do with whose are: one more
+        environment may have been given one since."""
+        for line in self.query(MessageLine):
+            line.display = self.about.heard(line.said)
+        self._none_yet()
+
+    def _none_yet(self) -> None:
+        """Say there are none, while there are none showing, and not once there are."""
+        scroll = self.query_one("#said", VerticalScroll)
+        some = any(line.display for line in scroll.query(MessageLine))
+        if some:
+            scroll.query("#none-yet").remove()
+        elif not scroll.query("#none-yet"):
+            none = Static(self._none(), id="none-yet", markup=False)
+            if scroll.children:
+                scroll.mount(none, before=0)
+            else:
+                scroll.mount(none)
+
+    def _none(self) -> str:
+        return NONE_YET if self.about.everybody else NONE_OF.format(self.about.label)
+
     def add(self, said: Said, heard: Heard) -> None:
-        """Show a message `heard` has just taken in, where it falls among the others."""
-        self.query("#none-yet").remove()
+        """Show a message `heard` has just taken in, where it falls among the others, if
+        it's to do with whose are showing."""
         scroll = self.query_one("#said", VerticalScroll)
         at_end = scroll.scroll_y >= scroll.max_scroll_y
         lines = {id(line.said): line for line in self.query(MessageLine)}
@@ -373,7 +491,10 @@ class Messages(Vertical):
                 line.remove()  # it's older than what's kept
         after = heard.said[heard.said.index(said) + 1 :]
         following = next((lines[id(each)] for each in after if id(each) in lines), None)
-        scroll.mount(MessageLine(said), before=following)
+        line = MessageLine(said)
+        line.display = self.about.heard(said)
+        scroll.mount(line, before=following)
+        self._none_yet()
         if at_end:
             scroll.scroll_end(animate=False)
 
@@ -381,8 +502,7 @@ class Messages(Vertical):
         """Take every message away, leaving what's shown while there are none."""
         scroll = self.query_one("#said", VerticalScroll)
         scroll.query(MessageLine).remove()
-        if not scroll.query("#none-yet"):
-            scroll.mount(Static(NONE_YET, id="none-yet", markup=False))
+        self._none_yet()
 
     @property
     def writing(self) -> bool:

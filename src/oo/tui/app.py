@@ -31,6 +31,7 @@ from .. import (
     agents,
     attention,
     claude,
+    gist,
     github,
     judge,
     ona,
@@ -43,7 +44,7 @@ from .. import (
 )
 from ..buildkite import Keeper, Kept
 from ..cli import ACTIVE
-from ..envs import Env, branch_prefix, by_branch, clean_group
+from ..envs import Env, branch_prefix, by_branch, clean_group, matches
 from ..github import BranchStatus, GitHubError, NoGh, PullRequest
 from ..groups import fitted
 from ..groups import move as move_groups
@@ -66,7 +67,7 @@ from .modals import (
     everyone,
 )
 from .new import NewScreen
-from .oocp import Heard, Messages, Said, ToScreen, recipients
+from .oocp import About, Heard, MessageLine, Messages, Said, ToScreen, about, abouts, recipients
 from .results import ResultsScreen
 from .terminal import TerminalScreen
 from .writing import tilde
@@ -80,6 +81,8 @@ QUEUED_EVERY = 30.0
 # it's done it goes on holding.
 SWEEP_EVERY = 15 * 60.0
 HISTORY = 2000
+# How long the gist of a message is kept for, once it's been sent.
+GISTS_FOR = timedelta(days=30)
 # How long before oo opened a message can have been sent and still count as sent while it
 # was open, for the clocks of two machines never quite agree.
 RECENT = timedelta(seconds=30)
@@ -370,6 +373,11 @@ class FleetScreen(Screen[None]):
         # The comments programs have left that are with Claude to be judged just now, by ID.
         self._judging: set[str] = set()
         self._judge_warned = False
+        # The messages waiting on Claude for their gist, by their key, and whether some are
+        # with it now. Once it can't be asked, the rest are read as they were written.
+        self._ungisted: dict[str, list[Said]] = {}
+        self._gisting = False
+        self._gist_warned = False
         self._swept: float | None = None  # when oo last forgot what nothing wants, if it has
         # The watch kept on the Claude Code sessions of each running environment, by its ID.
         self._watches: dict[str, tmux.Watch] = {}
@@ -511,6 +519,75 @@ class FleetScreen(Screen[None]):
         finally:
             self.on_ui(self._watch_over, env.id, watch)
 
+    # What agents send each other, which Claude puts in a line or two for the messages
+    # under the list and the log. Until it has, they show the start of what was written.
+
+    def _gist_some(self) -> None:
+        """Have Claude give the newest messages waiting their gist, off to one side, if it
+        isn't already busy with some."""
+        if self._gisting or not self._ungisted:
+            return
+        newest = sorted(self._ungisted.items(), key=lambda each: each[1][-1].when)
+        due = [(k, s[0].by, s[0].to, s[0].body) for k, s in newest[-gist.AT_ONCE :]]
+        self._gisting = True
+        self.spawn(partial(self._gist, due))
+
+    def _gist(self, due: list[tuple[str, str, str, str]]) -> None:
+        """Ask Claude. Runs off to one side."""
+        try:
+            found = gist.gist(due)
+        except gist.GistError as e:
+            self.on_ui(self._gist_failed, str(e))
+            return
+        self.on_ui(self._gisted, {k for k, *_ in due}, found)
+
+    def _gist_failed(self, why: str) -> None:
+        self._gisting = False
+        self._ungisted.clear()
+        if not self._gist_warned:  # once a sitting is enough
+            self._gist_warned = True
+            said = "Couldn't have Claude put your agents' messages in a line or two"
+            self.log_line(render.warning_line(said), why)
+
+    def _gisted(self, asked: set[str], found: dict[str, str]) -> None:
+        """Show each message's gist where it is, keep it, and go on to the next ones. One
+        Claude gave none of is read as it was written."""
+        self._gisting = False
+        changed: list[Said] = []
+        for k in asked:
+            for said in self._ungisted.pop(k, []):
+                if k in found:
+                    said.summary = found[k]
+                    changed.append(said)
+                    self.oo.gists[k] = (said.when.isoformat(), found[k])
+        if found:
+            store.save_gists(self.oo.gists, gist.ASKED)
+        for screen in self.app.screen_stack:
+            for line in screen.query(MessageLine):
+                if any(line.said is said for said in changed):
+                    line.again()
+        self._gist_some()
+
+    def _sender(self, named: str) -> str | None:
+        """The ID of the environment a message says it's from, as its sender named it."""
+        found = matches(self.envs, named, branch_prefix())
+        return found[0].id if len(found) == 1 else None
+
+    def _about(self) -> About:
+        """Whose messages to show under the list: those to do with the environment the
+        cursor is on, or every one in the group whose heading it's on."""
+        prefix = branch_prefix()
+        if env := self.selected:
+            return about(render.names([env]), [env], prefix)
+        chosen = self._under_cursor()
+        if not chosen.startswith(GROUP):
+            return About()
+        if group := self.selected_group:
+            members = [e for e in self.envs if self.groups.of.get(e.id) == group]
+            return about(f"the group {group}", members, prefix, group)
+        members = [e for e in self.envs if e.id not in self.groups.of]
+        return about("environments in no group", members, prefix)
+
     def _watch_over(self, env_id: str, watch: tmux.Watch) -> None:
         if self._watches.get(env_id) is watch:
             del self._watches[env_id]
@@ -520,10 +597,19 @@ class FleetScreen(Screen[None]):
         and put it in the log if it was sent while oo was open."""
         env = next((env for env in self.envs if env.id == env_id), None)
         where = agents.address(env, self.envs, branch_prefix()) if env else env_id[:8]
-        said = self.heard.take(env_id, where, mailed)
+        said = self.heard.take(env_id, where, mailed, self._sender)
+        messages = self.query_one(Messages)
         if said is None:
+            messages.again()  # it may have been one more copy, given somewhere else
             return
-        self.query_one(Messages).add(said, self.heard)
+        if gist.wanted(said.by, said.to, said.body):
+            found = gist.key(said.by, said.to, said.body)
+            if found in self.oo.gists:
+                said.summary = self.oo.gists[found][1]
+            elif not self._gist_warned:
+                self._ungisted.setdefault(found, []).append(said)
+                self._gist_some()
+        messages.add(said, self.heard)
         if said.when >= self._opened - RECENT:
             self.history.append(said)
             del self.history[:-HISTORY]
@@ -1002,6 +1088,13 @@ class FleetScreen(Screen[None]):
             return
         self._swept = now
         self._bk_warned &= {env.id for env in self.envs}
+        # A message is only shown for so long, and its gist with it.
+        old = (datetime.now(UTC) - GISTS_FOR).isoformat()
+        gists = self.oo.gists
+        if stale := [k for k, (sent, _) in gists.items() if sent < old]:
+            for k in stale:
+                del gists[k]
+            store.save_gists(gists, gist.ASKED)
         if len(self.ran) > store.REMEMBERED:
             # As many as are kept between sittings, and whatever is still going.
             older = [ran for ran in self.ran[: -store.REMEMBERED] if ran.state == store.WORKING]
@@ -2199,8 +2292,10 @@ class FleetScreen(Screen[None]):
 
     @on(DataTable.RowHighlighted)
     def describe(self) -> None:
-        """Say more about the environment the cursor is on, under the list."""
+        """Say more about the environment the cursor is on, under the list, and show only
+        the messages to do with it."""
         self._keys()
+        self.query_one(Messages).show(self._about())
         detail = self.query_one("#detail", Static)
         detail.border_title = self._queues()
         env = self.selected
@@ -2327,7 +2422,9 @@ class FleetScreen(Screen[None]):
         del self.history[:-HISTORY]  # oo can be left open for weeks
 
     def action_log(self) -> None:
-        self.app.push_screen(LogScreen(self.history))
+        where = lambda env: render.names([env])  # noqa: E731
+        whose = abouts(self.envs, self.groups.of, where, branch_prefix())
+        self.app.push_screen(LogScreen(self.history, whose))
 
     def action_clear(self) -> None:
         """Empty the log and the messages under the list, and delete the messages in every
@@ -2339,6 +2436,10 @@ class FleetScreen(Screen[None]):
         store.save_cleared(self.cleared)
         self.history.clear()
         self.heard.clear(self.cleared)
+        self._ungisted.clear()
+        if self.oo.gists:  # the messages they're of are gone
+            self.oo.gists.clear()
+            store.save_gists(self.oo.gists, gist.ASKED)
         self.query_one(Messages).clear()
         for env in self.envs:
             if env.running:
@@ -3044,6 +3145,9 @@ class OoApp(App[None]):
         # What Claude has made of the comments programs left, which is kept between runs,
         # and what's been taken to want you because it couldn't be asked, which isn't.
         self.judged: dict[str, tuple[str, bool]] = store.load_judged(judge.ASKED)
+        # The gist of each message your agents sent each other, by its key: when it was
+        # sent, and what it comes down to.
+        self.gists: dict[str, tuple[str, str]] = store.load_gists(gist.ASKED)
         self.assumed: dict[str, tuple[str, bool]] = {}
 
     def verdicts(self) -> dict[str, tuple[str, bool]]:

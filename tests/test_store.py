@@ -85,6 +85,20 @@ def test_what_was_made_of_what_bots_said_is_kept(folder):
     assert store.load_judged("abc") == {}
 
 
+def test_the_gist_of_each_message_is_kept_under_the_instructions_it_was_written_with(folder):
+    assert store.load_gists("abc") == {}
+    gists = {"k1": ("2026-12-09T09:00:00+00:00", "Rebased; pages now.")}
+    store.save_gists(gists, "abc")
+    assert store.load_gists("abc") == gists
+    assert json.loads((folder / "gists.json").read_text())["gists"]["k1"] == {
+        "sent": "2026-12-09T09:00:00+00:00",
+        "gist": "Rebased; pages now.",
+    }
+    assert store.load_gists("xyz") == {}
+    store._write("gists.json", {"asked": "abc", "gists": {"k1": {"sent": 1}, "k2": 3}})
+    assert store.load_gists("abc") == {}
+
+
 def test_tidying_clears_only_what_a_cut_short_write_left_long_ago(folder):
     assert store.tidy() == 0  # with no folder yet, there's nothing to clear
     (folder / "review").mkdir(parents=True)

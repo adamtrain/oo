@@ -17,6 +17,7 @@ import textual.app
 import textual.pilot
 from conftest import raw_env
 from rich.console import Console
+from rich.text import Text
 from textual.coordinate import Coordinate
 from textual.pilot import Pilot
 from textual.widgets import (
@@ -42,6 +43,7 @@ from oo import (
     changes,
     claude,
     cli,
+    gist,
     github,
     headless,
     judge,
@@ -261,6 +263,11 @@ class World:
         self.said: dict[str, github.Said] = {}
         self.wants: dict[str, bool] = {}
         self.cant_judge = ""
+        # The gist Claude gives each message by what it says, every lot it was asked about,
+        # and why it can't be asked, if it can't.
+        self.gists: dict[str, str] = {}
+        self.gisted: list[list[str]] = []
+        self.cant_gist = ""
         # The threads, comments and pull requests GitHub says are done with, and each lot
         # of them it was asked about.
         self.over: set[str] = set()
@@ -295,6 +302,12 @@ class World:
         if self.cant_judge:
             raise judge.JudgeError(self.cant_judge)
         return {comment.id: self.wants.get(comment.id, True) for comment in comments}
+
+    def gist(self, messages, timeout=90):
+        self.gisted.append([body for _, _, _, body in messages])
+        if self.cant_gist:
+            raise gist.GistError(self.cant_gist)
+        return {key: self.gists[body] for key, _, _, body in messages if body in self.gists}
 
     def done_with(self, asked):
         self.swept.append(set(asked))
@@ -431,6 +444,7 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(github, "over", world.done_with)
     monkeypatch.setattr(github, "closed", world.done_with)
     monkeypatch.setattr(judge, "judge", world.judge)
+    monkeypatch.setattr(gist, "gist", world.gist)
     monkeypatch.setattr(github, "detail", world.detail)
     monkeypatch.setattr(github, "update_branch", world.update_branch)
     monkeypatch.setattr(github, "auto_merge", world.auto_merge)
@@ -4316,9 +4330,10 @@ def test_the_messages_agents_send_show_under_the_list_two_lines_each_until_click
 
     async def scenario(pilot: Pilot) -> None:
         panel = fleet(pilot).query_one(Messages)
-        assert panel.display and panel.border_title == "OOCP · messages between agents"
+        # It has only what's to do with the environment the cursor is on.
+        assert panel.display and panel.border_title == "OOCP · messages to and from sam/busy"
         # With none yet, it says so, and the line under them says how one is sent.
-        assert str(panel.query_one("#none-yet").render()) == "No messages yet."
+        assert str(panel.query_one("#none-yet").render()) == "No messages to or from sam/busy yet."
         write = panel.query_one(Write)
         assert write.placeholder == "Message your agents: enter sends it, tab picks who it's to"
         assert going_to(panel) == "<all>"
@@ -4647,7 +4662,7 @@ def test_c_clears_the_log_and_the_messages_and_what_was_sent_before_stays_out(wo
         await pilot.press("C")
         await pilot.pause()
         assert fleet(pilot).history == [] and lines_of(pilot) == []
-        assert str(panel.query_one("#none-yet").render()) == "No messages yet."
+        assert str(panel.query_one("#none-yet").render()) == "No messages to or from sam/busy yet."
         # One sent before it was cleared, only heard of now, stays out; a new one comes in.
         sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "From before."), before)
         sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Checks are green."))
@@ -4942,5 +4957,162 @@ def test_an_environment_on_no_stack_has_no_way_to_open_one(world):
         await pilot.press("P")  # just a bell
         await settle(pilot)
         assert pilot.app.screen is asked and world.opened == []
+
+    drive(scenario)
+
+
+async def onto(pilot: Pilot, stands: str) -> None:
+    """Put the cursor on the row that stands for an environment's ID, or a group's heading."""
+    fleet(pilot).query_one(EnvTable).move_cursor(row=fleet(pilot)._stands.index(stands))
+    await pilot.pause()
+
+
+def bodies(pilot: Pilot) -> list[str]:
+    """What the messages showing under the list say."""
+    return sorted(line.said.body for line in lines_of(pilot) if line.display)
+
+
+def test_the_messages_under_the_list_are_those_to_do_with_what_the_cursor_is_on(world):
+    grouped(world, "Exports epic", "2222-idle", "3333-work")
+    world.envs = [replace(e, phase="running") if e.id == "3333-work" else e for e in world.envs]
+
+    async def scenario(pilot: Pilot) -> None:
+        panel = fleet(pilot).query_one(Messages)
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, "Busy to idle."))
+        sent(world, "3333-work", "oo-1", from_agent(agents.YOU, "Idle to work.", address="idle"))
+        sent(world, "1111-busy", tmux.FOR_PERSON, from_agent(agents.TO_PERSON, "Busy to you."))
+        await until(pilot, lambda: len(lines_of(pilot)) == 3, "the messages")
+        await onto(pilot, "1111-busy")
+        # Those from it and those to it.
+        assert bodies(pilot) == ["Busy to idle.", "Busy to you."]
+        assert panel.border_title == "OOCP · messages to and from sam/busy"
+        await onto(pilot, "3333-work")
+        assert bodies(pilot) == ["Idle to work."]
+        await onto(pilot, "2222-idle")
+        assert bodies(pilot) == ["Busy to idle.", "Idle to work."]
+        # A group's heading has what's to do with any in it.
+        await onto(pilot, "group:Exports epic")
+        assert bodies(pilot) == ["Busy to idle.", "Idle to work."]
+        assert panel.border_title == "OOCP · messages to and from the group Exports epic"
+        # Where there are none, it says so. One more agent given a message that went to
+        # several brings it in where that one is.
+        await onto(pilot, "3333-work")
+        sent(world, "2222-idle", "oo-1", from_agent(agents.EVERYONE, "To all of them."))
+        await until(pilot, lambda: len(lines_of(pilot)) == 4, "the message to all")
+        assert bodies(pilot) == ["Idle to work."]
+        sent(world, "3333-work", "oo-1", from_agent(agents.EVERYONE, "To all of them."))
+        await until(pilot, lambda: len(bodies(pilot)) == 2, "it to show")
+        assert len(lines_of(pilot)) == 4  # one message, given in both
+        world.mail.clear()
+        await onto(pilot, "4444-done")
+        assert bodies(pilot) == []
+        assert str(panel.query_one("#none-yet").render()) == (
+            "No messages to or from sam/wrapped yet."
+        )
+        await onto(pilot, "1111-busy")
+        await pilot.pause()
+        assert not panel.query("#none-yet")
+
+    drive(scenario)
+
+
+def test_the_log_is_searched_with_slash_and_narrowed_with_tab(world):
+    async def scenario(pilot: Pilot) -> None:
+        screen = fleet(pilot)
+        screen.log_line(Text("Started sam/busy"))
+        screen.log_line(Text("Stopped sam/idle"), "It had been idle for 3h")
+        screen.log_line(Text("Deleted sam/wrapped"))
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, "Rebased the export job."))
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        await pilot.press("L")
+        log = pilot.app.screen
+        assert isinstance(log, LogScreen)
+        shown = lambda: "\n".join(  # noqa: E731
+            str(each.render()) if not isinstance(each, MessageLine) else str(each.said)
+            for each in log.query_one("#entries").children
+        )
+        assert "Started sam/busy" in shown() and "Deleted sam/wrapped" in shown()
+        # / searches: each word's letters in order, in one word of what's there.
+        await pilot.press("slash", *"stp idl")
+        await pilot.pause()
+        assert shown() == "Stopped sam/idle\n  It had been idle for 3h"
+        await pilot.press("enter")  # what's searched for stays, and keys are the log's again
+        assert pilot.app.screen is log and not log.query_one("#search").has_focus
+        await pilot.press("slash", "escape")  # and Esc lets it all back
+        await pilot.pause()
+        assert "Started sam/busy" in shown()
+        # Tab narrows it to what's to do with one environment or group, messages and all.
+        await pilot.press("tab")
+        whose = pilot.app.screen
+        assert isinstance(whose, ToScreen) and whose.heading == "Whose to show"
+        assert [c.label for c in whose.choices] == [
+            "everything",
+            "sam/busy",
+            "sam/idle",
+            "sam/work",
+            "sam/wrapped",
+        ]
+        await pilot.press("down", "down", "enter")
+        await pilot.pause()
+        assert str(log.query_one("#log-title", Label).render()) == "What oo has done · sam/idle"
+        assert shown() == (
+            "Stopped sam/idle\n  It had been idle for 3h\n"
+            "✉ busy oo-1 → idle oo-1: Rebased the export job."
+        )
+        await pilot.press("x")
+        assert pilot.app.screen is fleet(pilot)
+
+    drive(scenario)
+
+
+LONG = "I've rebased sam/idle onto main and the export job pages its results now. " * 4
+
+
+def test_what_agents_send_each_other_shows_as_claude_puts_it_in_italics(world):
+    world.gists[LONG.strip()] = "Rebased sam/idle; the export job pages now."
+
+    async def scenario(pilot: Pilot) -> None:
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, LONG))
+        # What's from you, or to you, is never put another way.
+        sent(world, "1111-busy", tmux.FOR_PERSON, from_agent(agents.TO_PERSON, LONG))
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "the messages")
+        (yours,) = [line for line in lines_of(pilot) if line.said.for_you]
+        (line,) = [line for line in lines_of(pilot) if not line.said.for_you]
+        await until(pilot, lambda: line.said.summary, "its gist")
+        assert world.gisted == [[LONG.strip()]]
+        await pilot.pause()
+        assert reads(line).endswith(
+            "busy oo-1 → idle oo-1  Rebased sam/idle; the export job pages now."
+        )
+        italic = [span for span in line.content.spans if "italic" in str(span.style)]
+        assert italic and line.content.plain[italic[0].start :].startswith("Rebased sam/idle;")
+        assert not yours.said.summary
+        # A click shows what was written.
+        line.toggle()
+        await pilot.pause()
+        assert "the export job pages its results now." in reads(line)
+        # It's kept, so it isn't asked for again.
+        assert store.load_gists(gist.ASKED) == {
+            gist.key("busy oo-1", "idle oo-1", LONG.strip()): (
+                line.said.when.isoformat(),
+                "Rebased sam/idle; the export job pages now.",
+            )
+        }
+
+    drive(scenario)
+
+
+def test_where_claude_cant_put_them_another_way_messages_show_as_written(world):
+    world.cant_gist = "Claude Code isn't installed on this machine."
+
+    async def scenario(pilot: Pilot) -> None:
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, LONG))
+        await until(pilot, lambda: "Couldn't have Claude" in logged(pilot), "the warning")
+        (line,) = lines_of(pilot)
+        assert not line.said.summary and "I've rebased sam/idle" in reads(line)
+        # Once a sitting: it isn't asked again.
+        sent(world, "2222-idle", "oo-1", from_agent(agents.YOU, LONG + "Again."))
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "the next one")
+        assert len(world.gisted) == 1
 
     drive(scenario)

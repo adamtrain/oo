@@ -28,6 +28,7 @@ IGNORED = "ignored.json"
 JUDGED = "judged.json"
 MANUAL = "manual.json"
 STACKED = "stacked.json"
+GISTS = "gists.json"
 RAN = "ran.json"
 ASLEEP = "asleep.json"
 SESSIONS = "sessions.json"
@@ -239,6 +240,25 @@ def save_judged(judged: dict[str, tuple[str, bool]], asked: str) -> None:
     """Keep what's been made of them, with which instructions Claude was `asked` under."""
     kept = {comment: {"written": at, "wants": wants} for comment, (at, wants) in judged.items()}
     _write(JUDGED, {"asked": asked, "comments": kept})
+
+
+def load_gists(asked: str) -> dict[str, tuple[str, str]]:
+    """The gist Claude gave each message your agents sent each other, by the message's key:
+    when it was sent, and its gist. They're all nothing once Claude is `asked` differently."""
+    file = _read(GISTS)
+    gists = file.get("gists") if file.get("asked") == asked else None
+    found = {}
+    for message, kept in (gists if isinstance(gists, dict) else {}).items():
+        sent, said = (kept.get("sent"), kept.get("gist")) if isinstance(kept, dict) else (0, 0)
+        if isinstance(sent, str) and isinstance(said, str):
+            found[message] = (sent, said)
+    return found
+
+
+def save_gists(gists: dict[str, tuple[str, str]], asked: str) -> None:
+    """Keep the gists, with which instructions Claude was `asked` under."""
+    kept = {message: {"sent": sent, "gist": said} for message, (sent, said) in gists.items()}
+    _write(GISTS, {"asked": asked, "gists": kept})
 
 
 def load_manual() -> set[str]:

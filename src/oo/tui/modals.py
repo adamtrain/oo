@@ -2,8 +2,9 @@
 
 from __future__ import annotations
 
+import re
 import shutil
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import ClassVar
 
 from rich.text import Text
@@ -19,7 +20,7 @@ from .. import attention, prompts, render
 from ..github import MERGE, REBASE, SITE, Remark
 from ..store import Settings
 from . import footer
-from .oocp import MessageLine, Said
+from .oocp import ALL, ENV, GROUP, About, Choice, MessageLine, Said, To, ToScreen
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -755,39 +756,191 @@ class NameScreen(ModalScreen[str | None]):
         self.dismiss(None)
 
 
+# What the log's search looks for while nothing's typed in it.
+LOOK_FOR = "Search: a few letters of each word you're after, in order"
+WORD = re.compile(r"\S+")
+
+
+def found(search: str, text: str) -> list[tuple[int, int]] | None:
+    """Where in `text` what's searched for is, as spans to light up, or None if it isn't.
+
+    Each word searched for has to be in one word of `text`: as it's typed if it's there,
+    or else as its letters in order with others between, as `bsy` is in `sam/busy`.
+    """
+    spans: list[tuple[int, int]] = []
+    for term in search.lower().split():
+        spans_of = None
+        for word in WORD.finditer(text):
+            lowered = word.group().lower()
+            if (at := lowered.find(term)) >= 0:
+                spans_of = [(word.start() + at, word.start() + at + len(term))]
+                break
+            letters, i = [], 0
+            for at, char in enumerate(lowered):
+                if i < len(term) and char == term[i]:
+                    letters.append((word.start() + at, word.start() + at + 1))
+                    i += 1
+            if i == len(term):
+                spans_of = letters
+                break
+        if spans_of is None:
+            return None
+        spans.extend(spans_of)
+    return spans
+
+
+class Search(Input):
+    """What the log is searched for. Esc stops searching it."""
+
+    BINDINGS: ClassVar[list[BindingType]] = [Binding("escape", "leave", show=False)]
+
+    def action_leave(self) -> None:
+        if isinstance(self.screen, LogScreen):
+            self.screen.leave_search()
+
+
 class LogScreen(ModalScreen[None]):
     """Everything oo has said it did since it opened, and every message your agents were
     sent in that time, oldest first. A message is its first two lines until it's clicked.
-    Any key puts the log away."""
 
-    def __init__(self, history: list[str | Said]):
+    / searches it, and Tab narrows it to what's to do with one environment or group: one
+    of `abouts`. Any other key puts the log away.
+    """
+
+    BINDINGS: ClassVar[list[BindingType]] = [
+        Binding("tab", "whose", show=False, priority=True),
+    ]
+    AUTO_FOCUS = None  # the search, only once it's asked for
+
+    def __init__(self, history: list[str | Said], abouts: Sequence[About] = ()):
         super().__init__()
         self.history = history
+        self.abouts = list(abouts) or [About()]
+        self.about = About()
+        self.search = ""
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(classes="box wide", can_focus=False):
-            yield Label("What oo has done", classes="title")
-            if not self.history:
-                yield Static("Nothing yet.", classes="history")
-            lines: list[str] = []
-            for entry in self.history:
-                if isinstance(entry, str):
-                    lines.append(entry)
-                    continue
-                if lines:
-                    yield Static(Text("\n".join(lines)), classes="history")
-                    lines = []
-                yield MessageLine(entry)
-            if lines:
-                yield Static(Text("\n".join(lines)), classes="history")
-            keys = [("any key", "close")]
+            yield Label("What oo has done", classes="title", id="log-title")
+            search = Search(placeholder=LOOK_FOR, compact=True, id="search", disabled=True)
+            search.display = False
+            yield search
+            yield Vertical(id="entries")
+            keys = [("/", "search"), ("tab", "whose")]
             if any(isinstance(entry, Said) for entry in self.history):
-                keys.insert(0, ("click", "open a message, or close it"))
+                keys.append(("click", "open a message, or close it"))
+            keys.append(("any other key", "close"))
             yield Static(footer.line(keys), classes="keys")
 
     def on_mount(self) -> None:
+        self._fill()
         self.query_one(VerticalScroll).scroll_end(animate=False)
 
+    def _entries(self) -> list[list[str] | Said]:
+        """The log a thing at a time: what oo did with what more it said of it, or a message."""
+        entries: list[list[str] | Said] = []
+        for entry in self.history:
+            if isinstance(entry, Said):
+                entries.append(entry)
+            elif entry.startswith("  ") and entries and isinstance(entries[-1], list):
+                entries[-1].append(entry)  # more about the one before
+            else:
+                entries.append([entry])
+        return entries
+
+    def _shown(self, entry: list[str] | Said) -> Text | Said | None:
+        """`entry` as it shows, with what's searched for lit up, or None if it doesn't."""
+        if isinstance(entry, Said):
+            if not self.about.heard(entry):
+                return None
+            words = f"{entry.by} {entry.to} {entry.summary} {entry.body}"
+            return entry if found(self.search, words) is not None else None
+        text = "\n".join(entry)
+        if not self.about.done(text):
+            return None
+        spans = found(self.search, text)
+        if spans is None:
+            return None
+        lit = Text(text)
+        for start, end in spans:
+            lit.stylize("reverse", start, end)
+        return lit
+
+    def _fill(self) -> None:
+        """Show what's to do with whose it's narrowed to, and has what's searched for."""
+        title = "What oo has done"
+        if not self.about.everybody:
+            title += f" · {self.about.label}"
+        self.query_one("#log-title", Label).update(title)
+        entries = self.query_one("#entries", Vertical)
+        entries.remove_children()
+        widgets: list[Static] = []
+        lines: list[Text] = []
+        for entry in self._entries():
+            shown = self._shown(entry)
+            if shown is None:
+                continue
+            if isinstance(shown, Text):
+                lines.append(shown)
+                continue
+            if lines:
+                widgets.append(Static(Text("\n").join(lines), classes="history"))
+                lines = []
+            widgets.append(MessageLine(shown))
+        if lines:
+            widgets.append(Static(Text("\n").join(lines), classes="history"))
+        if not widgets:
+            narrowed = self.search or not self.about.everybody
+            said = "Nothing that matches." if narrowed and self.history else "Nothing yet."
+            widgets.append(Static(said, classes="history"))
+        entries.mount_all(widgets)
+
+    def action_whose(self) -> None:
+        """Ask whose doings and messages to show: everybody's, a group's, or one's."""
+        choices = []
+        for each in self.abouts:
+            if each.everybody:
+                choices.append(Choice(To(ALL), "everything", "all oo has done"))
+            else:
+                kind = GROUP if each.label.startswith("group ") else ENV
+                count = len(each.ids)
+                held = f"{count} environment{'' if count == 1 else 's'}" if kind == GROUP else ""
+                choices.append(Choice(To(kind, each.label), each.label, held))
+        current = next(c.to for c, a in zip(choices, self.abouts, strict=True) if a == self.about)
+
+        def chosen(choice: Choice | None) -> None:
+            if choice is not None:
+                self.about = self.abouts[choices.index(choice)]
+                self._fill()
+                self.query_one(VerticalScroll).scroll_end(animate=False)
+
+        self.app.push_screen(ToScreen(choices, current, "Whose to show"), chosen)
+
+    @on(Input.Changed, "#search")
+    def _searched(self, event: Input.Changed) -> None:
+        self.search = event.value
+        self._fill()
+        self.query_one(VerticalScroll).scroll_end(animate=False)
+
+    @on(Input.Submitted, "#search")
+    def _searching_done(self, event: Input.Submitted) -> None:
+        event.stop()
+        self.set_focus(None)  # what's searched for stays, and keys are the log's again
+
+    def leave_search(self) -> None:
+        """Stop searching: show everything again, and put the search away."""
+        search = self.query_one("#search", Search)
+        search.value = ""
+        search.display, search.disabled = False, True
+        self.set_focus(None)
+
     def on_key(self, event: events.Key) -> None:
+        search = self.query_one("#search", Search)
+        if search.has_focus and search.display:
+            return  # it's being typed in
         event.stop()  # or the key would go on to do what it does on the screen underneath
+        if event.character == "/":
+            search.display, search.disabled = True, False
+            search.focus()
+            return
         self.dismiss(None)
