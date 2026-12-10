@@ -31,6 +31,9 @@ from . import footer
 TITLE = "OOCP · messages between agents"
 # What it's headed while it has only what's to do with some of your environments.
 TITLE_OF = "OOCP · messages to and from {}"
+# And while it has only those to or from you, of everybody's or of some environments'.
+TITLE_YOURS = "OOCP · messages to and from you"
+TITLE_YOURS_OF = "OOCP · messages between you and {}"
 # How many messages are kept to show, and how far apart in time two copies of one message
 # to several agents can have been left and still be the one message.
 KEPT = 200
@@ -40,6 +43,8 @@ BRIEF = 2
 SHUT, OPEN = "▸ ", "▾ "
 NONE_YET = "No messages yet."
 NONE_OF = "No messages to or from {} yet."
+NONE_YOURS = "No messages to or from you yet."
+NONE_YOURS_OF = "No messages between you and {} yet."
 # What the line to write a message on says while it's empty.
 WRITE = "Message your agents: enter sends it, tab picks who it's to"
 # Who a message you write can be for: every agent, the ones in a group's environments, the
@@ -115,6 +120,7 @@ class Said:
     # Every agent known to have been given it, by its environment and its session.
     reached: list[str] = field(default_factory=list)
     for_you: bool = False  # a session wrote it to you
+    from_you: bool = False  # you wrote it
     # The IDs of the environments it's to do with: the one it came from, if that's known,
     # and every one it was given in.
     envs: set[str] = field(default_factory=set)
@@ -126,14 +132,21 @@ class Said:
         day = "" if when.date() == now.date() else f"{when:%b} {when.day} "
         return f"{day}{when:%H:%M}"
 
+    @property
+    def yours(self) -> bool:
+        """Whether it's to you or from you."""
+        return self.for_you or self.from_you
+
     def _head(self, mark: str) -> Text:
+        # Who it's to stands out where that's you, as the line it's on does.
+        to = f"bold {render.AMBER}" if self.for_you else render.ACCENT
         return Text.assemble(
             (mark, render.FAINT),
             (self._stamp(), render.FAINT),
             "  ",
             (self.by, render.ACCENT),
             (" → ", render.FAINT),
-            (self.to, render.ACCENT),
+            (self.to, to),
         )
 
     def brief(self, width: int = 0, console: Console | None = None) -> Text:
@@ -268,6 +281,7 @@ class Heard:
             same.envs.add(env_id)
             return None
         said = Said(when, read.by, _to(read.to, who), read.body, [who], envs={env_id})
+        said.from_you = not read.sender
         if read.sender and (found := sender(read.sender)):
             said.envs.add(found)
         if wide:
@@ -284,10 +298,12 @@ class MessageLine(Static):
     MessageLine { height: auto; }
     MessageLine.-shut { max-height: 2; }
     MessageLine:hover { background: $boost; }
+    MessageLine.-for-you { border-left: outer $warning; background: $warning 12%; }
+    MessageLine.-for-you:hover { background: $warning 22%; }
     """
 
     def __init__(self, said: Said):
-        super().__init__(classes="-shut")
+        super().__init__(classes="-shut -for-you" if said.for_you else "-shut")
         self.said = said
         self.open = False
 
@@ -435,6 +451,7 @@ class Messages(Vertical):
         super().__init__(id=id)
         self.to = Choice(To(), "all", "")
         self.about = About()  # whose are showing
+        self.yours = False  # whether only those to or from you are
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="said", can_focus=False):
@@ -451,17 +468,35 @@ class Messages(Vertical):
         if about == self.about:
             return
         self.about = about
-        self.border_title = TITLE if about.everybody else TITLE_OF.format(about.label)
+        self._narrowed()
+
+    def only_yours(self, yours: bool) -> None:
+        """Show only the messages to or from you, of those to do with whose are, or all."""
+        if yours == self.yours:
+            return
+        self.yours = yours
+        self._narrowed()
+
+    def _narrowed(self) -> None:
+        about = self.about
+        if self.yours:
+            title = TITLE_YOURS if about.everybody else TITLE_YOURS_OF.format(about.label)
+        else:
+            title = TITLE if about.everybody else TITLE_OF.format(about.label)
+        self.border_title = title
         for none in self.query("#none-yet").results(Static):
             none.update(self._none())  # it says whose there are none of
         self.again()
         self.query_one("#said", VerticalScroll).scroll_end(animate=False)
 
+    def _shows(self, said: Said) -> bool:
+        return self.about.heard(said) and (said.yours or not self.yours)
+
     def again(self) -> None:
         """Have the messages that are showing be the ones to do with whose are: one more
         environment may have been given one since."""
         for line in self.query(MessageLine):
-            line.display = self.about.heard(line.said)
+            line.display = self._shows(line.said)
         self._none_yet()
 
     def _none_yet(self) -> None:
@@ -478,7 +513,10 @@ class Messages(Vertical):
                 scroll.mount(none)
 
     def _none(self) -> str:
-        return NONE_YET if self.about.everybody else NONE_OF.format(self.about.label)
+        label = self.about.label
+        if self.yours:
+            return NONE_YOURS if self.about.everybody else NONE_YOURS_OF.format(label)
+        return NONE_YET if self.about.everybody else NONE_OF.format(label)
 
     def add(self, said: Said, heard: Heard) -> None:
         """Show a message `heard` has just taken in, where it falls among the others, if
@@ -492,7 +530,7 @@ class Messages(Vertical):
         after = heard.said[heard.said.index(said) + 1 :]
         following = next((lines[id(each)] for each in after if id(each) in lines), None)
         line = MessageLine(said)
-        line.display = self.about.heard(said)
+        line.display = self._shows(said)
         scroll.mount(line, before=following)
         self._none_yet()
         if at_end:

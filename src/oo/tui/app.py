@@ -296,6 +296,7 @@ class FleetScreen(Screen[None]):
         Binding("C", "clear", show=False),
         Binding("m", "write", show=False),
         Binding("M", "messages", show=False),
+        Binding("y", "yours", show=False),
         Binding("r", "reload", show=False),
         Binding("S", "shut_down", show=False),
         Binding("q", "leave", show=False),
@@ -626,6 +627,16 @@ class FleetScreen(Screen[None]):
         messages.display = self.settings.messages
         self._place_mail()
         self._keys()
+
+    def action_yours(self) -> None:
+        """Show only the messages to or from you under the list, or all of them again,
+        showing the messages if they're put away."""
+        messages = self.query_one(Messages)
+        if not self.settings.messages:
+            self.action_messages()
+            messages.only_yours(True)
+        else:
+            messages.only_yours(not messages.yours)
 
     def _place_mail(self) -> None:
         """Fix where the messages start, two thirds of the way down what the list, the

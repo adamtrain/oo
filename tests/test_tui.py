@@ -4385,6 +4385,51 @@ def test_a_short_message_is_a_line_and_one_from_you_says_so(world):
     drive(scenario)
 
 
+def test_y_shows_only_the_messages_to_or_from_you_and_y_again_shows_them_all(world):
+    async def scenario(pilot: Pilot) -> None:
+        panel = fleet(pilot).query_one(Messages)
+        at = datetime.now(UTC)
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Between agents."), at)
+        await until(pilot, lambda: lines_of(pilot), "the agents' message")
+        await pilot.press("y")
+        assert panel.border_title == "OOCP · messages between you and sam/busy"
+        none = "No messages between you and sam/busy yet."
+        assert str(panel.query_one("#none-yet").render()) == none
+        assert not any(line.display for line in lines_of(pilot))
+        # What you write, and what's written to you, show while it's narrowed.
+        mine = agents.envelope(None, agents.EVERYONE, "From you.")
+        sent(world, "1111-busy", "oo-1", mine, at + timedelta(seconds=1))
+        to_you = from_agent(agents.TO_PERSON, "To you.")
+        sent(world, "1111-busy", tmux.FOR_PERSON, to_you, at + timedelta(seconds=2))
+        await until(pilot, lambda: len(lines_of(pilot)) == 3, "yours")
+        showing = [line.said.body for line in lines_of(pilot) if line.display]
+        assert showing == ["From you.", "To you."] and not panel.query("#none-yet")
+        await pilot.press("y")
+        assert panel.border_title == "OOCP · messages to and from sam/busy"
+        assert all(line.display for line in lines_of(pilot))
+        # Put away, y brings the messages back with only yours.
+        await pilot.press("M", "y")
+        assert panel.display and panel.yours
+        assert sum(line.display for line in lines_of(pilot)) == 2
+
+    drive(scenario)
+
+
+def test_a_message_to_you_stands_out_from_the_rest(world):
+    async def scenario(pilot: Pilot) -> None:
+        at = datetime.now(UTC)
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Between agents."), at)
+        to_you = from_agent(agents.TO_PERSON, "To you.")
+        sent(world, "1111-busy", tmux.FOR_PERSON, to_you, at + timedelta(seconds=1))
+        await until(pilot, lambda: len(lines_of(pilot)) == 2, "both messages")
+        theirs, yours = lines_of(pilot)
+        assert yours.has_class("-for-you") and not theirs.has_class("-for-you")
+        assert yours.styles.background != theirs.styles.background
+        assert yours.styles.border_left[0] and not theirs.styles.border_left[0]
+
+    drive(scenario)
+
+
 def test_a_message_to_several_agents_shows_once_and_says_who_has_it(world):
     async def scenario(pilot: Pilot) -> None:
         text = from_agent(agents.IN_GROUP + "Exports epic", "Main moved: rebase.", "work")
