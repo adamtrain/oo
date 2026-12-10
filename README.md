@@ -293,6 +293,7 @@ The first is a new Claude Code session, so `o` twice starts one.
 | `t` | A terminal over what you're looking at, SSHed into it |
 | `e` | Your editor, `$OO_EDITOR` if you set one |
 | `p` or `g` | Its pull request on GitHub, in your browser |
+| `P` or `G` | Every pull request in its [stack](#stacks) on GitHub, bottom first, when it's on one |
 | `j` | The ticket its branch is named for, like `FDE-390` for `adam/fde-390-1`, once the [settings](#settings) or `OO_TICKET_URL` say where tickets live |
 
 A place it can't be opened is greyed out, and says why under it: it has no pull request, say.

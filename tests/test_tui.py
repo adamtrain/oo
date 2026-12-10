@@ -4905,3 +4905,42 @@ def test_each_stack_is_bracketed_so_two_side_by_side_are_told_apart(world):
         ]
 
     drive(scenario, size=(140, 40))
+
+
+def test_o_then_capital_p_opens_the_whole_stack(world):
+    stacked(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("o")
+        await until(pilot, lambda: isinstance(pilot.app.screen, OpenScreen), "where to open it")
+        places = pilot.app.screen.query_one(OptionList)
+        listed = [str(places.get_option_at_index(i).prompt) for i in range(places.option_count)]
+        assert listed[4:6] == [
+            "p g  Its pull request on GitHub, #7",
+            "P G  All 3 in its stack on GitHub",
+        ]
+        await pilot.press("P")
+        await settle(pilot)
+        assert world.opened == [STACK_URL % 5, PR_URL, STACK_URL % 9]  # bottom first
+        # G does the same, and p just its own.
+        await open_in(pilot, "G")
+        await open_in(pilot, "p")
+        await settle(pilot)
+        assert world.opened[3:] == [STACK_URL % 5, PR_URL, STACK_URL % 9, PR_URL]
+
+    drive(scenario, size=(140, 40))
+
+
+def test_an_environment_on_no_stack_has_no_way_to_open_one(world):
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("o")
+        await until(pilot, lambda: isinstance(pilot.app.screen, OpenScreen), "where to open it")
+        asked = pilot.app.screen
+        places = asked.query_one(OptionList)
+        listed = [str(places.get_option_at_index(i).prompt) for i in range(places.option_count)]
+        assert not any(line.startswith("P G") for line in listed)
+        await pilot.press("P")  # just a bell
+        await settle(pilot)
+        assert pilot.app.screen is asked and world.opened == []
+
+    drive(scenario)

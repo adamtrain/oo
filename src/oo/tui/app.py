@@ -2395,6 +2395,9 @@ class FleetScreen(Screen[None]):
         pull = self._pull(env)
         number = f"#{pull.number}" if pull and pull.url else ""
         missing = {} if number else {OpenScreen.PULL: "it has none"}
+        stack = self._stack(env)
+        if not any(p.url for p in stack):
+            missing[OpenScreen.STACK] = "they have no addresses yet"
         if not env.ticket:
             missing[OpenScreen.TICKET] = "its branch isn't named for one"
         elif not self.ticket_url(env):
@@ -2405,6 +2408,7 @@ class FleetScreen(Screen[None]):
             OpenScreen.TERMINAL: self.connect,
             OpenScreen.EDITOR: self.editor,
             OpenScreen.PULL: self.pull_request,
+            OpenScreen.STACK: self.open_stack,
             OpenScreen.TICKET: self.ticket,
         }
 
@@ -2412,7 +2416,7 @@ class FleetScreen(Screen[None]):
             if place:
                 places[place](env)
 
-        asked = OpenScreen(render.names([env]), number, env.ticket, missing)
+        asked = OpenScreen(render.names([env]), number, env.ticket, missing, len(stack))
         self.app.push_screen(asked, chosen)
 
     def new_session(self, env: Env) -> None:

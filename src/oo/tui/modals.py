@@ -100,18 +100,20 @@ class OpenScreen(ModalScreen[str | None]):
 
     The first is a new Claude Code session here, on the key that brought this up: o twice.
 
-    `pull` and `ticket` say what its pull request and its ticket are called. A place that
-    can't be opened is listed all the same, greyed out, with why not from `missing`, and
-    can't be chosen.
+    `pull` and `ticket` say what its pull request and its ticket are called, and `stack` how
+    many pull requests are in the stack it's on, if it's on one: then all of them can be
+    opened at once too. A place that can't be opened is listed all the same, greyed out,
+    with why not from `missing`, and can't be chosen.
     """
 
     # What it gives back for each place.
-    SESSION, DESKTOP, TERMINAL, EDITOR, PULL, TICKET = (
+    SESSION, DESKTOP, TERMINAL, EDITOR, PULL, STACK, TICKET = (
         "session",
         "desktop",
         "terminal",
         "editor",
         "pull",
+        "stack",
         "ticket",
     )
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -120,6 +122,7 @@ class OpenScreen(ModalScreen[str | None]):
         Binding("t", f"choose('{TERMINAL}')", show=False),
         Binding("e", f"choose('{EDITOR}')", show=False),
         Binding("p,g", f"choose('{PULL}')", show=False),
+        Binding("P,G", f"choose('{STACK}')", show=False),
         Binding("j", f"choose('{TICKET}')", show=False),
         Binding("escape,q", "cancel", show=False),
     ]
@@ -130,6 +133,7 @@ class OpenScreen(ModalScreen[str | None]):
         pull: str = "",
         ticket: str = "",
         missing: Mapping[str, str] | None = None,
+        stack: int = 0,
     ):
         super().__init__()
         self.what = what
@@ -141,6 +145,11 @@ class OpenScreen(ModalScreen[str | None]):
             ("t", self.TERMINAL, "A terminal, over SSH"),
             ("e", self.EDITOR, "Your editor"),
             ("p g", self.PULL, f"Its pull request on GitHub{f', {pull}' if pull else ''}"),
+            *(
+                [("P G", self.STACK, f"{everyone(stack).capitalize()} in its stack on GitHub")]
+                if stack > 1
+                else []
+            ),
             ("j", self.TICKET, f"Its ticket{f', {ticket}' if ticket else ''}"),
         ]
 
@@ -161,7 +170,7 @@ class OpenScreen(ModalScreen[str | None]):
         self.dismiss(event.option.id)
 
     def action_choose(self, place: str) -> None:
-        if place in self.missing:
+        if place in self.missing or all(place != listed for _, listed, _ in self.places):
             self.app.bell()  # there's no such thing to open
         else:
             self.dismiss(place)
