@@ -4073,7 +4073,9 @@ def test_shift_s_shuts_down_for_the_day_and_enter_starts_it_all_up_again(world, 
         }
         assert not (tmp_path / "prompts" / "asleep.json").exists()
         assert "✓ Started sam/busy 2 sessions back" in logged(pilot)
-        assert "✓ Started up 2 environments started, 2 sessions back" in logged(pilot)
+        assert "✓ Started sam/idle" in logged(pilot)
+        # It's back at the list as soon as the first is, which may be either of them.
+        assert "✓ Started up 1 environment started" in logged(pilot)
         # The list is kept up to date again, and finds them there.
         await until(pilot, lambda: cells(pilot).get("Agents") == "2 sessions", "the list to say so")
         assert world.listed > asked_ona
@@ -4130,36 +4132,97 @@ def test_q_quits_and_leaves_oo_shut_down(world, tmp_path):
     assert [env for env, _ in kept_asleep(tmp_path)] == ["1111-busy", "2222-idle"]
 
 
-def test_an_environment_that_wont_start_is_yours_to_try_again_or_leave_behind(world, tmp_path):
+def test_with_nothing_brought_back_its_yours_to_try_again_or_leave_behind(world, tmp_path):
     world.kept["1111-busy"] = [going("oo-1", "Fix")]
 
     async def scenario(pilot: Pilot) -> None:
         screen = await shut_down(pilot)
-        world.fail["start 2222-idle"] = "quota exceeded"
+        world.fail["environment start"] = "quota exceeded"
         await pilot.press("enter")
         await until(pilot, lambda: screen.phase == asleep.STUCK, "it to give up")
-        assert night(screen, "headline") == "oo couldn't bring everything back"
+        assert night(screen, "headline") == "oo couldn't bring anything back"
         assert night(screen, "rows").splitlines() == [
-            "sam/busy   1 session     ✓ started, 1 session back",
+            "sam/busy   1 session     ✕ Ona couldn't start sam/busy. quota exceeded",
             "sam/idle   no sessions   ✕ Ona couldn't start sam/idle. quota exceeded",
         ]
         said = "enter try again  ·  W wake up without them  ·  q quit"
         assert keys(screen) == said
-        # What's back is no longer something to bring back. The other still is.
-        assert kept_asleep(tmp_path) == [("2222-idle", [])]
+        assert [env for env, _ in kept_asleep(tmp_path)] == ["1111-busy", "2222-idle"]
         assert "✗ Couldn't bring sam/idle back." in logged(pilot)
-        # Trying again tries only what's left.
+        # Trying again tries them again.
         world.fail.clear()
         await pilot.press("enter")
         await started_up(pilot)
         starts = [call for call in world.calls if call[1] == "start"]
         assert sorted(starts) == [
             ("environment", "start", "1111-busy"),
+            ("environment", "start", "1111-busy"),
             ("environment", "start", "2222-idle"),
             ("environment", "start", "2222-idle"),
         ]
         assert len(world.revived["1111-busy"]) == 1
         assert not (tmp_path / "prompts" / "asleep.json").exists()
+
+    drive(scenario)
+
+
+def test_waking_up_without_them_keeps_their_sessions_for_when_theyre_running(world, tmp_path):
+    world.kept["1111-busy"] = [going("oo-1", "Fix")]
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = await shut_down(pilot)
+        world.fail["environment start"] = "quota exceeded"
+        await pilot.press("enter")
+        await until(pilot, lambda: screen.phase == asleep.STUCK, "it to give up")
+        await pilot.press("W")
+        await started_up(pilot)
+        assert "! Started up without sam/busy, sam/idle." in logged(pilot)
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+        assert [kept.name for kept in fleet(pilot).left["1111-busy"].sessions] == ["oo-1"]
+
+    drive(scenario)
+
+
+def test_oo_is_back_at_the_list_as_soon_as_one_environment_is(world, tmp_path, monkeypatch):
+    world.kept["1111-busy"] = [going("oo-1", "Fix")]
+    world.kept["2222-idle"] = [going("oo-2", "Docs")]
+    held = threading.Event()
+
+    def quietly(*args, failed, on_tick=None):
+        if args == ("environment", "start", "2222-idle"):
+            held.wait(10)
+        return world.quietly(*args, failed=failed)
+
+    monkeypatch.setattr(ona, "quietly", quietly)
+
+    async def scenario(pilot: Pilot) -> None:
+        await shut_down(pilot)
+        await pilot.press("enter")
+        # sam/busy is back, and sam/idle is still starting: oo doesn't wait for it.
+        await until(pilot, lambda: isinstance(pilot.app.screen, FleetScreen), "it to start up")
+        assert not held.is_set()
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+        assert "✓ Started up 1 environment started, 1 session back, 1 still starting" in (
+            logged(pilot)
+        )
+        assert fleet(pilot)._reviving == {"2222-idle"}
+        # It won't start after all, and its session is kept for whenever it's running.
+        world.fail["start 2222-idle"] = "quota exceeded"
+        held.set()
+        await until(pilot, lambda: "Couldn't bring sam/idle back" in logged(pilot), "it to fail")
+        assert not fleet(pilot)._reviving
+        assert not (tmp_path / "prompts" / "asleep.json").exists()
+        assert [kept.name for kept in fleet(pilot).left["2222-idle"].sessions] == ["oo-2"]
+        # Once Ona has started it, its session comes back, as any stopped one's does.
+        world.envs = [
+            replace(e, phase="running", started="2026-12-09T09:00:00Z")
+            if e.id == "2222-idle"
+            else e
+            for e in world.envs
+        ]
+        fleet(pilot).action_reload()
+        await until(pilot, lambda: "2222-idle" in world.revived, "its session to come back")
+        assert [name for name, *_ in world.revived["2222-idle"]] == ["oo-2"]
 
     drive(scenario)
 

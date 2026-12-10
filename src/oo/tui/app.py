@@ -2811,6 +2811,27 @@ class FleetScreen(Screen[None]):
         self.oo.terminals.clear()
         await self.app.push_screen(AsleepScreen(self, record, going))
 
+    def resuming(self, env_id: str, still: bool) -> None:
+        """Starting up is bringing back `env_id`'s sessions, or with `still` False, is done
+        with it. While it is, the list says so, and leaves them to it."""
+        if still:
+            self._reviving.add(env_id)
+        else:
+            self._reviving.discard(env_id)
+        if self.asleep is None:
+            self.draw()
+
+    def resume_later(self, env_id: str, sessions: list[tmux.Kept], started: str) -> None:
+        """Keep the sessions starting up couldn't bring back in `env_id`, as if Ona had last
+        started it at `started`, to come back as any stopped one's do: once it's running."""
+        if self.asleep is not None:
+            return  # oo has shut down again since, and has kept them itself
+        if sessions := [kept for kept in sessions if kept.session]:
+            ordered = sorted(sessions, key=lambda kept: (tmux.number(kept.name), kept.name))
+            self.left[env_id] = store.Left(started, ordered)
+            store.save_left(self.left)
+            self.draw()
+
     def wake(self, said: str) -> None:
         """oo has started up again: back to the list, kept up to date as it was before."""
         self.asleep = None

@@ -5,6 +5,7 @@ having noted what was going in each. While it's shut down oo asks nothing of any
 from Ona, nothing from GitHub, no connection to any environment, so that nothing it does
 keeps one up. All there is on screen is that it's asleep, and for how long. Starting up
 starts the same environments again, and in each starts its sessions where they left off.
+It's back at the list as soon as one of them is, with the rest carrying on from there.
 """
 
 from __future__ import annotations
@@ -43,8 +44,8 @@ TRIES, RETRY_IN = 3, 5.0
 # go on asking before trying to start it regardless.
 POLL, STOPPING_FOR = 3.0, 300.0
 
-# Where things stand: on the way down, shut down, on the way up, up with something left
-# behind, and up.
+# Where things stand: on the way down, shut down, on the way up, up with nothing brought
+# back, and up.
 DOWN, ASLEEP, UP, STUCK, AWAKE = "down", "asleep", "up", "stuck", "awake"
 
 # oo's two eyes, three lines of them: open, half shut, and shut. Open ones look somewhere.
@@ -317,6 +318,8 @@ class AsleepScreen(Screen[None]):
         # What starting up has brought back so far: environments, sessions, and the sessions
         # among them that are carrying on from where they were cut.
         self.back = [0, 0, 0]
+        self.starting: set[str] = set()  # the ones starting up is still bringing back
+        self.woken = False  # whether it's back at the list, with some still to come
 
     def compose(self) -> ComposeResult:
         with Vertical(id="night"):
@@ -342,9 +345,9 @@ class AsleepScreen(Screen[None]):
         self.draw()
 
     def _on_ui(self, callback: Callable[..., object], *args: object) -> None:
-        # It fails once this screen, or oo, has gone.
-        with contextlib.suppress(Exception):
-            self.app.call_from_thread(callback, *args)
+        # Through the list, which is there still once this screen has gone and starting up
+        # carries on without it.
+        self.fleet.on_ui(callback, *args)
 
     def note(self, env_id: str, said: str, style: str = render.FAINT, seconds: float = 0) -> None:
         """Say how one environment stands, from whatever thread."""
@@ -380,7 +383,7 @@ class AsleepScreen(Screen[None]):
         said = {
             DOWN: "oo is shutting down",
             UP: "oo is starting up",
-            STUCK: "oo couldn't bring everything back",
+            STUCK: "oo couldn't bring anything back",
             AWAKE: "oo is awake",
         }
         return Text(said[self.phase])
@@ -437,8 +440,8 @@ class AsleepScreen(Screen[None]):
         return []
 
     def draw(self) -> None:
-        if not self.is_mounted:
-            return
+        if not self.is_mounted or self.woken:
+            return  # once it's back at the list, what's still starting is said there
         self.query_one("#sky", Static).update(sky(self._frame, self.eyes))
         self.query_one("#headline", Static).update(self.headline())
         self.query_one("#summary", Static).update(self.summary())
@@ -524,6 +527,8 @@ class AsleepScreen(Screen[None]):
         self.phase, self.problem = UP, ""
         for slept in self.record.envs:
             self.notes.pop(slept.id, None)
+            self.starting.add(slept.id)
+            self.fleet.resuming(slept.id, True)
         self.draw()
         self.fleet.spawn(self._start_all)
 
@@ -546,7 +551,15 @@ class AsleepScreen(Screen[None]):
 
     def _not_begun(self, why: str) -> None:
         self.phase, self.problem = ASLEEP, why
+        for env_id in self.starting:
+            self.fleet.resuming(env_id, False)
+        self.starting.clear()
         self.draw()
+
+    def _done_with(self, slept: store.Slept) -> None:
+        """Starting up has done what it can for `slept`, so it's the list's to look after."""
+        self.starting.discard(slept.id)
+        self.fleet.resuming(slept.id, False)
 
     def _start(self, slept: store.Slept, env: Env | None) -> None:
         """Start one environment, and its sessions in it. Runs off to one side."""
@@ -600,8 +613,11 @@ class AsleepScreen(Screen[None]):
         return []
 
     def _not_back(self, slept: store.Slept, why: str) -> None:
+        self._done_with(slept)
         self.note(slept.id, f"✕ {why}", render.ERROR)
         self.fleet.log_line(render.error_line(f"Couldn't bring {slept.name} back."), why)
+        if self.woken:
+            self._leave_behind(slept)
 
     def _back(
         self, slept: store.Slept, again: list[tmux.Kept], found: list[tmux.Kept], gone: bool
@@ -612,9 +628,11 @@ class AsleepScreen(Screen[None]):
         that didn't make it are said, and can't be tried again. One that was deleted while
         oo was asleep has nothing to bring back at all.
         """
+        self._done_with(slept)
         if slept in self.record.envs:
             self.record.envs.remove(slept)
-            store.save_asleep(self.record)
+            if not self.woken:
+                store.save_asleep(self.record)  # once awake, there's no record left to keep
         if gone:
             self.note(slept.id, "deleted while oo was asleep")
             self.fleet.log_line(
@@ -641,10 +659,21 @@ class AsleepScreen(Screen[None]):
         else:
             self.note(slept.id, f"✓ {said}", render.GREEN)
             self.fleet.log_line(render.success_line(f"Started {slept.name}", ", ".join(parts)))
+        if self.starting and not self.woken:
+            # Back at the list without waiting for the rest, which carry on from there.
+            self._wake()
+
+    def _leave_behind(self, slept: store.Slept) -> None:
+        """Hand an environment that couldn't be brought back to the list, once oo is
+        awake, with its sessions to bring back whenever it's running."""
+        # Not when Ona last started it, so that whenever it's running they're due back.
+        self.fleet.resume_later(slept.id, slept.sessions, f"before {self.record.at}")
 
     def _all_up(self) -> None:
-        """Every one has been tried. If any is still to come back, that's for you to say."""
-        if self.record.envs:
+        """Every one has been tried. If none could be brought back, that's for you to say."""
+        if self.woken:
+            return  # it's been back at the list since the first came back
+        if self.record.envs and not self.back[0]:
             self.phase = STUCK
             self.draw()
             return
@@ -660,14 +689,22 @@ class AsleepScreen(Screen[None]):
             count(sessions, "session") + " back" if sessions else "",
             f"{carrying} carrying on from where {'it was' if carrying == 1 else 'they were'} cut"
             * bool(carrying),
+            f"{len(self.starting)} still starting" * bool(self.starting),
         ]
         return ", ".join(part for part in parts if part)
 
     def _wake(self) -> None:
+        """Back to the list. What couldn't be brought back is the list's to look after, as
+        is what's still starting once it's back, or isn't."""
+        self.woken = True
         self.fleet.wake(self.summed())
+        for slept in self.record.envs:
+            if slept.id not in self.starting:
+                self._leave_behind(slept)
 
     def action_wake(self) -> None:
-        """Go back to the list without the ones that couldn't be brought back."""
+        """Go back to the list without the ones that couldn't be brought back. Their sessions
+        come back once they're running."""
         if self.phase != STUCK:
             self.app.bell()
             return
