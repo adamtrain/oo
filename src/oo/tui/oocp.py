@@ -12,8 +12,7 @@ from datetime import UTC, datetime, timedelta
 from functools import cache
 from typing import ClassVar
 
-from rich.console import Console, Group, RenderableType
-from rich.padding import Padding
+from rich.console import Console
 from rich.text import Text
 from textual import events, on
 from textual.app import ComposeResult
@@ -168,13 +167,13 @@ class Said:
         last.append("…", style=render.FAINT)
         return Text("\n").join(lines[:BRIEF])
 
-    def full(self) -> RenderableType:
-        """All of it, as it was written."""
-        body = Text(self.body)
+    def full(self) -> Text:
+        """All of it, as it was written: one Text, so it can be selected and copied."""
+        text = self._head(OPEN).append("\n").append(self.body)
         if len(self.reached) > 1:
-            body.append(f"\n\nGiven to {len(self.reached)} agents: ", style=render.FAINT)
-            body.append(", ".join(self.reached), style=render.FAINT)
-        return Group(self._head(OPEN), Padding(body, (0, 0, 0, 2)))
+            text.append(f"\n\nGiven to {len(self.reached)} agents: ", style=render.FAINT)
+            text.append(", ".join(self.reached), style=render.FAINT)
+        return text
 
     def __str__(self) -> str:
         return f"✉ {self.by} → {self.to}: {' '.join(self.body.split())}"
@@ -332,6 +331,8 @@ class MessageLine(Static):
 
     def on_click(self, event: events.Click) -> None:
         event.stop()
+        if self.screen.get_selected_text():
+            return  # it was dragged over, to select some of it, not clicked
         self.toggle()
 
 
@@ -462,6 +463,9 @@ class Messages(Vertical):
 
     def on_mount(self) -> None:
         self.border_title = TITLE
+        # Kept at the bottom as messages come, as a chat is, until you scroll up, and again
+        # once you're back down at the bottom.
+        self.query_one("#said", VerticalScroll).anchor()
 
     def show(self, about: About) -> None:
         """Show only the messages to do with `about`, or all of them."""
@@ -522,7 +526,6 @@ class Messages(Vertical):
         """Show a message `heard` has just taken in, where it falls among the others, if
         it's to do with whose are showing."""
         scroll = self.query_one("#said", VerticalScroll)
-        at_end = scroll.scroll_y >= scroll.max_scroll_y
         lines = {id(line.said): line for line in self.query(MessageLine)}
         for line in lines.values():
             if not any(line.said is each for each in heard.said):
@@ -533,8 +536,6 @@ class Messages(Vertical):
         line.display = self._shows(said)
         scroll.mount(line, before=following)
         self._none_yet()
-        if at_end:
-            scroll.scroll_end(animate=False)
 
     def clear(self) -> None:
         """Take every message away, leaving what's shown while there are none."""

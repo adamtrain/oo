@@ -18,6 +18,7 @@ import textual.pilot
 from conftest import raw_env
 from rich.console import Console
 from rich.text import Text
+from textual.containers import VerticalScroll
 from textual.coordinate import Coordinate
 from textual.pilot import Pilot
 from textual.widgets import (
@@ -4361,7 +4362,7 @@ def test_the_messages_agents_send_show_under_the_list_two_lines_each_until_click
         await pilot.click(MessageLine)
         await pilot.pause()
         said = reads(line)
-        assert line.size.height > 2 and said.endswith("  Done.") and "…" not in said
+        assert line.size.height > 2 and said.endswith("\n\nDone.") and "…" not in said
         assert isinstance(pilot.app.focused, EnvTable)  # the keys are still the list's
 
         await pilot.click(MessageLine)
@@ -4411,6 +4412,92 @@ def test_y_shows_only_the_messages_to_or_from_you_and_y_again_shows_them_all(wor
         await pilot.press("M", "y")
         assert panel.display and panel.yours
         assert sum(line.display for line in lines_of(pilot)) == 2
+
+    drive(scenario)
+
+
+def test_the_messages_stay_at_the_bottom_as_more_come_unless_youve_scrolled_up(world):
+    long = "The export job now pages its results. " * 6
+
+    async def scenario(pilot: Pilot) -> None:
+        scroll = fleet(pilot).query_one("#said", VerticalScroll)
+        at = datetime.now(UTC)
+        count = 0
+
+        async def more(how_many: int) -> None:
+            nonlocal count
+            for _ in range(how_many):
+                count += 1
+                body = f"{count}: {long}"
+                sent(
+                    world,
+                    "1111-busy",
+                    "oo-1",
+                    from_agent(agents.YOU, body),
+                    at + timedelta(seconds=count),
+                )
+            await until(pilot, lambda: len(lines_of(pilot)) == count, "them all")
+            await pilot.pause(0.1)
+
+        def at_bottom() -> bool:
+            return scroll.max_scroll_y > 0 and scroll.scroll_y >= scroll.max_scroll_y
+
+        # Short of filling it, they sit at the bottom, by where one's written.
+        await more(2)
+        bottom = scroll.region.bottom
+        assert lines_of(pilot)[-1].region.bottom == bottom
+        # With more than fit, it follows the newest down, however fast they come.
+        for _ in range(3):
+            await more(8)
+            assert at_bottom() and lines_of(pilot)[-1].region.bottom == bottom
+        # Scrolled up, it stays where you put it as more come.
+        scroll.scroll_relative(y=-3, animate=False)
+        await pilot.pause()
+        was = scroll.scroll_y
+        await more(3)
+        assert scroll.scroll_y == was and not at_bottom()
+        # Back at the bottom, it follows them again.
+        scroll.scroll_relative(y=scroll.max_scroll_y, animate=False)
+        await pilot.pause()
+        await more(3)
+        assert at_bottom()
+
+    drive(scenario)
+
+
+def test_what_a_message_says_can_be_selected_and_copied(world, monkeypatch):
+    copied: list[str] = []
+    monkeypatch.setattr(clipboard, "copy", lambda app, text: copied.append(text))
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = fleet(pilot)
+        keys = lambda: shown(screen.query_one("#hints", Static))  # noqa: E731
+        sent(world, "1111-busy", "oo-1", from_agent(agents.YOU, "Rebase on main, then push."))
+        await until(pilot, lambda: lines_of(pilot), "the message")
+        await pilot.pause()
+        (line,) = lines_of(pilot)
+        start = reads(line).index("Rebase")
+        # Dragging over it selects some of it, and it stays as it was, rather than opening.
+        await pilot.mouse_down(MessageLine, offset=(start, 0))
+        await pilot.hover(MessageLine, offset=(start + 11, 0))
+        await pilot.mouse_up(MessageLine, offset=(start + 11, 0))
+        await pilot.pause()
+        assert screen.get_selected_text() == "Rebase on ma" and not line.open
+        assert keys().startswith("ctrl+c copy  ·  esc unselect")
+        await pilot.press("ctrl+c")
+        assert copied == ["Rebase on ma"]
+        await pilot.press("escape")
+        assert not screen.get_selected_text() and "ctrl+c" not in keys()
+        # All of an open one can be, from who sent it to the last word.
+        line.toggle()
+        await pilot.pause()
+        await pilot.mouse_down(MessageLine, offset=(0, 0))
+        await pilot.hover(MessageLine, offset=(len("Rebase on main, then push."), 1))
+        await pilot.mouse_up(MessageLine, offset=(len("Rebase on main, then push."), 1))
+        await pilot.pause()
+        said = screen.get_selected_text()
+        assert said.startswith("▾ ") and said.endswith("busy oo-1\nRebase on main, then push.")
+        assert line.open
 
     drive(scenario)
 

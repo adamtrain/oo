@@ -15,6 +15,7 @@ from typing import Any, ClassVar
 from rich.style import Style
 from rich.text import Text
 from textual import on
+from textual.actions import SkipAction
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.color import Color
@@ -2388,8 +2389,26 @@ class FleetScreen(Screen[None]):
             return "mq length: " + " · ".join(f"{repo} {n}" for repo, n in sorted(long.items()))
         return "".join(f"mq length {n}" for n in long.values())
 
+    def action_copy_text(self) -> None:
+        """Copy the text you've selected with the mouse, as Textual would, but through the
+        system's own tool too, since macOS's Terminal ignores the way Textual copies."""
+        selected = self.get_selected_text()
+        if not selected:
+            raise SkipAction()
+        clipboard.copy(self.app, selected)
+        self.toast("Copied.")
+
+    def watch_selections(self) -> None:
+        """Say ctrl+c copies what's selected while there's some: Esc or a click clears it."""
+        if self.is_mounted:
+            self._keys()
+
     def _keys(self) -> None:
         """Name, along the bottom, the keys that do something where the cursor is."""
+        if self.get_selected_text():
+            shown = [("ctrl+c", "copy"), ("esc", "unselect")]
+            self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
+            return
         if self.query_one(Messages).writing:
             shown = [("enter", "send"), ("tab", "who it's to"), ("esc", "back to the list")]
             self.query_one("#hints", Static).update(footer.line(shown, self.size.width - 2))
