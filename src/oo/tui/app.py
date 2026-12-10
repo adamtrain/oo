@@ -938,7 +938,11 @@ class FleetScreen(Screen[None]):
         """Ask GitHub about the branches, if it's been a while or they've changed."""
         about = {(e.id, e.branch, e.commit) for e in envs}
         waited = time.monotonic() - self._github_asked
-        queued = any(s.pr and s.pr.open and s.pr.in_queue for s in (self.github or {}).values())
+        # Asked more often while a pull request is in the merge queue, or waiting to go in.
+        queued = any(
+            s.pr and s.pr.open and (s.pr.in_queue or s.pr.waiting)
+            for s in (self.github or {}).values()
+        )
         every = QUEUED_EVERY if queued else GITHUB_EVERY
         if self._no_gh or (about == self._github_about and waited < every):
             return

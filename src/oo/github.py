@@ -519,7 +519,8 @@ class PullRequest:
     # see `zippy`. Nothing where it couldn't, or the pull request isn't in the line.
     place: int = 0
     # Whether that queue has it waiting to go into its line instead, which gives it no place
-    # there yet, and what it says holds it back, like `checks pending`: see `zippy`.
+    # there yet and isn't being in the queue, and what holds it back, like `waiting on
+    # checks`: see `zippy`.
     waiting: bool = False
     held: tuple[str, ...] = ()
     # Where that queue's own site is, while its comment links to the pull request there.
@@ -559,8 +560,12 @@ class PullRequest:
         """Whether it's in the merge queue. GitHub's own gives it a place there. One that
         isn't GitHub's says so in its comment, whatever its box says: the queue unticks the
         box itself as it comes to merge one, and takes a while to let go of one you untick.
+        Unless the queue's own site has it waiting to go in instead, which its comment calls
+        queued too: it isn't in the queue until the queue has given it a place there.
         """
-        return self.queued is not None or (bool(self.box) and _in_queue(self.stage))
+        if self.queued is not None:
+            return True
+        return bool(self.box) and not self.waiting and _in_queue(self.stage)
 
     @property
     def dropped(self) -> str:

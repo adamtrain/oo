@@ -9,9 +9,8 @@ from rich.console import Group, RenderableType
 from rich.padding import Padding
 from rich.text import Text
 
-from .. import render
+from .. import render, zippy
 from ..github import STALE, PullRequest, Remark
-from ..zippy import PENDING
 from . import links
 
 # How many lines of what started a thread to show before it's opened, and how long each can be.
@@ -41,15 +40,20 @@ def place(pr: PullRequest, of: bool = False) -> str:
     """Where one in the merge queue is in it, like `queued 3`, or with `of`, `queued 3 of 22`.
     A queue that isn't GitHub's own has its own word for where the pull request has got to:
     `queued`, or `failed` while its checks there have. That's said in place of `queued`,
-    and alone where the queue couldn't be asked for the place. One the queue has waiting to
-    go into its line has no place there yet, so it says what holds it back instead, like
-    `waiting: checks pending`."""
+    and alone where the queue couldn't be asked for the place."""
     if pr.queued is not None:
         return queued(pr.queued, pr.queue if of else 0)
-    if pr.waiting and not pr.place:
-        return f"waiting: {', '.join(pr.held)}" if pr.held else "waiting"
     word = pr.stage or "queued"
     return queued(pr.place, pr.queue if of else 0, word) if pr.place else word
+
+
+def held(pr: PullRequest) -> Text:
+    """One a merge queue that isn't GitHub's has waiting to go in, which isn't in the queue
+    yet, whatever the queue's comment on it says: like `not queued: waiting on checks`, with
+    what holds it back. Red while that's its checks having failed, and amber otherwise, as
+    its checks would be: it's still for you to get it in."""
+    said = "not queued" + (f": {', '.join(pr.held)}" if pr.held else "")
+    return Text(said, style=render.ERROR if zippy.FAILED in pr.held else render.AMBER)
 
 
 def checks(pr: PullRequest, manual: bool = False) -> Text:
@@ -59,7 +63,8 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     One in the merge queue says where it is in that instead, like `queued 3`, or just
     `queued` or `failed` where the queue isn't GitHub's and couldn't be asked for the
     place: its checks are the queue's business by then. How long the queue is goes for
-    every pull request in it, so that's said once, by the list, and not here.
+    every pull request in it, so that's said once, by the list, and not here. One that
+    queue has waiting to go in says it isn't queued yet, and what holds it back: see `held`.
 
     `manual` is one you've left out of the updates oo makes to branches itself, which is
     said after, like `✕ 2 · no auto-update`: if its checks fail, having them run again is
@@ -68,13 +73,13 @@ def checks(pr: PullRequest, manual: bool = False) -> Text:
     found = pr.checks
     if pr.open and pr.in_queue:
         # Amber while the queue's own checks have failed on it, which is for the queue to
-        # try again or let it go for, or it's held back from the line by more than its
-        # checks still running.
-        stuck = pr.troubled or any(why != PENDING for why in pr.held)
-        return Text(place(pr), style=render.AMBER if stuck else render.BLUE)
+        # try again or let it go for.
+        return Text(place(pr), style=render.AMBER if pr.troubled else render.BLUE)
     if not pr.open:
         return Text("")
-    if found is None or not found.total:
+    if pr.waiting:
+        cell = held(pr)
+    elif found is None or not found.total:
         cell = Text("")
     elif found.state == "failing":
         cell = Text(f"✕ {found.failed}", style=render.ERROR)
@@ -126,9 +131,12 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
 
 def standing(pr: PullRequest) -> str:
     """How it stands, in a word or two: like `open ✕` with how its checks came out, or
-    `queued 3 of 22` in the merge queue."""
+    `queued 3 of 22` in the merge queue, or `not queued: waiting on checks` waiting to go
+    in."""
     if pr.open and pr.in_queue:
         return place(pr, of=True)
+    if pr.open and pr.waiting:
+        return held(pr).plain
     marks = {"failing": " ✕", "running": " »", "passing": " ✓"}
     return pr.state + (marks.get(pr.checks.state, "") if pr.checks and pr.open else "")
 

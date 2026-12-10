@@ -79,7 +79,8 @@ def test_who_waits_to_go_in_has_no_place_but_what_holds_it_back():
     ]
     entries = [{"position": 1, "pr": {"number": 7}}]
     line = zippy.parse(json.dumps({"queue": queue, "entries": entries, "waiting": waiting}), REPO)
-    assert line == Line({7: 1}, {8: ("not approved", "checks pending", "brand new thing"), 9: ()})
+    held = ("needs approval", "waiting on checks", "brand new thing")
+    assert line == Line({7: 1}, {8: held, 9: ()})
     assert line.long == 1  # only those in the line
 
 
@@ -154,6 +155,7 @@ def test_where_youve_said_zippy_is_is_where_its_asked(asked):
     plain = PullRequest(7, "approved", f"{URL}7", queued=3, queue=22)
     assert not zippy.wanted([env], {"e1": BranchStatus(pr=plain)}, yours)
     # And what isn't the address of a site is asked nowhere.
+    zippy.SEEN.clear()
     assert zippy.placed([env], statuses, "yours.example.com") == statuses and len(calls) == 2
 
 
@@ -177,7 +179,8 @@ def test_each_pull_request_gets_its_place_and_the_repository_how_long_the_line_i
     assert found["e2"] == BranchStatus(pr=replace(waiting, queue=3), queue=3)  # not in the line
     assert found["e3"] == statuses["e3"]
     assert [env_id for env_id, _ in calls] == ["e1"]  # once for the repository
-    # One its comment has as queued that Zippy has waiting to go in gets why, and no place.
+    # One its comment has as queued that Zippy has waiting to go in gets why, and no place,
+    # and isn't in the queue.
     answers[""] = json.dumps(
         {
             "queue": {"owner": "acme", "repo": "widgets"},
@@ -186,8 +189,16 @@ def test_each_pull_request_gets_its_place_and_the_repository_how_long_the_line_i
         }
     )
     found = zippy.placed(envs, statuses)
-    assert found["e1"].pr == boxed(7, queue=1, waiting=True, held=("checks pending",))
+    assert found["e1"].pr == boxed(7, queue=1, waiting=True, held=("waiting on checks",))
+    assert not found["e1"].pr.in_queue
     assert found["e2"].pr == replace(waiting, queue=1)
+    # Where Zippy can't be asked for a while, what it said last stands, so the comment
+    # doesn't have it seem to go into the queue and out again.
+    answers[""] = None
+    assert zippy.placed(envs, statuses) == found
+    seen, line = zippy.SEEN[REPO]
+    zippy.SEEN[REPO] = (seen - zippy.STANDS_FOR, line)
+    assert zippy.placed(envs, statuses) == statuses
 
 
 def test_its_asked_from_an_environment_thats_running_and_another_if_that_one_cant(asked):
@@ -207,8 +218,10 @@ def test_its_asked_from_an_environment_thats_running_and_another_if_that_one_can
     # The one whose pull request is in the queue first, then another that's running.
     assert [env_id for env_id, _ in calls] == ["e3", "e2"]
     assert [found[e].pr.place for e in ("e1", "e2", "e3")] == [1, 0, 2]
-    # With nowhere to ask from, or no answer, it's GitHub's word alone.
+    # With nowhere to ask from, or no answer, it's GitHub's word alone, once what Zippy
+    # said last has had its while.
     answers["e2"] = None
+    zippy.SEEN.clear()
     assert zippy.placed(envs, statuses) == statuses
     assert zippy.placed(envs[:1], statuses) == statuses
 

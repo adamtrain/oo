@@ -2025,8 +2025,10 @@ def test_the_list_as_json_asks_zippy_where_a_queued_pull_request_is(box, monkeyp
     store.Settings(zippy="https://yours.example.com").save()
     assert oo("ls", "--json").exit_code == 0
     assert asked[-1][2] == "https://yours.example.com"
-    # With no answer, it's what GitHub said.
+    # With no answer, what it said last stands for a while, and then it's what GitHub said.
     monkeypatch.setattr(zippy, "ask", lambda env_id, repo, where: None)
+    assert json.loads(oo("ls", "--json").stdout)[0]["pull_request"]["queued"] == 3
+    zippy.SEEN.clear()
     assert json.loads(oo("ls", "--json").stdout)[0]["pull_request"]["queued"] is None
 
 

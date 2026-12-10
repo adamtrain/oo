@@ -90,10 +90,12 @@ def _own_home(monkeypatch, tmp_path_factory):
 
 @pytest.fixture(autouse=True)
 def _no_queue_seen(monkeypatch):
-    """Start each test knowing of no merge queue's site, whatever an earlier one saw."""
+    """Start each test knowing of no merge queue's site or line, whatever an earlier one
+    saw."""
     from oo import zippy
 
     monkeypatch.setattr(zippy, "KNOWN", {})
+    monkeypatch.setattr(zippy, "SEEN", {})
 
 
 @pytest.fixture(autouse=True)

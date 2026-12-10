@@ -60,16 +60,22 @@ def test_checks_in_a_few_characters():
     assert pr.standing(replace(placed, stage="failed")) == "failed 3 of 78"
     # And none where it isn't in the line it's said to be in, though the line has a length.
     assert pr.standing(replace(placed, place=0)) == "queued"
-    # Where the queue has it waiting to go into the line, it has no place there yet, and
-    # it says what holds it back: amber where that's more than its checks still running.
-    held = replace(boxed, stage="queued", queue=78, waiting=True, held=("checks pending",))
-    assert pr.checks(held).plain == "waiting: checks pending"
-    assert pr.standing(held) == "waiting: checks pending"
-    assert pr.checks(held).style == render.BLUE
-    stuck = replace(held, held=("not approved", "checks failed"))
-    assert pr.checks(stuck).plain == "waiting: not approved, checks failed"
-    assert pr.checks(stuck).style == render.AMBER
-    assert pr.checks(replace(held, held=())).plain == "waiting"
+    # Where the queue's own site has it waiting to go in, it isn't in the queue, whatever
+    # the comment says: it says so, and what holds it back, red for its checks failing.
+    held = replace(boxed, stage="queued", queue=78, waiting=True, held=("waiting on checks",))
+    assert not held.in_queue and held.merging  # its box is still ticked
+    assert pr.checks(held).plain == "not queued: waiting on checks"
+    assert pr.checks(held).style == render.AMBER
+    assert pr.standing(held) == "not queued: waiting on checks"
+    assert pr.reviews(held).plain != "queued"  # its reviews are its own business again
+    stuck = replace(held, held=("needs approval", "checks failed"))
+    assert pr.checks(stuck).plain == "not queued: needs approval, checks failed"
+    assert pr.checks(stuck).style == render.ERROR
+    assert pr.checks(replace(held, held=())).plain == "not queued"
+    # And with its checks failed, they're for oo to update its branch for, as for any other.
+    assert replace(held, checks=Checks("failing", failed=1)).failing
+    assert not replace(held, waiting=False, checks=Checks("failing", failed=1)).failing
+    assert pr.checks(held, manual=True).plain == "not queued: waiting on checks · no auto-update"
     # Ticked and still waiting to go in, it's its checks as ever.
     assert pr.checks(replace(boxed, stage="waiting")).plain == "✓"
     assert pr.checks(boxed).plain == "✓"

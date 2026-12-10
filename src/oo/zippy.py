@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import json
 import shlex
+import time
 from collections.abc import Mapping
 from dataclasses import dataclass, field, replace
 from typing import Any
@@ -41,27 +42,34 @@ ASK = (
 TIMEOUT = 15.0
 # How many environments to try asking from, before going without a repository's line.
 TRIES = 2
+# Each repository's line as Zippy last gave it, and when, for as long as oo runs. Where it
+# can't be asked, the line it gave last stands in for a while: going by the queue's comment
+# instead would have a pull request that's only waiting to go in seem to go into the line
+# and come out again.
+SEEN: dict[tuple[str, str], tuple[float, Line]] = {}
+STANDS_FOR = 300.0
 
 
 # What Zippy says holds a pull request back from its line, cut to a few words, by its code
 # for each. Any other is said in its own words, as near as its code gives them.
 REASONS = {
-    "pr_checks_pending": "checks pending",
+    "pr_checks_pending": "waiting on checks",
     "pr_checks_failed": "checks failed",
-    "not_approved": "not approved",
-    "needs_fresh_approval": "approval stale",
-    "lower_layer_not_queued": "layer below not queued",
-    "draft": "draft",
+    "not_approved": "needs approval",
+    "needs_fresh_approval": "needs fresh approval",
+    "lower_layer_not_queued": "waiting on the layer below",
+    "draft": "a draft",
     "wrong_base": "wrong base",
 }
-# The one that's it getting on as it should, which wants nothing of you.
-PENDING = REASONS["pr_checks_pending"]
+# The one that wants its checks fixed.
+FAILED = REASONS["pr_checks_failed"]
 
 
 @dataclass(frozen=True, slots=True)
 class Line:
     """Who's in a merge queue, and where: each pull request's place, counting from 1. And
-    who's waiting to go in, which Zippy gives no place: what holds each one back."""
+    who's waiting to go in, which Zippy gives no place: what holds each one back. One
+    that's waiting isn't in the queue yet, whatever the queue's comment on it says."""
 
     places: dict[int, int] = field(default_factory=dict)
     held: dict[int, tuple[str, ...]] = field(default_factory=dict)
@@ -171,16 +179,21 @@ def placed(
 
     Each repository with a pull request that has the queue's box is asked about, from
     inside one of its environments that's running: one whose pull request is in the queue
-    for choice. What can't be asked is done without.
+    for choice. What can't be asked goes by what was last said, for a while, and is done
+    without after that.
     """
     found = dict(statuses)
+    now = time.monotonic()
     for repo, (where, boxed) in _repos(envs, statuses, site).items():
-        waiting = lambda env: bool((pull := found[env.id].pr) and pull.in_queue)  # noqa: E731
-        running = sorted((env for env in boxed if env.running), key=lambda env: not waiting(env))
+        queued = lambda env: bool((pull := found[env.id].pr) and pull.in_queue)  # noqa: E731
+        running = sorted((env for env in boxed if env.running), key=lambda env: not queued(env))
         line = None
         for env in running[:TRIES]:
             if (line := ask(env.id, repo, where)) is not None:
+                SEEN[repo] = (now, line)
                 break
+        if line is None and (seen := SEEN.get(repo)) and now - seen[0] < STANDS_FOR:
+            line = seen[1]
         if line is None:
             continue
         for env in boxed:
