@@ -385,7 +385,10 @@ who wrote it. Only the first kind counts, in a thread or under the pull request:
 - A thread that's all a bot's, with nothing in it for you to do, is set aside as if you'd
   [ignored](#an-environments-details) it: not counted, not listed, not handed to Claude.
   It's back as soon as anyone says more in it, and you can bring it back yourself.
-- Where Claude can't tell, or can't be asked, the comment counts.
+- Claude is asked about each comment on its own, a few at once, so that it can't mistake one
+  for another.
+- Where Claude can't tell, or can't be asked, the comment counts. Where its answer isn't
+  clear, it's asked again the next time GitHub is.
 - Each comment is sorted once, and again only if the bot rewrites it. What was made of it
   is kept in `judged.json`, until its pull request is merged or closed. A newer oo that
   asks Claude differently sorts them all again: the file says which instructions it was
