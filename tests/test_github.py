@@ -852,6 +852,24 @@ def test_only_what_could_count_is_put_up_for_judging():
     assert counted(threaded(thread("T1", nameless)), {}) == (1, 1, 0, [])
 
 
+def test_what_only_ever_reports_is_never_counted_nor_judged():
+    # A code reviewer's summary, when its findings are in threads, and the merge queue saying
+    # where it's got to. Claude has taken a summary saying all was well for a finding.
+    summary_ = {**bot("C1"), "body": "<!-- greptile_summary -->\n\nSafe to merge."}
+    queue = {**bot("C2"), "author": {"__typename": "Bot", "login": "merge-queue-prod"}}
+    maintainers = {**bot("C3"), "body": "\n<!-- maintainers-comment -->\n<details>"}
+    finding = {**bot("C4"), "body": "This can be None."}
+    pr = threaded(under=(summary_, queue, maintainers, finding))
+    assert counted(pr, {}) == (0, 0, 0, ["C4"])
+    # Not even once something has made of one that it wants you.
+    wanted = dict.fromkeys(("C1", "C2", "C3", "C4"), (AT, True))
+    assert counted(pr, wanted) == (0, 0, 1, [])
+    assert [id for id, _ in github.parse_detail({**pr, "url": "u"}, judged={}).unjudged] == ["C4"]
+    # A person who happens to write the same is still a person.
+    person = {**said("09:00"), "id": "C5", "body": "<!-- greptile_summary --> a question"}
+    assert counted(threaded(under=(person,)), {}) == (0, 0, 1, [])
+
+
 def test_the_details_say_which_of_a_programs_threads_are_set_aside_or_still_to_judge():
     def detailed(judged: dict | None) -> github.Remark:
         pr = {**threaded(thread("T1", bot("C1"))), "url": "u"}

@@ -343,6 +343,30 @@ def _bot(comment: dict[str, Any]) -> bool:
     return _dig(comment, "author", "__typename") == "Bot"
 
 
+# Programs whose comments under a pull request only ever report, whatever they say, by who
+# they are or by the mark each hides at the top of its comment. Theirs are never counted, nor
+# handed to Claude to judge: a summary from a code reviewer whose findings are in threads, the
+# merge queue saying where it's got to, coverage, who maintains the files, checks passing,
+# needing approval.
+REPORTERS = frozenset({"merge-queue-prod", "datadog-vantainc"})
+REPORTS = (
+    "<!-- greptile_summary -->",
+    "<!-- merge-queue:v1 -->",
+    "<!-- maintainers-comment -->",
+    "<!-- pr-checks-passed -->",
+    "<!-- pr-approval-live -->",
+)
+
+
+def _report(comment: dict[str, Any]) -> bool:
+    """Whether a comment is one of those, that never wants anything of you."""
+    if not _bot(comment):
+        return False
+    body = comment.get("body")
+    marked = isinstance(body, str) and body.lstrip().startswith(REPORTS)
+    return marked or _dig(comment, "author", "login") in REPORTERS
+
+
 def _written(comment: dict[str, Any]) -> str:
     """When a comment was last written: rewritten, or else made. Programs often rewrite theirs."""
     return comment.get("lastEditedAt") or comment.get("createdAt") or ""
@@ -367,6 +391,8 @@ def _counts(comment: dict[str, Any], judged: Judged | None, people: bool = False
     """
     if not _bot(comment):
         return True
+    if _report(comment):
+        return False
     return not people if judged is None else _wants(comment, judged) is True
 
 
@@ -426,7 +452,7 @@ def _unjudged(
     ]
     # The merge queue's box is rewritten every time the pull request moves in the queue, and
     # is never something to answer, so it isn't judged.
-    under = [comment for comment in _nodes(pr, "comments") if _box(comment) is None]
+    under = [c for c in _nodes(pr, "comments") if _box(c) is None and not _report(c)]
     said += [comment for comment in under if _fresh(comment, since)]
     due = (c for c in said if _bot(c) and _wants(c, judged) is None)
     return tuple({c["id"]: _written(c) for c in due}.items())
@@ -711,7 +737,7 @@ MORE = (
     " id headRefOid baseRef { target { oid } } viewerDidAuthor"
     " title mergeable updatedAt reviewRequests { totalCount }"
     " comments(last: 30) { totalCount nodes { id body createdAt lastEditedAt viewerDidAuthor"
-    " author { __typename } reactionGroups { viewerHasReacted } } }"
+    " author { __typename login } reactionGroups { viewerHasReacted } } }"
     " opening: comments(first: 5) { nodes { id body author { __typename } } }"
     " mergeQueueEntry { position mergeQueue { entries { totalCount } } }"
     " autoMergeRequest { enabledAt }"
@@ -1124,7 +1150,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     mergeQueueEntry { position mergeQueue { entries { totalCount } } }
     commits(last: 1) { nodes { commit { statusCheckRollup { @contexts } } } }
     comments(last: 30) { nodes { id body createdAt lastEditedAt viewerDidAuthor
-      author { __typename } reactionGroups { viewerHasReacted } } }
+      author { __typename login } reactionGroups { viewerHasReacted } } }
     reviewThreads(last: 50) { nodes { id isResolved path line
       comments(first: 30) { totalCount nodes { id createdAt lastEditedAt body
         author { __typename login } viewerDidAuthor reactionGroups { viewerHasReacted } } }

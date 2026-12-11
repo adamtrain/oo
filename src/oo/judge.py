@@ -54,7 +54,8 @@ Those are for the author to know, not to act on, even where one says something i
 A check or tool reporting how its run went is a report even when it failed or flagged
 something: passed or failed, an exit code, a link to its logs or a guide. A finding names
 the problem itself, in the code. Who a comment mentions or tags, its labels and badges, and
-how it's laid out don't change which it is.
+how it's laid out don't change which it is. Nor do the commit titles, links and footers a
+report quotes: a commit title says what was done, not what to do.
 
 If you can't tell, it does.
 

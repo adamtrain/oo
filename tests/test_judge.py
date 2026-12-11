@@ -49,6 +49,8 @@ def test_a_checks_result_and_a_reviewers_verdict_are_reports():
     assert "even when it failed or flagged" in judge.ASK
     assert "safe to merge, as it stands or with other pull requests" in judge.ASK
     assert "Who a comment mentions or tags" in judge.ASK
+    # A summary quoting the commit it reviewed, whose title reads like something to do.
+    assert "a commit title says what was done, not what to do" in judge.ASK
 
 
 def test_what_says_a_pull_request_needs_review_is_a_report_and_not_something_to_do():

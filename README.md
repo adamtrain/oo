@@ -383,6 +383,9 @@ something to change. The rest is a report: what was reviewed, how the tests went
 preview is, that it still needs someone's approval. One bot leaves both, so it's what a comment says that tells them apart, not
 who wrote it. Only the first kind counts, in a thread or under the pull request:
 
+- Some bots only ever report, so what they say under the pull request is never counted or
+  sorted: Greptile's summary, since its findings are in threads, the merge queue's comment,
+  coverage, who maintains the files, checks passing and needing approval.
 - Nothing a bot said counts until it's been sorted, so nothing is flagged and then taken
   back. That's a few seconds after GitHub mentions it.
 - A thread that's all a bot's, with nothing in it for you to do, is set aside as if you'd
