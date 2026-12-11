@@ -20,7 +20,7 @@ from .. import attention, prompts, render
 from ..github import MERGE, REBASE, SITE, Remark
 from ..store import Settings
 from . import footer
-from .oocp import ALL, ENV, GROUP, About, Choice, MessageLine, Said, To, ToScreen
+from .oocp import ALL, ENV, GROUP, About, Choice, Done, MessageLine, Said, To, ToScreen
 
 
 class ConfirmScreen(ModalScreen[bool]):
@@ -800,12 +800,35 @@ class Search(Input):
             self.screen.leave_search()
 
 
+# The keys that move over the log, and how: by lines, by pages, or to an end. Vim's letters
+# move it too, as they do in a pager.
+SCROLLS = {
+    "up": ("scroll_relative", -1),
+    "k": ("scroll_relative", -1),
+    "down": ("scroll_relative", 1),
+    "j": ("scroll_relative", 1),
+    "pageup": ("scroll_page_up", None),
+    "b": ("scroll_page_up", None),
+    "pagedown": ("scroll_page_down", None),
+    "space": ("scroll_page_down", None),
+    "home": ("scroll_home", None),
+    "g": ("scroll_home", None),
+    "end": ("scroll_end", None),
+    "G": ("scroll_end", None),
+}
+# The keys that put it away: L again, as it was opened, as well as Esc and q.
+CLOSES = {"escape", "q", "L"}
+
+
 class LogScreen(ModalScreen[None]):
     """Everything oo has said it did since it opened, and every message your agents were
-    sent in that time, oldest first. A message is its first two lines until it's clicked.
+    sent in that time, oldest first, each with when. A message is its first two lines until
+    it's clicked. What's done while it's open comes in at the bottom, and it follows along
+    unless it's been scrolled up.
 
+    The arrows, Page Up and Down, Home and End move over it, or j, k, space, b, g and G.
     / searches it, and Tab narrows it to what's to do with one environment or group: one
-    of `abouts`. Any other key puts the log away.
+    of `abouts`. Esc, q or L puts it away, once there's nothing searched for to let go of.
     """
 
     BINDINGS: ClassVar[list[BindingType]] = [
@@ -813,75 +836,68 @@ class LogScreen(ModalScreen[None]):
     ]
     AUTO_FOCUS = None  # the search, only once it's asked for
 
-    def __init__(self, history: list[str | Said], abouts: Sequence[About] = (), gists: bool = True):
+    def __init__(
+        self, history: list[Done | Said], abouts: Sequence[About] = (), gists: bool = True
+    ):
         super().__init__()
         self.history = history
         self.gists = gists  # whether messages Claude has put in a line or two show that way
         self.abouts = list(abouts) or [About()]
         self.about = About()
         self.search = ""
+        self.last: Done | Said | None = None  # the newest that's been looked at to show
+        self.matched = 0  # how many of them showed
 
     def compose(self) -> ComposeResult:
-        with VerticalScroll(classes="box wide", can_focus=False):
+        with Vertical(classes="box wide log"):
             yield Label("What oo has done", classes="title", id="log-title")
             search = Search(placeholder=LOOK_FOR, compact=True, id="search", disabled=True)
             search.display = False
             yield search
-            yield Vertical(id="entries")
-            keys = [("/", "search"), ("tab", "whose")]
+            yield VerticalScroll(id="entries", can_focus=False)
+            keys = [("↑↓ pgup pgdn", "scroll"), ("/", "search"), ("tab", "whose")]
             if any(isinstance(entry, Said) for entry in self.history):
-                keys.append(("click", "open a message, or close it"))
-            keys.append(("any other key", "close"))
+                keys.append(("click", "open a message"))
+            keys.append(("esc", "close"))
             yield Static(footer.line(keys), classes="keys")
 
-    def on_mount(self) -> None:
-        self._fill()
-        self.query_one(VerticalScroll).scroll_end(animate=False)
+    async def on_mount(self) -> None:
+        # Kept at the bottom as what's new comes in, until it's scrolled up, and again once
+        # it's scrolled back down.
+        self.scroller.anchor()
+        await self._fill()
+        self.set_interval(1, self._more)
 
-    def _entries(self) -> list[list[str] | Said]:
-        """The log a thing at a time: what oo did with what more it said of it, or a message."""
-        entries: list[list[str] | Said] = []
-        for entry in self.history:
-            if isinstance(entry, Said):
-                entries.append(entry)
-            elif entry.startswith("  ") and entries and isinstance(entries[-1], list):
-                entries[-1].append(entry)  # more about the one before
-            else:
-                entries.append([entry])
-        return entries
+    @property
+    def scroller(self) -> VerticalScroll:
+        return self.query_one("#entries", VerticalScroll)
 
-    def _shown(self, entry: list[str] | Said) -> Text | Said | None:
+    def _shown(self, entry: Done | Said) -> Text | Said | None:
         """`entry` as it shows, with what's searched for lit up, or None if it doesn't."""
         if isinstance(entry, Said):
             if not self.about.heard(entry):
                 return None
             words = f"{entry.by} {entry.to} {entry.summary} {entry.body}"
             return entry if found(self.search, words) is not None else None
-        text = "\n".join(entry)
-        if not self.about.done(text):
+        if not self.about.done(str(entry)):
             return None
-        spans = found(self.search, text)
+        lit = entry.shown()
+        spans = found(self.search, lit.plain)
         if spans is None:
             return None
-        lit = Text(text)
         for start, end in spans:
             lit.stylize("reverse", start, end)
         return lit
 
-    def _fill(self) -> None:
-        """Show what's to do with whose it's narrowed to, and has what's searched for."""
-        title = "What oo has done"
-        if not self.about.everybody:
-            title += f" · {self.about.label}"
-        self.query_one("#log-title", Label).update(title)
-        entries = self.query_one("#entries", Vertical)
-        entries.remove_children()
+    def _widgets(self, entries: Sequence[Done | Said]) -> list[Static]:
+        """What shows of `entries`: those that are done a block at a time, between messages."""
         widgets: list[Static] = []
         lines: list[Text] = []
-        for entry in self._entries():
+        for entry in entries:
             shown = self._shown(entry)
             if shown is None:
                 continue
+            self.matched += 1
             if isinstance(shown, Text):
                 lines.append(shown)
                 continue
@@ -891,11 +907,55 @@ class LogScreen(ModalScreen[None]):
             widgets.append(MessageLine(shown, self.gists))
         if lines:
             widgets.append(Static(Text("\n").join(lines), classes="history"))
+        return widgets
+
+    def _title(self) -> None:
+        title = Text("What oo has done")
+        if not self.about.everybody:
+            title.append(f" · {self.about.label}")
+        narrowed = self.search or not self.about.everybody
+        if self.history:
+            count = f"{self.matched} of {len(self.history)}" if narrowed else str(self.matched)
+            title.append(f"  {count}", style=f"not bold {render.FAINT}")
+        self.query_one("#log-title", Label).update(title)
+
+    async def _fill(self) -> None:
+        """Show what's to do with whose it's narrowed to, and has what's searched for, from
+        the bottom."""
+        entries = self.scroller
+        entries.remove_children()
+        self.matched = 0
+        self.last = self.history[-1] if self.history else None
+        widgets = self._widgets(self.history)
         if not widgets:
             narrowed = self.search or not self.about.everybody
-            said = "Nothing that matches." if narrowed and self.history else "Nothing yet."
-            widgets.append(Static(said, classes="history"))
-        entries.mount_all(widgets)
+            if narrowed and self.history:
+                ways = ["esc lets go of the search"] if self.search else []
+                ways += [] if self.about.everybody else ["tab shows everybody's"]
+                said = f"Nothing that matches: {', and '.join(ways)}."
+            else:
+                said = "Nothing yet. What oo does, and the messages agents send, show up here."
+            widgets.append(Static(said, classes="history note", id="nothing"))
+        await entries.mount_all(widgets)
+        self._title()
+        entries.scroll_end(animate=False)
+
+    async def _more(self) -> None:
+        """Show what's been done since it was last looked at."""
+        if not self.history or self.history[-1] is self.last:
+            return
+        # Any it's seen may have gone off the top since: what's new comes after its last.
+        at = next(
+            (i + 1 for i in range(len(self.history) - 1, -1, -1) if self.history[i] is self.last),
+            0,
+        )
+        self.last = self.history[-1]
+        widgets = self._widgets(self.history[at:])
+        if widgets:
+            for nothing in self.query("#nothing"):
+                await nothing.remove()
+            await self.scroller.mount_all(widgets)
+        self._title()
 
     def action_whose(self) -> None:
         """Ask whose doings and messages to show: everybody's, a group's, or one's."""
@@ -913,16 +973,14 @@ class LogScreen(ModalScreen[None]):
         def chosen(choice: Choice | None) -> None:
             if choice is not None:
                 self.about = self.abouts[choices.index(choice)]
-                self._fill()
-                self.query_one(VerticalScroll).scroll_end(animate=False)
+                self.call_next(self._fill)
 
         self.app.push_screen(ToScreen(choices, current, "Whose to show"), chosen)
 
     @on(Input.Changed, "#search")
-    def _searched(self, event: Input.Changed) -> None:
+    async def _searched(self, event: Input.Changed) -> None:
         self.search = event.value
-        self._fill()
-        self.query_one(VerticalScroll).scroll_end(animate=False)
+        await self._fill()
 
     @on(Input.Submitted, "#search")
     def _searching_done(self, event: Input.Submitted) -> None:
@@ -944,5 +1002,14 @@ class LogScreen(ModalScreen[None]):
         if event.character == "/":
             search.display, search.disabled = True, False
             search.focus()
-            return
-        self.dismiss(None)
+        elif event.key in SCROLLS:
+            how, by = SCROLLS[event.key]
+            if how == "scroll_relative":
+                self.scroller.scroll_relative(y=by, animate=False)
+            else:
+                getattr(self.scroller, how)(animate=False)
+        elif event.key in CLOSES:
+            if event.key == "escape" and search.display:
+                self.leave_search()  # Esc lets go of what's searched for before it closes
+            else:
+                self.dismiss(None)

@@ -68,7 +68,18 @@ from .modals import (
     everyone,
 )
 from .new import NewScreen
-from .oocp import About, Heard, MessageLine, Messages, Said, ToScreen, about, abouts, recipients
+from .oocp import (
+    About,
+    Done,
+    Heard,
+    MessageLine,
+    Messages,
+    Said,
+    ToScreen,
+    about,
+    abouts,
+    recipients,
+)
 from .results import ResultsScreen
 from .syncs import GITHUB, ONA, ZIPPY, Syncs
 from .terminal import TerminalScreen
@@ -349,7 +360,7 @@ class FleetScreen(Screen[None]):
         self._stands: list[str] = []
         self._bk_warned: set[str] = set()
         # Everything oo has said it did, a line each, oldest first. L shows the lot.
-        self.history: list[str | Said] = []
+        self.history: list[Done | Said] = []
         # What the agents in your environments have sent each other, as the watches tell it.
         self.heard = Heard()
         # When you last cleared them. Every message from before then is deleted in each
@@ -2613,9 +2624,7 @@ class FleetScreen(Screen[None]):
 
     def log_line(self, line: Text, detail: str | None = None) -> None:
         """Add to what oo has done, which L shows. What's worth knowing right away is a toast."""
-        self.history.append(line.plain)
-        if detail:
-            self.history.append(f"  {detail}")
+        self.history.append(Done(line, detail or ""))
         del self.history[:-HISTORY]  # oo can be left open for weeks
 
     def action_log(self) -> None:
@@ -3251,6 +3260,11 @@ class OoApp(App[None]):
     .box.fit { width: auto; min-width: 40; max-width: 76; }
     .box.form { width: 78; }
     .box.wide { width: 110; height: 90%; }
+    /* The log's heading, search and keys stay put, and what's between them scrolls. */
+    .box.log #entries {
+        height: 1fr; scrollbar-size-vertical: 1; scrollbar-background: $surface;
+    }
+    .box.log .keys { height: 1; }
     .box.help { width: 84; }
     .box.settings { width: 96; }
     .box.help .section { margin-top: 1; }

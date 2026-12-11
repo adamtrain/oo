@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import re
 import threading
 import time
 from collections.abc import Awaitable, Callable
@@ -4809,7 +4810,9 @@ def test_messages_sent_while_oo_is_open_are_in_the_log_and_open_on_a_click(world
         await pilot.pause()
         assert pilot.app.screen is log  # a click opens the message, and the log stays
         assert line.size.height > 2 and "Last line." in reads(line)
-        await pilot.press("x")
+        await pilot.press("x")  # a key that does nothing here leaves it be
+        assert pilot.app.screen is log
+        await pilot.press("q")
         assert pilot.app.screen is fleet(pilot)
 
     drive(scenario)
@@ -5179,6 +5182,53 @@ def test_the_messages_under_the_list_are_those_to_do_with_what_the_cursor_is_on(
     drive(scenario)
 
 
+def test_the_log_scrolls_with_its_keys_and_follows_what_oo_does_while_its_open(world):
+    async def scenario(pilot: Pilot) -> None:
+        for i in range(80):
+            fleet(pilot).log_line(Text(f"✓ Did thing {i}"), "with more to say" if i % 2 else None)
+        await pilot.press("L")
+        log = pilot.app.screen
+        assert isinstance(log, LogScreen)
+        await pilot.pause()
+        entries = log.query_one("#entries")
+        title = lambda: str(log.query_one("#log-title", Label).render())  # noqa: E731
+        bottom = entries.max_scroll_y
+        assert bottom > 0 and entries.scroll_y == bottom  # it opens at the newest
+        assert title().endswith(f"  {len(fleet(pilot).history)}")
+        # The keys move over it rather than put it away, and its heading and keys stay put.
+        await pilot.press("up", "up")
+        await pilot.pause()
+        assert pilot.app.screen is log and entries.scroll_y == bottom - 2
+        await pilot.press("home")
+        await pilot.pause()
+        assert entries.scroll_y == 0
+        await pilot.press("pagedown")
+        await pilot.pause()
+        assert 0 < entries.scroll_y < bottom
+        await pilot.press("G")
+        await pilot.pause()
+        assert entries.scroll_y == bottom
+        # Done while it's open, it comes in at the bottom, and at the bottom it's followed.
+        fleet(pilot).log_line(Text("✓ Did one more"))
+        await until(pilot, lambda: "Did one more" in str(entries.children[-1].render()), "it")
+        await until(pilot, lambda: entries.scroll_y == entries.max_scroll_y > bottom, "following")
+        # Scrolled up, it stays where it is.
+        await pilot.press("g")
+        await pilot.pause()
+        fleet(pilot).log_line(Text("✓ Did another"))
+        await until(pilot, lambda: "Did another" in str(entries.children[-1].render()), "it")
+        assert entries.scroll_y == 0
+        # Esc lets go of a search first, and then puts it away.
+        await pilot.press("slash", *"thing", "enter", "escape")
+        await pilot.pause()
+        assert pilot.app.screen is log and not log.query_one("#search").display
+        await pilot.press("escape")
+        await pilot.pause()
+        assert pilot.app.screen is fleet(pilot)
+
+    drive(scenario)
+
+
 def test_the_log_is_searched_with_slash_and_narrowed_with_tab(world):
     async def scenario(pilot: Pilot) -> None:
         screen = fleet(pilot)
@@ -5190,9 +5240,15 @@ def test_the_log_is_searched_with_slash_and_narrowed_with_tab(world):
         await pilot.press("L")
         log = pilot.app.screen
         assert isinstance(log, LogScreen)
+        # What shows, without when: each says that after its mark, to the minute, and what
+        # more it said is under what it said.
+        unstamped = lambda line: re.sub(r"^ {9}", "  ", re.sub(r"^ {2}\d\d:\d\d  ", "", line))  # noqa: E731
         shown = lambda: "\n".join(  # noqa: E731
-            str(each.render()) if not isinstance(each, MessageLine) else str(each.said)
+            unstamped(line)
             for each in log.query_one("#entries").children
+            for line in (
+                str(each.render()) if not isinstance(each, MessageLine) else str(each.said)
+            ).split("\n")
         )
         assert "Started sam/busy" in shown() and "Deleted sam/wrapped" in shown()
         # / searches: each word's letters in order, in one word of what's there.
@@ -5217,12 +5273,15 @@ def test_the_log_is_searched_with_slash_and_narrowed_with_tab(world):
         ]
         await pilot.press("down", "down", "enter")
         await pilot.pause()
-        assert str(log.query_one("#log-title", Label).render()) == "What oo has done · sam/idle"
+        assert (
+            str(log.query_one("#log-title", Label).render())
+            == "What oo has done · sam/idle  2 of 4"
+        )
         assert shown() == (
             "Stopped sam/idle\n  It had been idle for 3h\n"
             "✉ busy oo-1 → idle oo-1: Rebased the export job."
         )
-        await pilot.press("x")
+        await pilot.press("L")  # as it was opened
         assert pilot.app.screen is fleet(pilot)
 
     drive(scenario)

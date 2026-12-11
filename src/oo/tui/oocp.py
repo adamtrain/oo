@@ -201,9 +201,7 @@ class Said:
         return [f"{self.names.get(env, then)} {session}" for env, then, session in self.given]
 
     def _stamp(self, now: datetime | None = None) -> str:
-        when, now = self.when.astimezone(), (now or datetime.now(UTC)).astimezone()
-        day = "" if when.date() == now.date() else f"{when:%b} {when.day} "
-        return f"{day}{when:%H:%M}"
+        return stamp(self.when, now)
 
     @property
     def yours(self) -> bool:
@@ -255,6 +253,38 @@ class Said:
 
     def __str__(self) -> str:
         return f"✉ {self.by} → {self.to}: {' '.join(self.body.split())}"
+
+
+def stamp(when: datetime, now: datetime | None = None) -> str:
+    """When something was, to the minute, with the day too where it wasn't today."""
+    when, now = when.astimezone(), (now or datetime.now(UTC)).astimezone()
+    day = "" if when.date() == now.date() else f"{when:%b} {when.day} "
+    return f"{day}{when:%H:%M}"
+
+
+@dataclass(frozen=True, slots=True)
+class Done:
+    """Something oo said it did, when, and what more it said of it, for L to show.
+
+    `line` starts with its mark, as ✓ or !, and a space: the time goes after the mark, as it
+    does after a message's, so the two line up in the log.
+    """
+
+    line: Text
+    detail: str = ""
+    when: datetime = field(default_factory=lambda: datetime.now(UTC))
+
+    def shown(self, now: datetime | None = None) -> Text:
+        marked = len(self.line.plain) > 1 and self.line.plain[1] == " "
+        mark, rest = (self.line[:2], self.line[2:]) if marked else (Text("  "), self.line)
+        when = stamp(self.when, now)
+        text = Text.assemble(mark, (when, render.FAINT), "  ", rest)
+        if self.detail:
+            text.append(f"\n{' ' * (2 + len(when) + 2)}{self.detail}", style=render.FAINT)
+        return text
+
+    def __str__(self) -> str:
+        return self.line.plain + (f"\n  {self.detail}" if self.detail else "")
 
 
 @cache
