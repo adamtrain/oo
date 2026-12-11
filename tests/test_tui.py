@@ -462,6 +462,10 @@ def world(monkeypatch, tmp_path):
     monkeypatch.setattr(summary, "generate", world.generate)
     monkeypatch.setattr(headless, "Session", world.session)
     monkeypatch.setattr(asking, "BEAT", 0)  # nobody here types before they've read
+    # GitHub is asked each time Ona answers, here where it's quick, and never of its own
+    # accord between times: the tests that look at its timing say when it is.
+    monkeypatch.setattr(tui, "GITHUB_EVERY", 0)
+    monkeypatch.setattr(tui, "TICK", 3600)
     monkeypatch.setattr(tmux, "Watch", world.watch)
     monkeypatch.setattr(tmux, "end", world.end)
     monkeypatch.setattr(tmux, "forget", world.forget)
@@ -5366,5 +5370,80 @@ def test_messages_call_an_environment_what_its_called_now_and_follow_it_when_it_
         )
         await until(pilot, lambda: len(lines_of(pilot)) == 3, "both")
         assert bodies(pilot) == ["Busy to idle.", "From nobody known.", "Sent before the move."]
+
+    drive(scenario)
+
+
+def corner(pilot: Pilot) -> str:
+    """What the corner under the list says, as plain text."""
+    return Text.from_markup(str(fleet(pilot).query_one("#detail", Static).border_title)).plain
+
+
+def test_while_github_fails_the_corner_counts_up_how_long_since_it_last_synced(world, monkeypatch):
+    queued = PullRequest(7, "approved", PR_URL, queued=3, queue=22)
+    world.github["1111-busy"] = BranchStatus(pr=queued, pushed=True, queue=22)
+
+    def failing(*args, **kwargs):
+        raise github.GitHubError("HTTP 504: Gateway Timeout")
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = fleet(pilot)
+        assert corner(pilot) == "mq length 22"  # nothing's behind, so nothing's said of it
+        monkeypatch.setattr(github, "lookup", failing)
+        await pilot.press("r")
+        await until(pilot, lambda: "GitHub" in corner(pilot), "the corner to say")
+        await settle(pilot)
+        assert corner(pilot) == "GitHub synced 0s ago · mq length 22"
+        # It counts up, a second at a time, from when GitHub last answered.
+        screen.syncs.worked[tui.GITHUB] -= 125
+        screen._tick()
+        await settle(pilot)
+        assert corner(pilot) == "GitHub synced 2m 05s ago · mq length 22"
+        # Once GitHub answers again, it's no longer said.
+        monkeypatch.setattr(github, "lookup", world.lookup)
+        await pilot.press("r")
+        await until(pilot, lambda: corner(pilot) == "mq length 22", "GitHub to answer")
+
+    drive(scenario)
+
+
+def test_github_is_asked_once_a_minute_at_most_and_a_turn_while_its_asked_is_skipped(
+    world, monkeypatch
+):
+    monkeypatch.setattr(tui, "GITHUB_EVERY", 60.0)
+    asked: list[float] = []
+    answer = threading.Event()
+    answer.set()
+
+    def lookup(envs, **kwargs):
+        asked.append(time.monotonic())
+        answer.wait(5)
+        return world.lookup(envs, **kwargs)
+
+    monkeypatch.setattr(github, "lookup", lookup)
+
+    async def scenario(pilot: Pilot) -> None:
+        screen = fleet(pilot)
+        assert len(asked) == 1  # as soon as Ona had listed the environments
+        # r asks Ona again, but GitHub only once it's been a minute.
+        listed = world.listed
+        await pilot.press("r")
+        await settle(pilot)
+        assert world.listed > listed and len(asked) == 1
+        # A minute on, its turn comes round.
+        answer.clear()
+        screen._github_due -= 60
+        screen._tick()
+        await until(pilot, lambda: len(asked) == 2, "GitHub to be asked")
+        # The next comes round while it's still being asked, so it's skipped, and GitHub is
+        # behind till what's being asked answers.
+        screen._github_due -= 60
+        screen._tick()
+        await pilot.pause()
+        assert len(asked) == 2 and corner(pilot).startswith("GitHub synced ")
+        answer.set()
+        await settle(pilot)
+        assert "GitHub" not in corner(pilot)
+        assert len(asked) == 2  # skipped, not put off till then
 
     drive(scenario)

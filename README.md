@@ -227,6 +227,9 @@ Under the list is more about the environment the cursor is on: what it wants of 
 uncommitted files, its pull request's title with how its checks and reviews stand, and its
 ticket. Its top right corner says how long the repository's merge queue is, like
 `mq length 37`, whichever environment the cursor is on, for a repository that has one.
+When syncing with Ona, GitHub or Zippy fails, or its turn is skipped because the last is
+still going, the corner says in amber how long it's been since it last worked, like
+`GitHub synced 2m 05s ago`, counting up each second until it works again.
 
 What oo is doing right now shows at the end of the top line, by a spinner. News and anything
 that went wrong come up as notifications that go away by themselves. `L` shows everything oo
@@ -402,7 +405,8 @@ is said in it.
 When GitHub next answers, a minute later at most, oo tells you what's new: checks that have
 finished, an approval, one gone stale, a request for changes, going into or coming out of
 the merge queue, GitHub no longer being set to merge it itself, and new comments or
-review threads. While a pull request is in the merge queue, GitHub is asked every 30 seconds.
+review threads. GitHub is asked once a minute and never more often, `r` and the merge queue
+included. Its turn is skipped if it's still being asked from the minute before.
 
 A narrow pane drops columns in this order, so that the list still fits: Agents, the
 environment's Attention, the pull request's, Review, Active, CI, Changes.
@@ -685,7 +689,7 @@ something of you, and is its overview:
   queue.
 
 While you're looking at an environment's details, oo asks again about all of it every
-minute, and every 30 seconds while its pull request is in the merge queue.
+minute.
 
 Four more keys in the overview deal with its pull request's loose ends, and with whether it
 does what its ticket asks. The first three use prompts from [your library](#the-library), and

@@ -51,8 +51,8 @@ LISTED = 12
 # The most of what a swarm's agents said to hand on to the one that makes something of it.
 HANDED_ON = 60_000
 # Seconds between looking again, of its own accord, at the environment that's showing: its
-# changes and its pull request. Sooner while it's in the merge queue.
-EVERY, QUEUED_EVERY = 60.0, 30.0
+# changes and its pull request. No sooner in the merge queue, so GitHub is spared.
+EVERY = 60.0
 # What marks a tab whose session or agent is at work, has something to put to you, or failed.
 WORKING, WANTS_YOU, FAILED = "» ", "▲ ", "✕ "
 
@@ -182,14 +182,6 @@ class DetailsScreen(Screen[None]):
         self._keys()
         self.look(again)
         self.look_at_pull()
-
-    @property
-    def _in_queue(self) -> bool:
-        """Whether its pull request is in the merge queue, going by whoever said so last."""
-        listed = self.status.pr if self.status else None
-        return (listed is not None and listed.open and listed.in_queue) or (
-            self.pull is not None and self.pull.in_queue
-        )
 
     # Who has the keyboard.
 
@@ -669,8 +661,7 @@ class DetailsScreen(Screen[None]):
         """While it's what you're looking at, it keeps itself up to date."""
         if getattr(self.app, "leaving", False):
             return
-        every = QUEUED_EVERY if self._in_queue else EVERY
-        if self.is_current and time.monotonic() - self._looked >= every:
+        if self.is_current and time.monotonic() - self._looked >= EVERY:
             self._look_at_it_all()
 
     @on(KeptTab.Ended)

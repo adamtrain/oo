@@ -196,8 +196,18 @@ def placed(
     for choice. What can't be asked goes by what was last said, for a while, and is done
     without after that.
     """
+    return place(envs, statuses, site)[0]
+
+
+def place(
+    envs: list[Env], statuses: Mapping[str, BranchStatus], site: str = ""
+) -> tuple[dict[str, BranchStatus], bool | None]:
+    """What `placed` gives, and whether Zippy answered: True if it did for each repository
+    it was asked about, False if it didn't for one, and None if there was nothing to ask
+    it from, with no environment running that could."""
     found = dict(statuses)
     now = time.monotonic()
+    answered: bool | None = None
     for repo, (where, boxed) in _repos(envs, statuses, site).items():
         queued = lambda env: bool((pull := found[env.id].pr) and pull.in_queue)  # noqa: E731
         running = sorted((env for env in boxed if env.running), key=lambda env: not queued(env))
@@ -206,6 +216,8 @@ def placed(
             if (line := ask(env.id, repo, where)) is not None:
                 SEEN[repo] = (now, line)
                 break
+        if running[:TRIES]:
+            answered = (answered is not False) and line is not None
         if line is None and (seen := SEEN.get(repo)) and now - seen[0] < STANDS_FOR:
             line = seen[1]
         if line is None:
@@ -220,4 +232,4 @@ def placed(
             if status.queue is None:
                 status = replace(status, queue=line.long)
             found[env.id] = status
-    return found
+    return found, answered

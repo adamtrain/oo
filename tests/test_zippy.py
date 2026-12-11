@@ -264,3 +264,21 @@ def test_a_queue_of_githubs_own_keeps_what_github_said(asked):
     github_queued = replace(boxed(7), queued=5, queue=22)
     statuses = {"e1": BranchStatus(pr=github_queued, queue=22)}
     assert zippy.placed([env], statuses) == statuses
+
+
+def test_it_says_whether_zippy_answered_or_there_was_nothing_to_ask_it_from(asked):
+    calls, answers = asked
+    answers[""] = said(7)
+    env = Env.from_json(raw_env("e1", "sam/in", "running"))
+    statuses = {"e1": BranchStatus(pr=boxed(7))}
+    found, answered = zippy.place([env], statuses)
+    assert answered is True and found["e1"].pr.place == 1
+    # What it said last still stands in, but it didn't answer this time.
+    answers[""] = None
+    assert zippy.place([env], statuses) == (found, False)
+    # With nothing running to ask it from, it wasn't asked at all.
+    stopped = Env.from_json(raw_env("e1", "sam/in", "stopped"))
+    asked_before = len(calls)
+    assert zippy.place([stopped], statuses)[1] is None and len(calls) == asked_before
+    # Nor with nothing to ask it about.
+    assert zippy.place([env], {"e1": BranchStatus()}) == ({"e1": BranchStatus()}, None)

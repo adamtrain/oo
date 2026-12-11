@@ -70,14 +70,18 @@ from .modals import (
 from .new import NewScreen
 from .oocp import About, Heard, MessageLine, Messages, Said, ToScreen, about, abouts, recipients
 from .results import ResultsScreen
+from .syncs import GITHUB, ONA, ZIPPY, Syncs
 from .terminal import TerminalScreen
 from .writing import tilde
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
+# GitHub is asked no more often than that whatever happens, r included: it's been known to
+# struggle. A turn that comes round while the last is still going is skipped.
 REFRESH = 10.0
 GITHUB_EVERY = 60.0
-# And how often it's asked while a pull request is in the merge queue, where things move.
-QUEUED_EVERY = 30.0
+# Seconds between looks at whether GitHub's turn has come, and at how long it's been since
+# a sync that's behind last worked, which the corner under the list counts up.
+TICK = 1.0
 # How often oo forgets what it keeps that nothing wants any more, and how many lines of what
 # it's done it goes on holding.
 SWEEP_EVERY = 15 * 60.0
@@ -323,16 +327,20 @@ class FleetScreen(Screen[None]):
         self._leaving = threading.Event()
         self._listed = 0.0  # when Ona last gave us the list, on the monotonic clock
         self._loading = False
+        self._load_began = 0.0  # when Ona was last asked for the list, on the monotonic clock
         self._again = False  # whether to ask again once what's being asked has answered
-        self._asking = ""  # who's being asked just now, if anyone: Ona, GitHub or Zippy
+        self._asking: dict[str, None] = {}  # who's being asked just now: Ona, GitHub or Zippy
         self._spinner: Timer | None = None
         self._frame = 0
         self._answered = False  # whether Ona has ever given us the list
         self._problem = ""  # why the list couldn't be refreshed, while it can't
         self._no_gh = False
-        self._github_asked = 0.0
-        self._github_about: set[tuple[str, str, str]] | None = None
+        # When GitHub is next to be asked, on the monotonic clock, and whether it's being
+        # asked now. Then when each kind of sync last worked, for once one hasn't.
+        self._github_due = 0.0
+        self._github_going = False
         self._github_problem = ""
+        self.syncs = Syncs()
         self._headings: list[str] = []
         self._shown: list[str] = []  # the IDs in the table, top to bottom
         # What each row stands for: an environment's ID, or a group's heading. A row of a
@@ -419,7 +427,8 @@ class FleetScreen(Screen[None]):
         self.query_one(EnvTable).focus()
         self._spinner = self.set_interval(SPIN_EVERY, self._spin, pause=True)
         self.reload()
-        self.set_interval(REFRESH, self.reload)
+        self.set_interval(REFRESH, self._refresh)
+        self.set_interval(TICK, self._tick)
         self.keeping = threading.Thread(target=self._keep, daemon=True)
         self.keeping.start()
         if self.asleep is not None:
@@ -478,12 +487,13 @@ class FleetScreen(Screen[None]):
     def reload(self) -> None:
         if not self._loading and self.asleep is None:
             self._loading = True
+            self._load_began = time.monotonic()
             self.spawn(self._load)
 
     def action_reload(self) -> None:
-        """Ask Ona and GitHub again now. If they're being asked already, that may be with
-        what's since changed, so they're asked once more when it's done."""
-        self._github_asked = 0.0
+        """Ask Ona again now, and GitHub with it if it's been a minute since it was last
+        asked. If Ona's being asked already, that may be with what's since changed, so it's
+        asked once more when it's done."""
         self._again = self._loading
         self._unrevived.clear()  # sessions that couldn't be started again are tried again
         self.reload()
@@ -945,7 +955,7 @@ class FleetScreen(Screen[None]):
 
     def _load(self) -> None:
         try:
-            self.on_ui(self.asking, "Ona")
+            self.on_ui(self.asking, ONA)
             try:
                 envs = by_branch(ona.list_envs(timeout=30))
             except OnaError as e:
@@ -956,16 +966,19 @@ class FleetScreen(Screen[None]):
             if moved or problems:
                 self.on_ui(self._groups_moved, moved, problems)
             self.on_ui(self._loaded, envs)
-            self._ask_github(envs)
         finally:
             # Said before the next round can start, so that it can't unsay that one's.
-            self.on_ui(self.asking, "")
+            self.on_ui(self.asking, ONA, False)
             self._loading = False
             self.on_ui(self._catch_up)
 
-    def asking(self, who: str) -> None:
-        """Say at the end of the strip that `who` is being synced, or with "" that nobody is."""
-        self._asking = who
+    def asking(self, who: str, on: bool = True) -> None:
+        """Say at the end of the strip that `who` is being synced, or with `on` false that
+        it isn't any more."""
+        if on:
+            self._asking[who] = None
+        else:
+            self._asking.pop(who, None)
         self._busy()
 
     def show_working(self, message: str, seconds: float | None = None) -> None:
@@ -989,45 +1002,84 @@ class FleetScreen(Screen[None]):
         said = Text()
         if self._working or self._asking:
             said = Text(f"{SPINNER[self._frame % len(SPINNER)]} ", style=render.ACCENT)
-            said.append_text(self._working or Text(f"syncing {self._asking}", style=render.FAINT))
+            syncing = Text(f"syncing {', '.join(self._asking)}", style=render.FAINT)
+            said.append_text(self._working or syncing)
         self.query_one("#asking", Static).update(said)
 
-    def _ask_github(self, envs: list[Env]) -> None:
-        """Ask GitHub about the branches, if it's been a while or they've changed."""
-        about = {(e.id, e.branch, e.commit) for e in envs}
-        waited = time.monotonic() - self._github_asked
-        # Asked more often while a pull request is in the merge queue, or waiting to go in.
-        queued = any(
-            s.pr and s.pr.open and (s.pr.in_queue or s.pr.waiting)
-            for s in (self.github or {}).values()
+    def _refresh(self) -> None:
+        """Ask Ona for the list again, as it's time to. If it's been asked since its last
+        turn and not answered yet, this one is skipped, and Ona is behind till it answers.
+        Asked since it was last oo's turn, after you did something, it stands for this one."""
+        waited = time.monotonic() - self._load_began
+        if self._loading and self.asleep is None and waited >= REFRESH:
+            self.syncs.missed(ONA)
+            self.show_corner()
+        self.reload()
+
+    def _tick(self) -> None:
+        self._sync_github()
+        if self.syncs.behind:
+            self.show_corner()  # counting up how long it's been
+
+    def _sync_github(self) -> None:
+        """Ask GitHub about the branches, if it's time: once Ona has listed them, and a
+        minute after it was last asked. If it's still being asked from last time, this time
+        is skipped, and GitHub is behind till that answers."""
+        if self._no_gh or self.asleep is not None or not self._answered:
+            return
+        now = time.monotonic()
+        if now < self._github_due:
+            return
+        self._github_due = now + GITHUB_EVERY
+        if self._github_going:
+            self.syncs.missed(GITHUB)
+            self.show_corner()
+            return
+        self._github_going = True
+        envs = list(self.envs)
+        asked = partial(
+            github.lookup,
+            envs,
+            more=True,
+            ignored=dict(self.oo.ignored),
+            blocking=self.settings.blocking,
+            judged=self.oo.verdicts(),
+            stacked=dict(self.stacked),
         )
-        every = QUEUED_EVERY if queued else GITHUB_EVERY
-        if self._no_gh or (about == self._github_about and waited < every):
-            return
-        self._github_asked, self._github_about = time.monotonic(), about
-        sent = self._github_asked
-        self.on_ui(self.asking, "GitHub")
+        self.spawn(partial(self._ask_github, envs, asked, now))
+
+    def _ask_github(
+        self, envs: list[Env], asked: Callable[[], dict[str, BranchStatus]], sent: float
+    ) -> None:
+        """Ask GitHub about `envs`, and then Zippy if there's a queue of its to ask about.
+        Runs off to one side."""
         try:
-            found = github.lookup(
-                envs,
-                more=True,
-                ignored=dict(self.oo.ignored),
-                blocking=self.settings.blocking,
-                judged=self.oo.verdicts(),
-                stacked=dict(self.stacked),
-            )
-        except NoGh:
-            self._no_gh = True
-            return
-        except GitHubError as e:
-            self.on_ui(self._github_failed, str(e))
-            return
-        if zippy.wanted(envs, found, self.settings.zippy):
-            # A merge queue that isn't GitHub's says where each pull request is in its line,
-            # and how long that is, only on its own site: asked next, and said apart.
-            self.on_ui(self.asking, zippy.NAME)
-            found = zippy.placed(envs, found, self.settings.zippy)
-        self.on_ui(self._github_answered, found, sent)
+            self.on_ui(self.asking, GITHUB)
+            try:
+                found = asked()
+            except NoGh:
+                self._no_gh = True
+                return
+            except GitHubError as e:
+                self.on_ui(self._github_failed, str(e))
+                return
+            finally:
+                self.on_ui(self.asking, GITHUB, False)
+            answered = None
+            if zippy.wanted(envs, found, self.settings.zippy):
+                # A merge queue that isn't GitHub's says where each pull request is in its
+                # line, and how long that is, only on its own site: asked next, said apart.
+                self.on_ui(self.asking, ZIPPY)
+                try:
+                    found, answered = zippy.place(envs, found, self.settings.zippy)
+                finally:
+                    self.on_ui(self.asking, ZIPPY, False)
+            self.on_ui(self._github_answered, found, sent, answered)
+        finally:
+            self.on_ui(self._github_done)
+
+    def _github_done(self) -> None:
+        self._github_going = False
 
     def _groups_moved(self, moved: int, problems: list[str]) -> None:
         if moved:
@@ -1045,11 +1097,14 @@ class FleetScreen(Screen[None]):
         self.envs = envs
         self.groups.take(envs)
         self._answered = True
+        self.syncs.ok(ONA)
         self._renamed()
         if self._problem:
             self._problem = ""
             self.log_line(render.success_line("Ona is answering again"))
         self.draw()
+        self.show_corner()
+        self._sync_github()
         self._tidy()
         self._watch_sessions()
         self._settle_sessions()
@@ -1076,12 +1131,26 @@ class FleetScreen(Screen[None]):
                 self.app.uninstall_screen(details)
 
     def _load_failed(self, message: str, detail: str | None) -> None:
+        self.syncs.missed(ONA)
+        self.show_corner()
         if message != self._problem:
             self._problem = message
             self.log_line(render.error_line(message), detail)
         self._title()
 
-    def _github_answered(self, found: dict[str, BranchStatus], sent: float = 0.0) -> None:
+    def _github_answered(
+        self, found: dict[str, BranchStatus], sent: float = 0.0, zipped: bool | None = None
+    ) -> None:
+        """GitHub has said how the branches stand, and Zippy where they are in its line if
+        it was `zipped`: True if it said, False if it couldn't, None if it wasn't asked."""
+        self.syncs.ok(GITHUB)
+        if zipped:
+            self.syncs.ok(ZIPPY)
+        elif zipped is False:
+            self.syncs.missed(ZIPPY)
+        else:
+            self.syncs.behind.pop(ZIPPY, None)  # nothing to ask it about any more
+        self.show_corner()
         if self.asleep is not None:
             return  # asked before it shut down, and answered after
         found = self._with_ours(found, sent or time.monotonic())
@@ -1324,6 +1393,8 @@ class FleetScreen(Screen[None]):
                 self.toast(line, "warning" if bad else "information", title="Pull request")
 
     def _github_failed(self, why: str) -> None:
+        self.syncs.missed(GITHUB)
+        self.show_corner()
         if why != self._github_problem:
             self._github_problem = why
             said = "Couldn't get pull requests from GitHub."
@@ -1472,8 +1543,6 @@ class FleetScreen(Screen[None]):
         note = "since its checks failed" if auto else ""
         self.log_line(render.success_line(line, note))
         self.toast(f"{line}{', ' + note if note else ''}.", title="Pull request")
-        # Its checks are starting again, so GitHub is asked about it next time round.
-        self._github_asked = 0.0
 
     def _put_back(self) -> set[str]:
         """Tick the merge queue's box again on each pull request that had it ticked when oo
@@ -1925,13 +1994,12 @@ class FleetScreen(Screen[None]):
         self._changed_here(env, pull, now)
 
     def _changed_here(self, env: Env, pull: PullRequest, now: dict[str, Any]) -> None:
-        """Have what's on the screen say what's `now` so of `pull`'s merging right away, with
-        GitHub asked next time round. An answer it was already putting together is from
+        """Have what's on the screen say what's `now` so of `pull`'s merging right away,
+        till GitHub says so itself. An answer it was already putting together is from
         before this, so it's put right."""
         self._ours[self._address(env, pull)] = (time.monotonic(), now)
         if self.github is not None:
             self.github = self._with_ours(self.github, 0.0)
-        self._github_asked = 0.0
         self.draw()
 
     def _with_ours(self, found: dict[str, BranchStatus], sent: float) -> dict[str, BranchStatus]:
@@ -2387,7 +2455,7 @@ class FleetScreen(Screen[None]):
         self._keys()
         self.query_one(Messages).show(self._about())
         detail = self.query_one("#detail", Static)
-        detail.border_title = self._queues()
+        self.show_corner()
         env = self.selected
         if group := self.selected_group:
             count = sum(1 for e in self.envs if self.groups.of.get(e.id) == group)
@@ -2452,6 +2520,15 @@ class FleetScreen(Screen[None]):
         if self._left_out(env, pull):
             stands.append(Text("oo won't update its branch when checks fail", style=render.FAINT))
         return stands
+
+    def show_corner(self) -> None:
+        """Say in the corner under the list how long since each sync that's behind last
+        worked, and how long the merge queue is."""
+        if not self.is_mounted:
+            return
+        said = [*self.syncs.said(), Text(self._queues())]
+        corner = Text(" · ").join(part for part in said if part.plain)
+        self.query_one("#detail", Static).border_title = corner
 
     def _queues(self) -> str:
         """How long the merge queue is, like `mq length 37`, whatever the cursor is on.
@@ -3098,7 +3175,6 @@ class FleetScreen(Screen[None]):
             self.app.pop_screen()
         self.log_line(render.success_line("Started up", said))
         self.toast(f"Started up: {said}.")
-        self._github_asked = 0.0
         self.reload()
 
     def action_leave(self) -> None:
