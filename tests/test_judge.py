@@ -26,6 +26,31 @@ def test_the_prompt_lays_the_comment_out_under_the_ask():
     assert "x" * 3000 + "\n(cut short: it goes on)" in text and "x" * 3001 not in text
 
 
+def test_what_a_bot_wraps_its_comment_in_is_left_out_but_what_a_badge_says_stays():
+    summary_ = (
+        "<!-- greptile_summary -->\n\n<h2>Confidence Score: 5/5"
+        '<a href="https://app.greptile.com/api/retrigger?id=1"><picture>'
+        '<source media="(prefers-color-scheme: dark)" srcset="https://x/RetriggerDark.svg">'
+        '<img alt="Retrigger" src="https://x/Retrigger.svg" align="right"></picture></a></h2>'
+        "\n\n\n\n**[Low impact]** The PR appears safe to merge &amp; done."
+    )
+    # A button's words read like something to do, and had this taken for a finding.
+    assert judge.plain(summary_) == (
+        "Confidence Score: 5/5\n\n**[Low impact]** The PR appears safe to merge & done."
+    )
+    finding = '<a href=""><img alt="P1" src="https://x/p1.svg" align="top"></a> **Undo breaks**'
+    assert judge.plain(finding) == "P1 **Undo breaks**"
+    assert "Retrigger" not in judge.prompt(Said("C4", "greptile-apps", summary_))
+
+
+def test_a_checks_result_and_a_reviewers_verdict_are_reports():
+    # A check that flagged something, and a summary saying it's safe to merge with another
+    # pull request, have both been taken for findings.
+    assert "even when it failed or flagged" in judge.ASK
+    assert "safe to merge, as it stands or with other pull requests" in judge.ASK
+    assert "Who a comment mentions or tags" in judge.ASK
+
+
 def test_what_says_a_pull_request_needs_review_is_a_report_and_not_something_to_do():
     # A bot saying it "needs human approval" tells the author how it stands. It was once
     # taken for something to act on.
