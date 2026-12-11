@@ -405,8 +405,9 @@ is said in it.
 When GitHub next answers, a minute later at most, oo tells you what's new: checks that have
 finished, an approval, one gone stale, a request for changes, going into or coming out of
 the merge queue, GitHub no longer being set to merge it itself, and new comments or
-review threads. GitHub is asked once a minute and never more often, `r` and the merge queue
-included. Its turn is skipped if it's still being asked from the minute before.
+review threads. GitHub is asked once a minute, and no more often whatever changes, the merge
+queue included. Its turn is skipped if it's still being asked from the minute before. `r`
+asks it now, and its next turn comes a minute after that.
 
 A narrow pane drops columns in this order, so that the list still fits: Agents, the
 environment's Attention, the pull request's, Review, Active, CI, Changes.

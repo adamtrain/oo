@@ -75,8 +75,9 @@ from .terminal import TerminalScreen
 from .writing import tilde
 
 # Seconds between asking Ona for the list, and between asking GitHub about its branches.
-# GitHub is asked no more often than that whatever happens, r included: it's been known to
-# struggle. A turn that comes round while the last is still going is skipped.
+# GitHub is asked no more often than that of oo's own accord, since it's been known to
+# struggle: only r asks it sooner, and the minute starts again from then. A turn that comes
+# round while the last is still going is skipped.
 REFRESH = 10.0
 GITHUB_EVERY = 60.0
 # Seconds between looks at whether GitHub's turn has come, and at how long it's been since
@@ -491,9 +492,13 @@ class FleetScreen(Screen[None]):
             self.spawn(self._load)
 
     def action_reload(self) -> None:
-        """Ask Ona again now, and GitHub with it if it's been a minute since it was last
-        asked. If Ona's being asked already, that may be with what's since changed, so it's
-        asked once more when it's done."""
+        """Ask Ona and GitHub again now, with GitHub's next turn a minute from now."""
+        self._list_again()
+        self._sync_github(at_once=True)
+
+    def _list_again(self) -> None:
+        """Ask Ona again now. If it's being asked already, that may be with what's since
+        changed, so it's asked once more when it's done."""
         self._again = self._loading
         self._unrevived.clear()  # sessions that couldn't be started again are tried again
         self.reload()
@@ -1021,20 +1026,26 @@ class FleetScreen(Screen[None]):
         if self.syncs.behind:
             self.show_corner()  # counting up how long it's been
 
-    def _sync_github(self) -> None:
+    def _sync_github(self, at_once: bool = False) -> None:
         """Ask GitHub about the branches, if it's time: once Ona has listed them, and a
         minute after it was last asked. If it's still being asked from last time, this time
-        is skipped, and GitHub is behind till that answers."""
+        is skipped, and GitHub is behind till that answers.
+
+        `at_once` asks it now, whenever it was last asked, with its next turn a minute from
+        now. If it's being asked already, that answer will do.
+        """
         if self._no_gh or self.asleep is not None or not self._answered:
             return
         now = time.monotonic()
-        if now < self._github_due:
+        if now < self._github_due and not at_once:
+            return
+        if self._github_going:
+            if not at_once:
+                self._github_due = now + GITHUB_EVERY
+                self.syncs.missed(GITHUB)
+                self.show_corner()
             return
         self._github_due = now + GITHUB_EVERY
-        if self._github_going:
-            self.syncs.missed(GITHUB)
-            self.show_corner()
-            return
         self._github_going = True
         envs = list(self.envs)
         asked = partial(
@@ -1218,7 +1229,8 @@ class FleetScreen(Screen[None]):
             store.save_judged(self.oo.judged, judge.ASKED)
         if kept or taken:
             # What's counted has changed, in the list and in any close-up that lists threads.
-            self.action_reload()
+            # GitHub counts it next time it's asked: this happens too often to ask it now.
+            self._list_again()
             for details in self.oo.details.values():
                 if details.is_mounted:
                     details.look_at_pull()

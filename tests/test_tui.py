@@ -5407,7 +5407,7 @@ def test_while_github_fails_the_corner_counts_up_how_long_since_it_last_synced(w
     drive(scenario)
 
 
-def test_github_is_asked_once_a_minute_at_most_and_a_turn_while_its_asked_is_skipped(
+def test_github_is_asked_once_a_minute_unless_r_asks_it_now_and_a_turn_while_its_asked_is_skipped(
     world, monkeypatch
 ):
     monkeypatch.setattr(tui, "GITHUB_EVERY", 60.0)
@@ -5425,25 +5425,36 @@ def test_github_is_asked_once_a_minute_at_most_and_a_turn_while_its_asked_is_ski
     async def scenario(pilot: Pilot) -> None:
         screen = fleet(pilot)
         assert len(asked) == 1  # as soon as Ona had listed the environments
-        # r asks Ona again, but GitHub only once it's been a minute.
-        listed = world.listed
+        # Not again of its own accord till a minute's gone by, however often Ona answers.
+        screen._tick()
+        screen._list_again()
+        await settle(pilot)
+        assert len(asked) == 1
+        # r asks it now, and its next turn is a minute from then.
         await pilot.press("r")
         await settle(pilot)
-        assert world.listed > listed and len(asked) == 1
+        assert len(asked) == 2
+        screen._tick()
+        await settle(pilot)
+        assert len(asked) == 2
         # A minute on, its turn comes round.
         answer.clear()
         screen._github_due -= 60
         screen._tick()
-        await until(pilot, lambda: len(asked) == 2, "GitHub to be asked")
-        # The next comes round while it's still being asked, so it's skipped, and GitHub is
-        # behind till what's being asked answers.
+        await until(pilot, lambda: len(asked) == 3, "GitHub to be asked")
+        # r while it's being asked waits for that answer, and that's no turn skipped.
+        await pilot.press("r")
+        await pilot.pause()
+        assert len(asked) == 3 and "GitHub" not in corner(pilot)
+        # Its next turn comes round while it's still being asked, so it's skipped, and
+        # GitHub is behind till what's being asked answers.
         screen._github_due -= 60
         screen._tick()
         await pilot.pause()
-        assert len(asked) == 2 and corner(pilot).startswith("GitHub synced ")
+        assert len(asked) == 3 and corner(pilot).startswith("GitHub synced ")
         answer.set()
         await settle(pilot)
         assert "GitHub" not in corner(pilot)
-        assert len(asked) == 2  # skipped, not put off till then
+        assert len(asked) == 3  # skipped, not put off till then
 
     drive(scenario)
