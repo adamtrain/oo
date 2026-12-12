@@ -49,9 +49,13 @@ def place(pr: PullRequest, of: bool = False) -> str:
 
 def held(pr: PullRequest) -> Text:
     """One a merge queue that isn't GitHub's has waiting to go in, which isn't in the queue
-    yet, whatever the queue's comment on it says: like `not queued: waiting on checks`, with
+    yet, whatever the queue's comment on it says: like `not queued: needs approval`, with
     what holds it back. Red while that's its checks having failed, and amber otherwise, as
-    its checks would be: it's still for you to get it in."""
+    its checks would be: it's still for you to get it in. Held back by nothing but its
+    checks still running, it's `» running`, as any other with its checks running is: it
+    goes in once they pass."""
+    if pr.held == (zippy.PENDING,):
+        return Text("» running", style=render.AMBER)
     said = "not queued" + (f": {', '.join(pr.held)}" if pr.held else "")
     return Text(said, style=render.ERROR if zippy.FAILED in pr.held else render.AMBER)
 
@@ -131,10 +135,11 @@ def reviews(pr: PullRequest, threads_block: bool = False) -> Text:
 
 def standing(pr: PullRequest) -> str:
     """How it stands, in a word or two: like `open ✕` with how its checks came out, or
-    `queued 3 of 22` in the merge queue, or `not queued: waiting on checks` waiting to go
-    in."""
+    `queued 3 of 22` in the merge queue, or `not queued: needs approval` waiting to go in."""
     if pr.open and pr.in_queue:
         return place(pr, of=True)
+    if pr.open and pr.waiting and pr.held == (zippy.PENDING,):
+        return f"{pr.state} »"
     if pr.open and pr.waiting:
         return held(pr).plain
     marks = {"failing": " ✕", "running": " »", "passing": " ✓"}

@@ -61,8 +61,9 @@ REASONS = {
     "draft": "a draft",
     "wrong_base": "wrong base",
 }
-# The one that wants its checks fixed.
+# The one that wants its checks fixed, and the one that only wants them to finish.
 FAILED = REASONS["pr_checks_failed"]
+PENDING = REASONS["pr_checks_pending"]
 
 
 @dataclass(frozen=True, slots=True)
