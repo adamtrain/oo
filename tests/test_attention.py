@@ -185,3 +185,49 @@ def test_the_pull_requests_flags_come_after_the_environments_own():
     failing = BranchStatus(pr=pull(checks=Checks("failing", failed=1, passed=1)), pushed=True)
     idle = env("running", active="2026-09-30T12:00:00Z")
     assert kinds(idle, failing) == ["idle", "ci"]
+
+
+def test_one_stacked_on_another_isnt_ready_until_all_below_it_is():
+    passing, approved = Checks("passing", passed=3), Reviews(approved=("s",))
+
+    def layer(number: int, branch: str, onto: str, state: str = "approved", **kwargs):
+        url = f"https://github.com/acme/widgets/pull/{number}"
+        return PullRequest(
+            number,
+            state,
+            url,
+            checks=passing,
+            reviews=approved,
+            branch=branch,
+            onto=onto,
+            **kwargs,
+        )
+
+    bottom = layer(10, "sam/one", "main", "open")
+    middle = layer(11, "sam/two", "sam/one")
+    top = layer(12, "sam/three", "sam/two")
+    status = BranchStatus(pr=top, stack=(bottom, middle, top), indents=(0, 0, 0))
+    assert status.below(top) == (middle, bottom)
+    # The bottom one isn't approved, so neither above it is ready, though both are themselves.
+    assert status.holding(top) == (bottom,) and status.holding(middle) == (bottom,)
+    assert not status.ready(top) and top.ready
+    assert kinds(env(), status) == []
+    assert attention.review(middle, held=status.holding(middle)) == []
+    # Nor while what's below is approved but its checks fail, or it has conflicts.
+    failing = replace(bottom, state="approved", checks=Checks("failing", failed=1, passed=2))
+    status = replace(status, stack=(failing, middle, top))
+    assert status.holding(top) == (failing,) and kinds(env(), status) == []
+    conflicted = replace(bottom, state="approved", conflicts=True)
+    assert not replace(status, stack=(conflicted, middle, top)).ready(top)
+    # Once what's below is ready, merged or in the merge queue, so is what's on it.
+    for clear in (
+        replace(bottom, state="approved"),
+        replace(bottom, state="merged"),
+        replace(bottom, state="approved", queued=1, queue=2),
+    ):
+        status = replace(status, stack=(clear, middle, top))
+        assert status.holding(top) == () and status.ready(top)
+        assert kinds(env(), status) == ["ready"]
+    # What's above it doesn't hold it back.
+    status = replace(status, pr=middle, stack=(clear, middle, replace(top, state="open")))
+    assert status.ready(middle) and kinds(env(), status) == ["ready"]

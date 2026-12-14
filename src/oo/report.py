@@ -19,8 +19,9 @@ def _when(when: datetime | None) -> str | None:
     return when.isoformat() if when else None
 
 
-def pull_request(pr: PullRequest) -> dict[str, Any]:
-    """A pull request, and how its checks and reviews stand if GitHub was asked for those."""
+def pull_request(pr: PullRequest, status: BranchStatus | None = None) -> dict[str, Any]:
+    """A pull request, and how its checks and reviews stand if GitHub was asked for those.
+    It's only ready if all it's stacked on in `status`'s stack is too."""
     found: dict[str, Any] = {
         "number": pr.number,
         "state": pr.state,
@@ -29,7 +30,7 @@ def pull_request(pr: PullRequest) -> dict[str, Any]:
         "conflicts": pr.conflicts,
         "queued": pr.queued if pr.queued is not None else pr.place or None,
         "automerge": pr.automerge,
-        "ready": pr.ready,
+        "ready": status.ready(pr) if status is not None else pr.ready,
     }
     if pr.checks is not None:
         found["checks"] = {
@@ -69,7 +70,7 @@ def environment(
         "uncommitted": env.changed_count,
         # Whether its latest commit is on GitHub. None is GitHub not having been asked.
         "pushed": status.pushed if status else None,
-        "pull_request": pull_request(pr) if pr else None,
+        "pull_request": pull_request(pr, status) if pr else None,
         "attention": [flag.short for flag in flags if not flag.good],
     }
 

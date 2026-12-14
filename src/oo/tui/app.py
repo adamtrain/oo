@@ -70,11 +70,13 @@ from .modals import (
 from .new import NewScreen
 from .oocp import (
     About,
+    Choice,
     Done,
     Heard,
     MessageLine,
     Messages,
     Said,
+    To,
     ToScreen,
     about,
     abouts,
@@ -358,6 +360,9 @@ class FleetScreen(Screen[None]):
         # What each row stands for: an environment's ID, or a group's heading. A row of a
         # stack with no environment stands for the one the cursor goes to from it.
         self._stands: list[str] = []
+        # The row a message you write was last aimed at by the cursor, so it's aimed again
+        # only once the cursor moves, and a pick with tab stays until then.
+        self._aimed: str | None = None
         self._bk_warned: set[str] = set()
         # Everything oo has said it did, a line each, oldest first. L shows the lot.
         self.history: list[Done | Said] = []
@@ -745,6 +750,23 @@ class FleetScreen(Screen[None]):
 
     def _called(self, env: Env) -> str:
         return agents.address(env, self.envs, branch_prefix())
+
+    def _aim(self) -> None:
+        """Have a message you write go to what the cursor's on: the environment, or every
+        one in the group whose heading it's on, or all of them on any other row. Only once
+        it's moved onto another row, so what you picked with tab stays until then. While it's
+        still going there, what that's called is kept up with."""
+        messages = self.query_one(Messages)
+        if group := self.selected_group:
+            choice = Choice(To(oocp.GROUP, group), f"group {group}", "")
+        elif env := self.selected:
+            choice = Choice(To(oocp.ENV, env.id), self._called(env), "")
+        else:
+            choice = Choice(To(), "all", "")
+        row = self._under_cursor()
+        if row != self._aimed or messages.to.to == choice.to:
+            self._aimed = row
+            messages.choose(choice)
 
     @on(Messages.Whom)
     def _whom(self) -> None:
@@ -1709,6 +1731,11 @@ class FleetScreen(Screen[None]):
             return list(status.stack)
         return [status.pr] if status is not None and status.pr is not None else []
 
+    def _holding(self, env: Env, pull: PullRequest) -> tuple[PullRequest, ...]:
+        """What below `pull`, in `env`'s stack, keeps it from being ready to merge."""
+        status = self._status(env)
+        return status.holding(pull) if status is not None else ()
+
     def _unapproved(self, env: Env) -> str:
         """Why nothing in `env`'s stack is to merge yet, if it isn't: which of it that's open
         hasn't been approved. Nothing in a stack merges until all of it is."""
@@ -1887,6 +1914,8 @@ class FleetScreen(Screen[None]):
             self.toast(f"{render.names([env])} has no open pull request.", "warning")
             return
         where = self._where(env, pull)
+        # Ready all the way down its stack: until what it's stacked on is, it waits.
+        ready = status.ready(pull) if status is not None else pull.ready
         held = self._unapproved(env)
         if held and not pull.asked and not pull.in_queue:
             self.toast(f"Nothing in the stack merges until it's all approved: {held}.", "warning")
@@ -1913,14 +1942,14 @@ class FleetScreen(Screen[None]):
                 f"It loses its place there, {place}." if place else "It loses its place there.",
                 yes="Take it out",
             )
-        elif pull.box and pull.ticked and pull.ready and not pull.stage:
+        elif pull.box and pull.ticked and ready and not pull.stage:
             change = OFF
             asked = ConfirmScreen(
                 f"Take {where} back from the merge queue?",
                 "It's approved and passing, so it's likely in there, and loses its place.",
                 yes="Take it back",
             )
-        elif pull.ready and not pull.asked and (pull.box or (status and status.queue is not None)):
+        elif ready and not pull.asked and (pull.box or (status and status.queue is not None)):
             change = ON
             asked = ConfirmScreen(
                 f"Put {where} in the merge queue?",
@@ -2172,7 +2201,9 @@ class FleetScreen(Screen[None]):
             (block[0][0], pull) for _, _, blocks in laid for block in blocks for pull in block[1]
         ]
         needs = {
-            self._address(env, pull): attention.review(pull, self.settings.threads)
+            self._address(env, pull): attention.review(
+                pull, self.settings.threads, self._holding(env, pull)
+            )
             for env, pull in pulls
             if pull
         }
@@ -2390,7 +2421,7 @@ class FleetScreen(Screen[None]):
             blocking = self.settings.threads_block
             cells += [pr.checks(pull, manual=self._left_out(env, pull)), pr.reviews(pull, blocking)]
         if "PR attention" in right:
-            flags = attention.review(pull, self.settings.threads)
+            flags = attention.review(pull, self.settings.threads, self._holding(env, pull))
             cells.append(
                 Text(", ").join(
                     Text(flag.short, style=render.GREEN if flag.good else render.AMBER)
@@ -2478,6 +2509,7 @@ class FleetScreen(Screen[None]):
         the messages to do with it."""
         self._keys()
         self.query_one(Messages).show(self._about())
+        self._aim()
         detail = self.query_one("#detail", Static)
         self.show_corner()
         env = self.selected

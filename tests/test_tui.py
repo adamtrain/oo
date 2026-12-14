@@ -4909,6 +4909,31 @@ def stacked(world: World, *, idle: bool = False) -> tuple[PullRequest, PullReque
     return stack
 
 
+def test_one_on_a_stack_is_only_ready_to_merge_once_what_its_stacked_on_is(world):
+    _, middle, top = stacked(world)
+    status = world.github["1111-busy"]
+    failing = replace(middle, checks=github.Checks("failing", failed=1, passed=2))
+    approved = replace(top, state="approved")
+    world.github["1111-busy"] = replace(
+        status, pr=failing, stack=(status.stack[0], failing, approved)
+    )
+
+    async def held(pilot: Pilot) -> None:
+        # The top one is approved and passing, but what it's stacked on is failing.
+        assert cells(pilot, 1)["PR attention"] == "CI failing"
+        assert cells(pilot, 2)["PR attention"] == ""
+
+    drive(held, size=(140, 40))
+    # Once that passes again, both are ready.
+    world.github["1111-busy"] = replace(status, stack=(status.stack[0], middle, approved))
+
+    async def clear(pilot: Pilot) -> None:
+        assert cells(pilot, 1)["PR attention"] == "ready to merge"
+        assert cells(pilot, 2)["PR attention"] == "ready to merge"
+
+    drive(clear, size=(140, 40))
+
+
 def test_an_environment_on_a_stack_has_a_row_for_each_of_its_pull_requests(world):
     stacked(world)
 

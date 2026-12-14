@@ -699,6 +699,31 @@ class BranchStatus:
     # How far each of those is set in: past the first of a fork, one more than where it forked.
     indents: tuple[int, ...] = ()
 
+    def below(self, pull: PullRequest) -> tuple[PullRequest, ...]:
+        """What `pull` is stacked on in its stack, nearest first: the one whose branch it's to
+        be merged into, then the one that one is to be merged into, and so on down."""
+        by_branch: dict[str, PullRequest] = {}
+        for each in sorted(self.stack, key=lambda p: (p.open, p.number)):
+            if each.branch:
+                by_branch[each.branch] = each  # an open one over a merged one on the same branch
+        found: list[PullRequest] = []
+        seen = {pull.number}
+        while (under := by_branch.get(pull.onto)) is not None and under.number not in seen:
+            found.append(under)
+            seen.add(under.number)
+            pull = under
+        return tuple(found)
+
+    def holding(self, pull: PullRequest) -> tuple[PullRequest, ...]:
+        """What below `pull` in its stack keeps it from being ready to merge, nearest first:
+        any that's open and neither ready itself nor in the merge queue. Whatever's on top
+        can't merge before what it's stacked on, so it isn't ready until all of that is."""
+        return tuple(p for p in self.below(pull) if p.open and not p.ready and not p.in_queue)
+
+    def ready(self, pull: PullRequest) -> bool:
+        """Whether `pull` is ready to merge, and so is all it's stacked on: see `holding`."""
+        return pull.ready and not self.holding(pull)
+
 
 def _repo(url: str) -> tuple[str, str] | None:
     match = REPO_URL.match(url)

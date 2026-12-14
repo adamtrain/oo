@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 
@@ -54,7 +55,8 @@ def flags(
     `threads` is what its pull request's unresolved review threads are to you.
     """
     pr = status.pr if status else None
-    return instance(env, status, now) + (review(pr, threads) if pr is not None else [])
+    held = status.holding(pr) if status is not None and pr is not None else ()
+    return instance(env, status, now) + (review(pr, threads, held) if pr is not None else [])
 
 
 def instance(env: Env, status: BranchStatus | None, now: datetime | None = None) -> list[Flag]:
@@ -94,8 +96,12 @@ def instance(env: Env, status: BranchStatus | None, now: datetime | None = None)
     return found
 
 
-def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
+def review(pr: PullRequest, threads: str = NEW, held: Sequence[PullRequest] = ()) -> list[Flag]:
     """What an open pull request wants of you, going by its checks and reviews.
+
+    `held` is what below it in its stack keeps it from being ready, as `holding` finds:
+    while there's any, it isn't said to be ready, however it stands itself. What's wrong
+    with those is said of them, so nothing more is said of it.
 
     Unresolved review threads don't stop GitHub merging it, so they never keep it from being
     ready unless `threads` is BLOCK, which flags them as if they did. As NEW, what's flagged
@@ -139,8 +145,8 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
             where = f"on #{pr.number}, {since}: {both}."
         short = f"{count} new comment{'' if count == 1 else 's'}"
         found.append(Flag("comments", short, f"{comments} new {where}"))
-    held = threads == BLOCK and reviews is not None and reviews.threads > 0
-    if reviews and held:
+    unresolved = threads == BLOCK and reviews is not None and reviews.threads > 0
+    if reviews and unresolved:
         count = reviews.threads
         threads = "1 review thread is" if count == 1 else f"{count} review threads are"
         found.append(
@@ -154,7 +160,7 @@ def review(pr: PullRequest, threads: str = NEW) -> list[Flag]:
         found.append(Flag("conflicts", "conflicts", f"#{pr.number} conflicts with its base."))
     # One that's asked to merge once it can is on its way as soon as it's ready, with nothing
     # for you to do.
-    if pr.ready and not held and not pr.asked:
+    if pr.ready and not unresolved and not held and not pr.asked:
         found.append(
             Flag(
                 "ready",
