@@ -1530,6 +1530,19 @@ def test_says_more_about_the_environment_under_the_cursor(world):
     drive(scenario)
 
 
+def test_says_under_the_list_when_its_pull_request_is_merged(world):
+    world.github["4444-done"] = BranchStatus(
+        pr=PullRequest(3, "merged", "", title="Wrap it up"), pushed=True
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("down", "down", "down")
+        assert chosen(pilot) == "4444-done"
+        assert "#3 Wrap it up  merged" in shown(fleet(pilot).query_one("#detail", Static))
+
+    drive(scenario)
+
+
 def test_the_cursor_follows_its_environment_when_the_list_changes(world):
     async def scenario(pilot: Pilot) -> None:
         await pilot.press("down", "down")
@@ -4934,7 +4947,9 @@ def test_an_environment_on_a_stack_has_a_row_for_each_of_its_pull_requests(world
         detail = fleet(pilot).query_one("#detail", Static)
         said = shown(detail)
         assert (
-            "#5 Lay the ground" in said and "#7 Build on it  ✓" in said and "#9 Finish it" in said
+            "#5 Lay the ground  merged" in said
+            and "#7 Build on it  ✓" in said
+            and "#9 Finish it" in said
         )
         assert said.index("#5 Lay") < said.index("#7 Build") < said.index("#9 Finish")
         line = next(line for line in detail.render().split("\n") if "Build on it" in line.plain)

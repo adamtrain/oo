@@ -2516,9 +2516,10 @@ class FleetScreen(Screen[None]):
                 stands = self._stands_of(env, each) if each.open else []
                 title = Text(each.title, style="bold" if mine else "")
                 said = Text.assemble("  " * indent, self._numbered(each, mine), " ", title)
-                lines.append(Text("  ").join([said, *stands]))
+                lines.append(Text("  ").join([said, *self._state(each), *stands]))
         elif pull is not None and pull.title:
-            lines.append(Text.assemble(self._numbered(pull), " ", pull.title))
+            said = Text.assemble(self._numbered(pull), " ", pull.title)
+            lines.append(Text("  ").join([said, *self._state(pull)]))
             if stands := self._stands_of(env, pull):
                 lines.append(Text("  ").join(stands))
         if env.ticket:
@@ -2533,6 +2534,14 @@ class FleetScreen(Screen[None]):
         look = render.BLUE if pull.merging else render.PURPLE if pull.state == "merged" else ""
         look = f"{look or render.FAINT}{' bold' if bold else ''}"
         return Text(f"#{pull.number}", style=links.to(pull.url, look) if pull.url else look)
+
+    @staticmethod
+    def _state(pull: PullRequest) -> list[Text]:
+        """Whether it's a draft, merged or closed, after its title under the list, as the
+        list says beside its number. Nothing while it's open."""
+        if pull.state not in ("draft", "merged", "closed"):
+            return []
+        return [Text(pull.state, style=render.PR_LOOKS[pull.state])]
 
     def _stands_of(self, env: Env, pull: PullRequest) -> list[Text]:
         """How `pull`'s checks and reviews stand, for under the list. In the merge queue its
