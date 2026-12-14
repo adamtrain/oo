@@ -362,7 +362,7 @@ class FleetScreen(Screen[None]):
         self._stands: list[str] = []
         # The row a message you write was last aimed at by the cursor, so it's aimed again
         # only once the cursor moves, and a pick with tab stays until then.
-        self._aimed: str | None = None
+        self._writing_to: str | None = None
         self._bk_warned: set[str] = set()
         # Everything oo has said it did, a line each, oldest first. L shows the lot.
         self.history: list[Done | Said] = []
@@ -764,8 +764,8 @@ class FleetScreen(Screen[None]):
         else:
             choice = Choice(To(), "all", "")
         row = self._under_cursor()
-        if row != self._aimed or messages.to.to == choice.to:
-            self._aimed = row
+        if row != self._writing_to or messages.to.to == choice.to:
+            self._writing_to = row
             messages.choose(choice)
 
     @on(Messages.Whom)

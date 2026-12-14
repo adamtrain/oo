@@ -4356,7 +4356,7 @@ def test_the_messages_agents_send_show_under_the_list_two_lines_each_until_click
         assert str(panel.query_one("#none-yet").render()) == "No messages to or from sam/busy yet."
         write = panel.query_one(Write)
         assert write.placeholder == "Message your agents: enter sends it, tab picks who it's to"
-        assert going_to(panel) == "<all>"
+        assert going_to(panel) == "<busy>"  # what the cursor's on
         # Where they start stays put, however much the detail under them has to say.
         # The messages give the detail what it takes.
         detail = fleet(pilot).query_one("#detail", Static)
@@ -4648,6 +4648,8 @@ def test_m_writes_a_message_to_every_agent_and_enter_sends_it(world, agents_at_w
         panel = await messaging(pilot)
         assert keys(fleet(pilot)) == "enter send  ·  tab who it's to  ·  esc back to the list"
         assert panel.query_one("#to").has_class("-on")
+        await pilot.press("tab", "home", "enter")
+        assert going_to(panel) == "<all>" and panel.writing
         # What's typed is the message's, whatever the letters do in the list.
         await pilot.press(*"stop, all of you? q")
         assert pilot.app.screen is fleet(pilot) and not world.calls
@@ -4686,11 +4688,11 @@ def test_tab_lists_who_a_message_can_be_for_to_choose_from(world, agents_at_work
         listed = picking.query_one(OptionList)
         said = [str(listed.get_option_at_index(i).prompt) for i in range(listed.option_count)]
         assert [" ".join(line.split()) for line in said] == [
-            "<all> 3 agents ✓",
+            "<all> 3 agents",
             "<group Exports epic> 2 agents",
             "<busy> 1 agent",
             "<busy oo-1> Fix the build · working",
-            "<idle> 2 agents",
+            "<idle> 2 agents ✓",
             "<idle oo-1> Plan · idle",
             "<idle oo-2> Notes · waiting",
         ]
@@ -4701,16 +4703,16 @@ def test_tab_lists_who_a_message_can_be_for_to_choose_from(world, agents_at_work
             prompt = listed.get_option_at_index(i).prompt
             return any(span.style == render.FAINT for span in prompt.spans)
 
-        assert not faint(0) and faint(1)
-        await pilot.press("down")
-        assert faint(0) and not faint(1)
-        # Esc leaves it going where it was.
+        assert faint(3) and not faint(4)
+        await pilot.press("up")
+        assert faint(4) and not faint(3)
+        # Esc leaves it going where it was: what the cursor's on in the list.
         await pilot.press("escape")
         assert pilot.app.screen is fleet(pilot) and panel.writing
-        assert going_to(panel) == "<all>"
+        assert going_to(panel) == "<idle>"
 
         # The arrows move over it, and so does Tab. Enter chooses.
-        await pilot.press("tab", "down", "tab", "up", "enter")
+        await pilot.press("tab", "home", "down", "tab", "up", "enter")
         assert pilot.app.screen is fleet(pilot) and panel.writing
         assert going_to(panel) == "<group Exports epic>"
         await pilot.press(*"rebase", "enter")
@@ -4735,6 +4737,38 @@ def test_tab_lists_who_a_message_can_be_for_to_choose_from(world, agents_at_work
         await until(pilot, lambda: len(world.posted) == 3, "it to be sent")
         text = agents.envelope(None, agents.IN + "idle", "both")
         assert world.posted[2] == ("2222-idle", text, "")
+
+    drive(scenario)
+
+
+def test_who_a_message_is_for_follows_the_cursor_until_tab_picks_someone(world, agents_at_work):
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: len(fleet(pilot).oo.found) == 2, "the sessions")
+        panel = fleet(pilot).query_one(Messages)
+        assert going_to(panel) == "<idle>"  # the first in the list
+        # A group's heading is the group, and an environment in it is just the one.
+        await onto(pilot, "group:Exports epic")
+        assert going_to(panel) == "<group Exports epic>"
+        await onto(pilot, "1111-busy")
+        assert going_to(panel) == "<busy>"
+        # The heading over those in no group isn't anybody a message can be for alone.
+        await onto(pilot, "group:")
+        assert going_to(panel) == "<all>"
+        await onto(pilot, "2222-idle")
+        assert going_to(panel) == "<idle>"
+        await pilot.press("m", *"rebase", "enter")
+        await until(pilot, lambda: world.posted, "it to be sent")
+        assert world.posted == [
+            ("2222-idle", agents.envelope(None, agents.IN + "idle", "rebase"), "")
+        ]
+        # What tab picks stays as the list's drawn again, until the cursor moves.
+        await pilot.press("tab", "home", "enter", "escape")
+        assert going_to(panel) == "<all>"
+        fleet(pilot).draw()
+        await pilot.pause()
+        assert going_to(panel) == "<all>"
+        await onto(pilot, "1111-busy")
+        assert going_to(panel) == "<busy>"
 
     drive(scenario)
 
