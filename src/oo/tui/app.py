@@ -1416,13 +1416,14 @@ class FleetScreen(Screen[None]):
                 self.toast(line, "warning" if bad else "information", title="Pull request")
 
     def _github_failed(self, why: str) -> None:
+        """Said only in L: GitHub fails often enough, and there's nothing to do about it but
+        wait, which the corner says how long it's been."""
         self.syncs.missed(GITHUB)
         self.show_corner()
         if why != self._github_problem:
             self._github_problem = why
             said = "Couldn't get pull requests from GitHub."
             self.log_line(render.warning_line(said), why)
-            self.toast(f"{said} {why}".strip(), "warning")
 
     # Keeping pull requests' branches up to date, so that failed checks run again.
 

@@ -5468,6 +5468,9 @@ def test_while_github_fails_the_corner_counts_up_how_long_since_it_last_synced(w
         await until(pilot, lambda: "GitHub" in corner(pilot), "the corner to say")
         await settle(pilot)
         assert corner(pilot) == "GitHub synced 0s ago · mq length 22"
+        # It's in L, but not said in a notification: there's nothing to do about it.
+        assert [done.detail for done in screen.history] == ["HTTP 504: Gateway Timeout"]
+        assert not pilot.app._notifications
         # It counts up, a second at a time, from when GitHub last answered.
         screen.syncs.worked[tui.GITHUB] -= 125
         screen._tick()
