@@ -19,7 +19,7 @@ from textual.actions import SkipAction
 from textual.app import App, ComposeResult
 from textual.binding import Binding, BindingType
 from textual.color import Color
-from textual.containers import Horizontal
+from textual.containers import Container, Horizontal
 from textual.coordinate import Coordinate
 from textual.message import Message
 from textual.notifications import SeverityLevel
@@ -84,6 +84,8 @@ from .oocp import (
     recipients,
 )
 from .pet import FRAME, NEWS, PetBox, PetScreen
+from .pet import TALL as PET_TALL
+from .pet import WIDE as PET_WIDE
 from .results import ResultsScreen
 from .syncs import GITHUB, ONA, ZIPPY, Syncs
 from .terminal import TerminalScreen
@@ -125,8 +127,8 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPIN_EVERY = 0.1
 # The fewest lines the list has while the messages under it are showing.
 LIST_LEAST = 3
-# How long your pet goes on eating, or being fussed over, and how wide the screen has to be
-# for it to have room beside the detail under the list.
+# How long your pet goes on eating, or being fussed over, and how wide the list has to be
+# for it to have room in its lower right corner.
 TREAT_FOR = 4.0
 PET_ROOM = 90
 
@@ -445,16 +447,16 @@ class FleetScreen(Screen[None]):
         with Horizontal(id="top"):
             yield Static("", id="strip")
             yield Static("", id="asking")
-        yield EnvTable(id="envs", cursor_type="row")
+        with Container(id="listing"):
+            yield EnvTable(id="envs", cursor_type="row")
+            box = PetBox(id="pet")
+            box.display = False
+            yield box
         messages = Messages(id="mail")
         messages.display = self.settings.messages
         messages.gists = self.settings.gists
         yield messages
-        with Horizontal(id="under"):
-            yield Static("", id="detail")
-            box = PetBox(id="pet")
-            box.display = False
-            yield box
+        yield Static("", id="detail")
         yield Static("", id="hints")
 
     def on_mount(self) -> None:
@@ -757,14 +759,15 @@ class FleetScreen(Screen[None]):
         messages and the detail under them share, as if the detail were as tall as it gets.
         The detail is as tall as there is to say, so the messages give it what it takes,
         and their top stays put. Put away, they leave the list all of it."""
-        envs = self.query_one(EnvTable)
+        listing = self.query_one("#listing")
         if not self.settings.messages:
-            envs.styles.height = "1fr"
-            return
-        tallest = self.query_one("#detail", Static).styles.max_height
-        room = self.size.height - 2  # less the line at the top and the keys at the bottom
-        room -= int(tallest.value) if tallest else 0
-        envs.styles.height = max(room * 2 // 3, LIST_LEAST)
+            listing.styles.height = "1fr"
+        else:
+            tallest = self.query_one("#detail", Static).styles.max_height
+            room = self.size.height - 2  # less the line at the top and the keys at the bottom
+            room -= int(tallest.value) if tallest else 0
+            listing.styles.height = max(room * 2 // 3, LIST_LEAST)
+        self.call_after_refresh(self.show_pet)  # in the corner of the list as it now is
 
     def action_write(self) -> None:
         """Go to where a message to your agents is written, showing it if it's put away."""
@@ -2649,15 +2652,24 @@ class FleetScreen(Screen[None]):
     # Your pet, while you keep one: see `oo.pet`.
 
     def show_pet(self) -> None:
-        """Draw your pet as it is now, beside the detail under the list, if there's room
-        for it there. Say so when it's grown into something new."""
+        """Draw your pet as it is now, in the lower right corner of the list, if there's
+        room for it there. Say so when it's grown into something new."""
         if not self.is_mounted:
             return
         box = self.query_one(PetBox)
         pet = self.pet
-        box.display = pet is not None and self.size.width >= PET_ROOM
+        room = self.query_one("#listing").size
+        box.display = pet is not None and room.width >= PET_ROOM and room.height > PET_TALL
         if pet is None:
             return
+        if box.display:
+            # Over the list, clear of its scroll bars, and not taking any of its room.
+            table = self.query_one(EnvTable)
+            right = table.scrollbar_size_vertical if table.show_vertical_scrollbar else 0
+            below = table.scrollbar_size_horizontal if table.show_horizontal_scrollbar else 0
+            corner = (room.width - PET_WIDE - right, room.height - PET_TALL - below)
+            if (box.styles.offset.x.value, box.styles.offset.y.value) != corner:
+                box.styles.offset = corner
         now = datetime.now(UTC)
         stage = pet.stage(now)
         if self._pet_stage is not None and stage != self._pet_stage and stage in NEWS:
@@ -2669,19 +2681,21 @@ class FleetScreen(Screen[None]):
             box.show(pet, self.pet_mood(now), now, self.pet_frame())
 
     def pet_mood(self, now: datetime) -> str:
-        """How your pet is just now: asleep with nothing of yours running, unwell while a
-        pull request of yours has failing checks, and eager while something wants a look."""
+        """How your pet is just now: asleep with nothing of yours running, unwell while
+        enough pull requests of yours have failing checks, and eager while something wants
+        a look."""
         if self.pet is None:
             return HAPPY
         treat, until = self._treat
-        unwell = any(
-            pull.open and pull.checks is not None and pull.checks.state == "failing"
+        failing = sum(
+            1
             for _, pull in self._every()
+            if pull.open and pull.checks is not None and pull.checks.state == "failing"
         )
         return self.pet.mood(
             now,
             awake=any(env.running for env in self.envs),
-            unwell=unwell,
+            failing=failing,
             eager=self._flagged > 0,
             treat=treat if time.monotonic() < until else "",
         )
@@ -3386,13 +3400,15 @@ class OoApp(App[None]):
     #top { height: 1; background: $panel; }
     #strip { width: 1fr; }
     #asking { width: auto; padding: 0 1; }
-    /* While the messages are showing, the list's height is set to fit them (_place_mail). */
+    /* While the messages are showing, the list's height is set to fit them (_place_mail).
+       Your pet, when you keep one, is over its lower right corner. */
+    #listing { height: 1fr; layers: list pet; }
+    /* The same shade as the list under it, which is lighter while it has the keys. */
+    #listing:focus-within PetBox { background-tint: $foreground 5%; }
     #envs { height: 1fr; }
     #mail { height: 1fr; }
-    /* The detail, and your pet beside it when you keep one. */
-    #under { height: auto; }
     #detail {
-        width: 1fr; height: auto; max-height: 12; padding: 0 1; border-top: solid $panel;
+        height: auto; max-height: 12; padding: 0 1; border-top: solid $panel;
         border-title-align: right; border-title-color: $text-muted;
     }
     #hints { height: 1; padding: 0 1; }

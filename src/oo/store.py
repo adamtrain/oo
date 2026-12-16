@@ -129,7 +129,8 @@ class Settings:
     # Whether what agents send each other that's long shows as Claude puts it in a line or
     # two, rather than as it was written. w turns it.
     gists: bool = True
-    # Whether oo ui keeps a pet beside the list, that lives on the pull requests you merge.
+    # Whether oo ui keeps a pet in the corner of its list, that lives on the pull requests
+    # you merge.
     pet: bool = False
 
     @classmethod

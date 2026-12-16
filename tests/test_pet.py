@@ -73,14 +73,17 @@ def test_how_it_is_comes_of_what_it_needs_and_how_your_work_stands():
     now = HATCHED
     assert pip.mood(now) == pet.HAPPY
     assert pip.mood(now, eager=True) == pet.EAGER
-    assert pip.mood(now, unwell=True, eager=True) == pet.UNWELL
-    assert pip.mood(now, awake=False, unwell=True) == pet.ASLEEP
+    # It takes four pull requests failing their checks to make it unwell: fewer is life.
+    assert pip.mood(now, failing=3, eager=True) == pet.EAGER
+    assert pip.mood(now, failing=4, eager=True) == pet.UNWELL
+    assert pip.mood(now, failing=9) == pet.UNWELL
+    assert pip.mood(now, awake=False, failing=4) == pet.ASLEEP
     # What it's in the middle of comes first, even asleep.
     assert pip.mood(now, awake=False, treat=pet.EATING) == pet.EATING
     glum = HATCHED + timedelta(hours=12)
     assert pip.mood(glum) == pet.GLUM
     starving = HATCHED + timedelta(days=2)
-    assert pip.mood(starving, unwell=True) == pet.HUNGRY
+    assert pip.mood(starving, failing=4) == pet.HUNGRY
 
 
 def test_it_keeps_as_json_and_what_isnt_a_pet_is_none():

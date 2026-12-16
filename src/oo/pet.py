@@ -1,5 +1,5 @@
-"""The pet `oo ui` keeps for you once you've said to in its settings: a small creature beside
-the list that lives on the work you get done.
+"""The pet `oo ui` keeps for you once you've said to in its settings: a small creature in the
+corner of the list that lives on the work you get done.
 
 It hatches from an egg a few minutes after you take it on. Every pull request of yours that
 merges is a meal, and meals are what it grows up on: a baby, then a child, then grown. It gets
@@ -24,6 +24,9 @@ HUNGRIER = timedelta(hours=6)
 DULLER = timedelta(hours=4)
 # The hearts of food a pull request that merges is, and a snack you give it.
 MEAL, SNACK = 2, 1
+# How many pull requests of yours have to have failing checks at once for it to be unwell.
+# One or two is the way of things, and nothing to be ill over.
+UNWELL_AT = 4
 # What it's called until you call it something else, and the longest name it'll answer to.
 NAME, LONGEST = "Pip", 12
 
@@ -105,15 +108,16 @@ class Pet:
         now: datetime,
         *,
         awake: bool = True,
-        unwell: bool = False,
+        failing: int = 0,
         eager: bool = False,
         treat: str = "",
     ) -> str:
         """How it is just now, for one that's hatched.
 
-        It's `awake` while any environment of yours is running, `unwell` while a pull
-        request of yours has failing checks, and `eager` while something wants a look. A
-        `treat` is what it's in the middle of, eating or being fussed over, which comes first.
+        It's `awake` while any environment of yours is running, unwell while as many as
+        `UNWELL_AT` of the pull requests of yours that are `failing` checks, and `eager` while
+        something wants a look. A `treat` is what it's in the middle of, eating or being
+        fussed over, which comes first.
         """
         if treat in (EATING, LOVED):
             return treat
@@ -121,7 +125,7 @@ class Pet:
             return ASLEEP
         if self.fullness(now) == 0:
             return HUNGRY
-        if unwell:
+        if failing >= UNWELL_AT:
             return UNWELL
         if self.happiness(now) <= 1:
             return GLUM

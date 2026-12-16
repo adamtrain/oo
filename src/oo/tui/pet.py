@@ -1,5 +1,5 @@
-"""Your pet, in a box beside the detail under the list, and on a screen of its own where you
-look after it. What it is and how it gets on is `oo.pet`'s."""
+"""Your pet, in a box in the lower right corner of the list, and on a screen of its own where
+you look after it. What it is and how it gets on is `oo.pet`'s."""
 
 from __future__ import annotations
 
@@ -77,6 +77,8 @@ BEING = {BABY: "a baby", CHILD: "a child", GROWN: "grown up"}
 NEWS = {BABY: "has hatched", CHILD: "has grown into a child", GROWN: "is all grown up"}
 # Seconds each frame shows for.
 FRAME = 1.0
+# How wide and tall its box is, frame and all: five lines, with a border round them.
+WIDE, TALL = 24, 7
 
 
 def hearts(have: int, full: str, empty: str, look: str) -> Text:
@@ -96,7 +98,7 @@ def until(then: datetime, now: datetime) -> str:
 
 
 def drawn(pet: Pet, mood: str, now: datetime, frame: int, needs: bool = True) -> Text:
-    """It as it is, with what it `needs` under it, for its box beside the list."""
+    """It as it is, with what it `needs` under it, for its box in the corner of the list."""
     stage = pet.stage(now)
     bodies = BODIES[stage]
     body = bodies[frame % len(bodies)]
@@ -134,13 +136,13 @@ def fun(pet: Pet, now: datetime) -> Text:
 
 
 class PetBox(Static):
-    """Your pet, beside the detail under the list."""
+    """Your pet, over the lower right corner of the list. Where that is is the list's to say."""
 
-    DEFAULT_CSS = """
-    PetBox {
-        width: 24; height: auto; padding: 0 1; border-top: solid $panel;
-        border-title-color: $text-muted;
-    }
+    DEFAULT_CSS = f"""
+    PetBox {{
+        position: absolute; layer: pet; width: {WIDE}; height: {TALL}; padding: 0 1;
+        border: round $panel; background: $surface; border-title-color: $text-muted;
+    }}
     """
 
     def show(self, pet: Pet, mood: str, now: datetime, frame: int) -> None:

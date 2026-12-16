@@ -5677,11 +5677,22 @@ def test_your_pet_eats_your_pull_requests_as_they_merge(world, tmp_path):
 def test_your_pet_sleeps_with_nothing_running_and_frets_while_checks_fail(world, tmp_path):
     kept_pet(tmp_path)
     failed = github.Checks("failing", passed=26, failed=1)
-    world.github["1111-busy"] = BranchStatus(
-        pr=PullRequest(7, "open", PR_URL, checks=failed), pushed=True
-    )
+
+    def failing(*env_ids: str) -> None:
+        for n, env_id in enumerate(env_ids, 7):
+            url = f"https://github.com/acme/widgets/pull/{n}"
+            pull = PullRequest(n, "open", url, checks=failed)
+            world.github[env_id] = BranchStatus(pr=pull, pushed=True)
+
+    # Born with checks failing on three of them, it's in the best of health.
+    failing("1111-busy", "2222-idle", "3333-work")
 
     async def scenario(pilot: Pilot) -> None:
+        assert "unwell" not in shown(pet_box(pilot))
+        # A fourth, and it's under the weather.
+        failing("1111-busy", "2222-idle", "3333-work", "4444-done")
+        fleet(pilot).action_reload()
+        await settle(pilot)
         assert "unwell" in shown(pet_box(pilot))
         world.envs = [replace(e, phase="stopped") for e in world.envs]
         fleet(pilot).action_reload()
@@ -5724,6 +5735,33 @@ def test_you_can_feed_play_with_and_name_your_pet(world, tmp_path):
         assert isinstance(pilot.app.screen, FleetScreen)
         assert pet_box(pilot).border_title == "Bean"
         assert json.loads((tmp_path / "prompts" / "pet.json").read_text())["name"] == "Bean"
+
+    drive(scenario, size=(140, 40))
+
+
+def test_your_pet_sits_in_the_lower_right_corner_of_the_list(world, tmp_path):
+    kept_pet(tmp_path)
+
+    async def scenario(pilot: Pilot) -> None:
+        listing = fleet(pilot).query_one("#listing").region
+        table = fleet(pilot).query_one(EnvTable).region
+
+        def cornered() -> bool:
+            box = pet_box(pilot).region
+            listing = fleet(pilot).query_one("#listing").region
+            return box.right == listing.right and box.bottom == listing.bottom
+
+        await until(pilot, cornered, "the pet in the corner")
+        # Over the list, which keeps all of its room, and nowhere near the detail under it.
+        assert table == listing
+        assert pet_box(pilot).region.bottom < fleet(pilot).query_one("#detail").region.y
+        # It's the same shade as the list around it.
+        shade = fleet(pilot).query_one(EnvTable).background_colors[1]
+        assert pet_box(pilot).background_colors[1] == shade
+        # Put the messages away, and the list grows, with the pet still in its corner.
+        await pilot.press("M")
+        await until(pilot, lambda: fleet(pilot).query_one("#listing").region != listing, "room")
+        await until(pilot, cornered, "the pet in the new corner")
 
     drive(scenario, size=(140, 40))
 

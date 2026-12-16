@@ -558,11 +558,12 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 )
                 yield Checkbox("Keep a pet", value=self.settings.pet, id="pet", compact=True)
                 yield Static(
-                    "On, an egg is put beside the detail under the list, and hatches into a "
-                    "pet that lives on your pull requests: each that merges is a meal. It "
-                    "gets hungry and bored as time goes by, sleeps while nothing of yours is "
-                    "running, and frets while checks fail. Off, it goes, and a new one "
-                    "starts from an egg when this is next on.",
+                    "On, an egg is put in the lower right corner of the list, and hatches "
+                    "into a pet that lives on your pull requests: each that merges is a meal. "
+                    "It gets hungry and bored as time goes by, sleeps while nothing of yours "
+                    "is running, and is unwell while 4 or more of your pull requests have "
+                    "failing checks. Off, it goes, and a new one starts from an egg when "
+                    "this is next on.",
                     classes="hint",
                     markup=False,
                 )

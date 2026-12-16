@@ -660,13 +660,13 @@ dropped: that's likelier you signed in somewhere else than every environment gon
   `--permission-mode acceptEdits`: every Claude Code that `oo ui` runs in an environment is
   given them, after any in `OO_CLAUDE_ARGS`. A prompt or swarm can [add its
   own](#where-its-sent-and-what-runs-it).
-- **Keep a pet.** Off to begin with. On, [a pet](#your-pet) lives beside the detail under
-  the list. Off again, it goes, and turning it back on starts a new one from an egg.
+- **Keep a pet.** Off to begin with. On, [a pet](#your-pet) lives in the lower right corner
+  of the list. Off again, it goes, and turning it back on starts a new one from an egg.
 
 #### Your pet
 
-Tick **Keep a pet** in the settings, and an egg is put beside the detail under the list,
-kept in `pet.json` in the same folder. It hatches 5 minutes later and lives on your work:
+Tick **Keep a pet** in the settings, and an egg is put in the lower right corner of the
+list, over whatever's there, kept in `pet.json` in the same folder. It hatches 5 minutes later and lives on your work:
 
 - **Food.** Each pull request of yours that merges is a meal, two hearts of four, and the
   log says it ate it. It loses a heart every 6 hours, whether or not oo is open.
@@ -674,14 +674,14 @@ kept in `pet.json` in the same folder. It hatches 5 minutes later and lives on y
   4 hours.
 - **Growing up.** It's a baby when it hatches, a child after 3 pull requests and grown after
   10. Snacks keep it fed, but only pull requests make it grow.
-- **Its mood.** It sleeps while none of your environments is running, frets while a pull
-  request of yours has failing checks, is hungry with no food left and glum with a heart of
-  fun or less, and is eager while something in the list wants a look.
+- **Its mood.** It sleeps while none of your environments is running, is unwell while 4 or
+  more pull requests of yours have failing checks, is hungry with no food left and glum with
+  a heart of fun or less, and is eager while something in the list wants a look.
 
 It never dies: left alone, it's only hungry and glum till you come back. `p` opens it close
-up, to give it a snack, play with it, or call it something other than Pip. On a screen
-narrower than 90 columns there's no room for it beside the detail, so it's out of sight
-there, carrying on all the same, and `p` still opens it.
+up, to give it a snack, play with it, or call it something other than Pip. When the list
+is narrower than 90 columns, or too short to hold it, it's out of sight, carrying on all the
+same, and `p` still opens it.
 
 ### An environment's details
 
@@ -1649,7 +1649,7 @@ src/oo/
     ├── library.py   # picking a prompt or swarm and filling it in
     ├── writing.py   # writing a prompt, or putting a swarm together
     ├── results.py   # what's been run in the background, and what came of it
-    ├── pet.py       # your pet beside the list, and close up
+    ├── pet.py       # your pet in the corner of the list, and close up
     ├── modals.py    # the small boxes: a question, the settings, a group, a name
     └── clipboard.py # copying a prompt
 docs/
