@@ -556,6 +556,16 @@ class SettingsScreen(ModalScreen[Settings | None]):
                     classes="hint",
                     markup=False,
                 )
+                yield Checkbox("Keep a pet", value=self.settings.pet, id="pet", compact=True)
+                yield Static(
+                    "On, an egg is put beside the detail under the list, and hatches into a "
+                    "pet that lives on your pull requests: each that merges is a meal. It "
+                    "gets hungry and bored as time goes by, sleeps while nothing of yours is "
+                    "running, and frets while checks fail. Off, it goes, and a new one "
+                    "starts from an egg when this is next on.",
+                    classes="hint",
+                    markup=False,
+                )
             yield Static("", id="problem")
             with Horizontal(classes="buttons"):
                 yield Button("Save", variant="primary", id="save")
@@ -605,6 +615,7 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 zippy=where,
                 messages=self.settings.messages,  # m's to turn, in the list
                 gists=self.settings.gists,  # and w's
+                pet=self.query_one("#pet", Checkbox).value,
             )
         )
 

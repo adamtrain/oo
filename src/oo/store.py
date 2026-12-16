@@ -1,6 +1,7 @@
 """What oo keeps on this machine between runs: your settings for `oo ui`, your groups, what
 it has run in the background for you, what it stopped when you shut down for the day, and
-the Claude Code sessions it last heard running in each environment.
+the Claude Code sessions it last heard running in each environment, and your pet, if you
+keep one.
 
 They live as JSON files in the same folder as your library, which reads only .md and .txt
 files, so they stay out of its way.
@@ -17,7 +18,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any
 
-from . import attention, prompts, tmux
+from . import attention, pet, prompts, tmux
 from .envs import Env, by_branch, clean_group
 from .github import MERGE, REBASE
 
@@ -33,6 +34,7 @@ RAN = "ran.json"
 ASLEEP = "asleep.json"
 SESSIONS = "sessions.json"
 CLEARED = "cleared.json"
+PET = "pet.json"
 # The folder, beside them, that evidence copied from environments goes in.
 EVIDENCE = "evidence"
 
@@ -127,6 +129,8 @@ class Settings:
     # Whether what agents send each other that's long shows as Claude puts it in a line or
     # two, rather than as it was written. w turns it.
     gists: bool = True
+    # Whether oo ui keeps a pet beside the list, that lives on the pull requests you merge.
+    pet: bool = False
 
     @classmethod
     def load(cls) -> Settings:
@@ -156,6 +160,7 @@ class Settings:
             zippy=zippy.strip().rstrip("/") if isinstance(zippy, str) else "",
             messages=kept.get("messages") is not False,
             gists=kept.get("gists") is not False,
+            pet=kept.get("pet") is True,
         )
 
     def save(self) -> None:
@@ -167,6 +172,7 @@ class Settings:
         rest["messages"] = self.messages
         rest["gists"] = self.gists
         rest["zippy"] = self.zippy
+        rest["pet"] = self.pet
         _write(SETTINGS, {**kept, **checks, **rest, **updates})
 
     @property
@@ -290,6 +296,19 @@ def load_cleared() -> datetime | None:
 
 def save_cleared(at: datetime) -> None:
     _write(CLEARED, {"at": at.isoformat()})
+
+
+def load_pet() -> pet.Pet | None:
+    """Your pet, if you have one."""
+    return pet.from_json(_read(PET))
+
+
+def save_pet(kept: pet.Pet | None) -> None:
+    """Keep your pet as it now is. With none, the file goes, if it was there."""
+    if kept is None:
+        _remove(PET)
+    else:
+        _write(PET, pet.to_json(kept))
 
 
 def load_stacked() -> dict[str, str]:

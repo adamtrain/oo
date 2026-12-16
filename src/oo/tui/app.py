@@ -50,6 +50,7 @@ from ..github import BranchStatus, GitHubError, NoGh, PullRequest
 from ..groups import fitted
 from ..groups import move as move_groups
 from ..ona import OnaError
+from ..pet import EATING, HAPPY, LOVED, MEAL, Pet, hatch
 from ..store import Groups, Ran, Settings
 from . import clipboard, footer, help, links, oocp, ops, pr
 from .asleep import AsleepScreen, ShutDownScreen, Stake
@@ -82,6 +83,7 @@ from .oocp import (
     abouts,
     recipients,
 )
+from .pet import FRAME, NEWS, PetBox, PetScreen
 from .results import ResultsScreen
 from .syncs import GITHUB, ONA, ZIPPY, Syncs
 from .terminal import TerminalScreen
@@ -123,6 +125,10 @@ SPINNER = "⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏"
 SPIN_EVERY = 0.1
 # The fewest lines the list has while the messages under it are showing.
 LIST_LEAST = 3
+# How long your pet goes on eating, or being fussed over, and how wide the screen has to be
+# for it to have room beside the detail under the list.
+TREAT_FOR = 4.0
+PET_ROOM = 90
 
 FLAG = "▲"
 # What follows main in the list for an environment made this recently. It's on main for being
@@ -319,6 +325,7 @@ class FleetScreen(Screen[None]):
         Binding("w", "gists", show=False),
         Binding("r", "reload", show=False),
         Binding("S", "shut_down", show=False),
+        Binding("p", "pet", show=False),
         Binding("q", "leave", show=False),
     ]
 
@@ -426,6 +433,13 @@ class FleetScreen(Screen[None]):
         # What was stopped when you shut down for the day, while oo is shut down. Until
         # you start up again it asks nothing of Ona, GitHub or any environment.
         self.asleep: store.Asleep | None = store.load_asleep()
+        # Your pet, while you keep one. Then what it's in the middle of, eating or being
+        # fussed over, with when that's over on the monotonic clock, and what it had grown
+        # into when last shown, for news of its growing.
+        self.pet: Pet | None = None
+        self._treat: tuple[str, float] = ("", 0.0)
+        self._pet_stage: str | None = None
+        self._flagged = 0  # how many environments in the list want a look
 
     def compose(self) -> ComposeResult:
         with Horizontal(id="top"):
@@ -436,7 +450,11 @@ class FleetScreen(Screen[None]):
         messages.display = self.settings.messages
         messages.gists = self.settings.gists
         yield messages
-        yield Static("", id="detail")
+        with Horizontal(id="under"):
+            yield Static("", id="detail")
+            box = PetBox(id="pet")
+            box.display = False
+            yield box
         yield Static("", id="hints")
 
     def on_mount(self) -> None:
@@ -446,6 +464,12 @@ class FleetScreen(Screen[None]):
         self.reload()
         self.set_interval(REFRESH, self._refresh)
         self.set_interval(TICK, self._tick)
+        if self.settings.pet:
+            # One whose file has gone, or can't be read, is a new egg.
+            self.pet = store.load_pet() or hatch(datetime.now(UTC))
+            store.save_pet(self.pet)
+        self.show_pet()
+        self.set_interval(FRAME, self.show_pet)
         self.keeping = threading.Thread(target=self._keep, daemon=True)
         self.keeping.start()
         if self.asleep is not None:
@@ -1277,6 +1301,9 @@ class FleetScreen(Screen[None]):
             return
         self._swept = now
         self._bk_warned &= {env.id for env in self.envs}
+        if self.pet is None and not Settings.load().pet:
+            # A pet you no longer keep, here or in another oo, isn't kept either.
+            store.save_pet(None)
         # A message is only shown for so long, and its gist with it.
         old = (datetime.now(UTC) - GISTS_FOR).isoformat()
         gists = self.oo.gists
@@ -1388,10 +1415,16 @@ class FleetScreen(Screen[None]):
         after its own update took them out, which isn't news: it says so once it has.
         """
         olds = {self._address(env, pull): pull for env, pull in self._every(before)}
+        meals: list[str] = []  # the pull requests that have merged, for your pet
+        approved = 0
         for env, new in self._every(now):
             key = self._address(env, new)
             if (old := olds.get(key)) is None:
                 continue
+            if new.state != old.state and new.state == "merged":
+                meals.append(self._where(env, new))
+            elif new.state != old.state and new.state == "approved":
+                approved += 1
             said = []
             was = old.checks.state if old.checks else ""
             waiting = new.in_queue
@@ -1436,6 +1469,7 @@ class FleetScreen(Screen[None]):
                 line = f"{self._where(env, new)}: {', '.join(said)}"
                 self.log_line(render.warning_line(line) if bad else render.success_line(line))
                 self.toast(line, "warning" if bad else "information", title="Pull request")
+        self._feed_pet(meals, approved)
 
     def _github_failed(self, why: str) -> None:
         """Said only in L: GitHub fails often enough, and there's nothing to do about it but
@@ -2335,8 +2369,10 @@ class FleetScreen(Screen[None]):
         table.lay_out(split, owns, spans, lands)
         if table.cursor_row in lands:
             table.move_cursor(row=lands[table.cursor_row])  # onto an environment, always
+        self._flagged = flagged
         self._title(flagged)
         self.describe()
+        self.show_pet()
 
     def _blocks(
         self, members: list[Env]
@@ -2486,6 +2522,7 @@ class FleetScreen(Screen[None]):
         if self._answered:
             self.draw()
         self._keys()
+        self.show_pet()
 
     def _title(self, flagged: int = 0) -> None:
         running = sum(1 for e in self.envs if e.running)
@@ -2608,6 +2645,77 @@ class FleetScreen(Screen[None]):
         if len(long) > 1:
             return "mq length: " + " · ".join(f"{repo} {n}" for repo, n in sorted(long.items()))
         return "".join(f"mq length {n}" for n in long.values())
+
+    # Your pet, while you keep one: see `oo.pet`.
+
+    def show_pet(self) -> None:
+        """Draw your pet as it is now, beside the detail under the list, if there's room
+        for it there. Say so when it's grown into something new."""
+        if not self.is_mounted:
+            return
+        box = self.query_one(PetBox)
+        pet = self.pet
+        box.display = pet is not None and self.size.width >= PET_ROOM
+        if pet is None:
+            return
+        now = datetime.now(UTC)
+        stage = pet.stage(now)
+        if self._pet_stage is not None and stage != self._pet_stage and stage in NEWS:
+            said = f"{pet.name} {NEWS[stage]}"
+            self.log_line(render.success_line(said))
+            self.toast(said, title="Your pet")
+        self._pet_stage = stage
+        if box.display:
+            box.show(pet, self.pet_mood(now), now, self.pet_frame())
+
+    def pet_mood(self, now: datetime) -> str:
+        """How your pet is just now: asleep with nothing of yours running, unwell while a
+        pull request of yours has failing checks, and eager while something wants a look."""
+        if self.pet is None:
+            return HAPPY
+        treat, until = self._treat
+        unwell = any(
+            pull.open and pull.checks is not None and pull.checks.state == "failing"
+            for _, pull in self._every()
+        )
+        return self.pet.mood(
+            now,
+            awake=any(env.running for env in self.envs),
+            unwell=unwell,
+            eager=self._flagged > 0,
+            treat=treat if time.monotonic() < until else "",
+        )
+
+    @staticmethod
+    def pet_frame() -> int:
+        """Which frame of itself your pet is showing: the next, each second."""
+        return int(time.monotonic() / FRAME)
+
+    def tend(self, pet: Pet, treat: str = "") -> None:
+        """Keep your pet as it now is, in the middle of a `treat` if it's had one, and show it."""
+        self.pet = pet
+        store.save_pet(pet)
+        if treat:
+            self._treat = (treat, time.monotonic() + TREAT_FOR)
+        self.show_pet()
+
+    def _feed_pet(self, meals: list[str], approved: int) -> None:
+        """Give your pet the pull requests of yours that have merged, and cheer it with the
+        ones that have been approved. An egg has nothing yet."""
+        pet, now = self.pet, datetime.now(UTC)
+        if pet is None or not pet.hatched(now) or not (meals or approved):
+            return
+        for meal in meals:
+            pet = pet.feed(now, MEAL, meal)
+            self.log_line(render.success_line(f"{pet.name} ate {meal}"))
+        if approved:
+            pet = pet.cheer(now, approved)
+        self.tend(pet, EATING if meals else LOVED)
+
+    def action_pet(self) -> None:
+        """Look in on your pet, if you keep one. Without one, p does nothing."""
+        if self.pet is not None:
+            self.app.push_screen(PetScreen(self))
 
     def action_copy_text(self) -> None:
         """Copy the text you've selected with the mouse, as Textual would, but through the
@@ -2963,7 +3071,7 @@ class FleetScreen(Screen[None]):
         env = self.selected
         where = help.GROUP if self.selected_group else help.ENV if env else help.NOTHING
         stopped = env is not None and env.phase == "stopped"
-        self.app.push_screen(HelpScreen(help.fleet(where, stopped)))
+        self.app.push_screen(HelpScreen(help.fleet(where, stopped, self.pet is not None)))
 
     def action_settings(self) -> None:
         def chosen(settings: Settings | None) -> None:
@@ -2975,6 +3083,14 @@ class FleetScreen(Screen[None]):
                 self.draw()  # what counts as wanting you may have changed
             if settings.blocking != was.blocking:
                 self.action_reload()  # which checks count has changed, so GitHub is asked now
+            if settings.pet and not was.pet:
+                self.tend(hatch(datetime.now(UTC)))
+                self.log_line(render.success_line("Keeping a pet: it hatches in 5 minutes"))
+            elif was.pet and not settings.pet:
+                self.pet, self._pet_stage = None, None
+                store.save_pet(None)
+                self.show_pet()
+                self.log_line(render.success_line("No longer keeping a pet"))
             if settings.auto_update and not was.auto_update:
                 self.log_line(
                     render.success_line("Updating your pull requests' branches when checks fail")
@@ -3273,8 +3389,10 @@ class OoApp(App[None]):
     /* While the messages are showing, the list's height is set to fit them (_place_mail). */
     #envs { height: 1fr; }
     #mail { height: 1fr; }
+    /* The detail, and your pet beside it when you keep one. */
+    #under { height: auto; }
     #detail {
-        height: auto; max-height: 12; padding: 0 1; border-top: solid $panel;
+        width: 1fr; height: auto; max-height: 12; padding: 0 1; border-top: solid $panel;
         border-title-align: right; border-title-color: $text-muted;
     }
     #hints { height: 1; padding: 0 1; }

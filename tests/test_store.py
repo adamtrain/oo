@@ -4,11 +4,12 @@ import json
 import os
 import time
 from dataclasses import replace
+from datetime import UTC, datetime
 
 import pytest
 from conftest import raw_env
 
-from oo import store, tmux
+from oo import pet, store, tmux
 from oo.envs import Env
 from oo.store import Groups, Settings
 
@@ -38,6 +39,7 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
         "messages": True,
         "gists": True,
         "zippy": "",
+        "pet": False,
         "auto_update": False,
         "update_method": "merge",
         "max_updates": 5,
@@ -52,6 +54,20 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
     assert Settings.load().blocking == ("lint", "deploy preview")
     Settings(blocking=()).save()
     assert Settings.load().blocking == ()
+
+
+def test_a_pet_is_kept_only_once_you_say_so_and_goes_when_you_stop(folder):
+    assert Settings.load().pet is False and store.load_pet() is None
+    Settings(pet=True).save()
+    assert Settings.load().pet is True
+    pip = pet.hatch(datetime(2026, 12, 1, tzinfo=UTC), "Bean")
+    store.save_pet(pip)
+    assert store.load_pet() == pip
+    (folder / "pet.json").write_text("not a pet")
+    assert store.load_pet() is None
+    store.save_pet(None)
+    assert not (folder / "pet.json").exists()
+    store.save_pet(None)  # one that isn't there is none the worse
 
 
 def test_unresolved_threads_flag_whats_new_to_you_until_you_choose_otherwise(folder):

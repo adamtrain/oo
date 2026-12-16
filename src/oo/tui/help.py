@@ -114,8 +114,11 @@ def environment(stopped: bool) -> tuple[tuple[str, str], ...]:
     )
 
 
-def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
-    """The keys that work in the list, with the cursor `on` an environment, a group or nothing."""
+def fleet(on: str, stopped: bool = False, pet: bool = False) -> tuple[Section, ...]:
+    """The keys that work in the list, with the cursor `on` an environment, a group or nothing.
+
+    p is only there while you keep a `pet`.
+    """
     under: tuple[Section, ...] = ()
     new = "Create an environment"
     library = ("l", "Your library: write prompts and swarms, or copy one")
@@ -134,6 +137,7 @@ def fleet(on: str, stopped: bool = False) -> tuple[Section, ...]:
         ("M", "Hide the messages agents send each other, or show them"),
         ("y", "Show only the messages to or from you, or everyone's again"),
         ("w", "Show agents' long messages to each other summed up, or as written"),
+        ("p", "Your pet: feed it, play with it, or give it a name") if pet else None,
         *ALWAYS,
     )
     return (*under, ("The list", tuple(key for key in rest if key)))

@@ -86,6 +86,7 @@ from oo.tui.modals import (
 )
 from oo.tui.new import NewScreen
 from oo.tui.oocp import NAMES, MessageLine, Messages, ToScreen, Write, colour
+from oo.tui.pet import PetScreen
 from oo.tui.results import ResultsScreen
 from oo.tui.session import ClaudePane
 from oo.tui.terminal import Terminal, TerminalScreen, moused, typed
@@ -2029,6 +2030,7 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "messages": True,
             "gists": True,
             "zippy": "",
+            "pet": False,
             "auto_update": False,
             "update_method": "merge",
             "max_updates": 5,
@@ -5594,3 +5596,142 @@ def test_github_is_asked_once_a_minute_unless_r_asks_it_now_and_a_turn_while_its
         assert len(asked) == 3  # skipped, not put off till then
 
     drive(scenario)
+
+
+def kept_pet(tmp_path: Path, **kept: Any) -> None:
+    """Keep a pet from before oo starts: hatched two days ago, and just fed and played with."""
+    folder = tmp_path / "prompts"
+    folder.mkdir(exist_ok=True)
+    (folder / "settings.json").write_text('{"pet": true}')
+    now = datetime.now(UTC).isoformat()
+    born = (datetime.now(UTC) - timedelta(days=2)).isoformat()
+    said = {"name": "Pip", "born": born, "food": 4, "fed": now, "fun": 4, "played": now}
+    said |= {"meals": 0, "last_meal": ""}
+    (folder / "pet.json").write_text(json.dumps(said | kept))
+
+
+def pet_box(pilot: Pilot) -> Static:
+    return fleet(pilot).query_one("#pet", Static)
+
+
+def test_theres_no_pet_until_you_keep_one_and_it_goes_when_you_stop(world, tmp_path):
+    kept = tmp_path / "prompts" / "pet.json"
+
+    async def scenario(pilot: Pilot) -> None:
+        assert not pet_box(pilot).display and fleet(pilot).pet is None
+        # Without one, p does nothing, and isn't among the keys.
+        await pilot.press("p")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
+        assert "p" not in await key_help_for(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        box = settings.query_one("#pet", Checkbox)
+        assert box.value is False
+        box.value = True
+        settings.query_one("#save", Button).press()
+        await pilot.pause()
+        # An egg, beside the detail under the list, kept on this machine.
+        assert pet_box(pilot).display and kept.exists()
+        assert "egg" in shown(pet_box(pilot)) and "hatches in 5m" in shown(pet_box(pilot))
+        assert pet_box(pilot).border_title == "Pip"
+        assert "✓ Keeping a pet: it hatches in 5 minutes" in logged(pilot)
+        assert json.loads((tmp_path / "prompts" / "settings.json").read_text())["pet"] is True
+        assert "p" in await key_help_for(pilot)
+        await pilot.press("comma")
+        await pilot.pause()
+        pilot.app.screen.query_one("#pet", Checkbox).value = False
+        pilot.app.screen.query_one("#save", Button).press()
+        await pilot.pause()
+        assert not pet_box(pilot).display and fleet(pilot).pet is None and not kept.exists()
+        assert "✓ No longer keeping a pet" in logged(pilot)
+
+    drive(scenario, size=(140, 40))
+
+
+def test_your_pet_eats_your_pull_requests_as_they_merge(world, tmp_path):
+    kept_pet(tmp_path)
+
+    async def scenario(pilot: Pilot) -> None:
+        box = pet_box(pilot)
+        # Something in the list wants a look, which it's eager for you to have.
+        assert box.display and "eager" in shown(box) and "food ●●●●" in shown(box)
+        pip = fleet(pilot).pet
+        assert pip is not None
+        fleet(pilot).tend(replace(pip, food=1))  # it's hungrier than it was
+        world.github["1111-busy"] = BranchStatus(pr=PullRequest(7, "merged", PR_URL), pushed=True)
+        fleet(pilot).action_reload()
+        await settle(pilot)
+        assert "✓ Pip ate #7 on sam/busy" in logged(pilot)
+        pip = fleet(pilot).pet
+        assert pip is not None and pip.meals == 1 and pip.last_meal == "#7 on sam/busy"
+        assert "eating" in shown(box) and "food ●●●○" in shown(box)
+        kept = json.loads((tmp_path / "prompts" / "pet.json").read_text())
+        assert kept["meals"] == 1 and kept["food"] == 3
+
+    drive(scenario, size=(140, 40))
+
+
+def test_your_pet_sleeps_with_nothing_running_and_frets_while_checks_fail(world, tmp_path):
+    kept_pet(tmp_path)
+    failed = github.Checks("failing", passed=26, failed=1)
+    world.github["1111-busy"] = BranchStatus(
+        pr=PullRequest(7, "open", PR_URL, checks=failed), pushed=True
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        assert "unwell" in shown(pet_box(pilot))
+        world.envs = [replace(e, phase="stopped") for e in world.envs]
+        fleet(pilot).action_reload()
+        await settle(pilot)
+        assert "asleep" in shown(pet_box(pilot))
+
+    drive(scenario, size=(140, 40))
+
+
+def test_you_can_feed_play_with_and_name_your_pet(world, tmp_path):
+    long_ago = (datetime.now(UTC) - timedelta(hours=13)).isoformat()
+    kept_pet(tmp_path, food=1, fun=2, played=long_ago)
+
+    async def scenario(pilot: Pilot) -> None:
+        await pilot.press("p")
+        await pilot.pause()
+        screen = pilot.app.screen
+        assert isinstance(screen, PetScreen)
+        about = shown(screen.query_one("#pet-about", Static))
+        assert about.startswith("Pip is a baby, hatched 1d ago.")
+        assert "It hasn't eaten a pull request yet. 3 more and it's a child." in about
+        assert "glum" in shown(screen.query_one("#pet-look", Static))
+        screen.query_one("#snack", Button).press()
+        await pilot.pause()
+        screen.query_one("#play", Button).press()
+        await pilot.pause()
+        pip = fleet(pilot).pet
+        now = datetime.now(UTC)
+        assert pip is not None and pip.fullness(now) == 2 and pip.happiness(now) == 1
+        assert pip.meals == 0  # a snack isn't a pull request, and grows nothing
+        # Full up, it wants no more snacks.
+        for _ in range(2):
+            screen.query_one("#snack", Button).press()
+            await pilot.pause()
+        assert screen.query_one("#snack", Button).disabled
+        name = screen.query_one("#pet-name", Input)
+        name.value = "  Bean  "
+        await pilot.press("escape")
+        await pilot.pause()
+        assert isinstance(pilot.app.screen, FleetScreen)
+        assert pet_box(pilot).border_title == "Bean"
+        assert json.loads((tmp_path / "prompts" / "pet.json").read_text())["name"] == "Bean"
+
+    drive(scenario, size=(140, 40))
+
+
+def test_a_narrow_screen_has_no_room_for_your_pet(world, tmp_path):
+    kept_pet(tmp_path)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert fleet(pilot).pet is not None and not pet_box(pilot).display
+
+    drive(scenario, size=(80, 24))

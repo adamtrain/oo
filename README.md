@@ -220,6 +220,7 @@ And these don't need one:
 | `M` | Hide the messages your agents send each other, or show them again |
 | `L` | Show everything oo has done since it opened, and the messages agents were sent in that time |
 | `,` | Open the [settings](#settings) |
+| `p` | Look in on [your pet](#your-pet), if you keep one |
 | `S` | [Shut down for the day](#shutting-down-for-the-day): end every session and stop every environment, until you start up again |
 | `q` | Quit. Claude Code sessions carry on in their environments. |
 
@@ -659,6 +660,28 @@ dropped: that's likelier you signed in somewhere else than every environment gon
   `--permission-mode acceptEdits`: every Claude Code that `oo ui` runs in an environment is
   given them, after any in `OO_CLAUDE_ARGS`. A prompt or swarm can [add its
   own](#where-its-sent-and-what-runs-it).
+- **Keep a pet.** Off to begin with. On, [a pet](#your-pet) lives beside the detail under
+  the list. Off again, it goes, and turning it back on starts a new one from an egg.
+
+#### Your pet
+
+Tick **Keep a pet** in the settings, and an egg is put beside the detail under the list,
+kept in `pet.json` in the same folder. It hatches 5 minutes later and lives on your work:
+
+- **Food.** Each pull request of yours that merges is a meal, two hearts of four, and the
+  log says it ate it. It loses a heart every 6 hours, whether or not oo is open.
+- **Fun.** A pull request of yours being approved cheers it up a heart. It loses one every
+  4 hours.
+- **Growing up.** It's a baby when it hatches, a child after 3 pull requests and grown after
+  10. Snacks keep it fed, but only pull requests make it grow.
+- **Its mood.** It sleeps while none of your environments is running, frets while a pull
+  request of yours has failing checks, is hungry with no food left and glum with a heart of
+  fun or less, and is eager while something in the list wants a look.
+
+It never dies: left alone, it's only hungry and glum till you come back. `p` opens it close
+up, to give it a snack, play with it, or call it something other than Pip. On a screen
+narrower than 90 columns there's no room for it beside the detail, so it's out of sight
+there, carrying on all the same, and `p` still opens it.
 
 ### An environment's details
 
@@ -1608,6 +1631,7 @@ src/oo/
 ├── gist.py      # what a long message between agents comes down to, likewise
 ├── prompts.py   # your library of prompts and swarms, and the blanks in them
 ├── store.py     # what `oo ui` keeps on this machine: your settings, and what it ran
+├── pet.py       # the pet `oo ui` keeps when you say so: how it eats, grows and feels
 ├── render.py    # everything you see
 └── tui/         # `oo ui`
     ├── app.py       # the list, its keys, and what keeps it up to date
@@ -1625,6 +1649,7 @@ src/oo/
     ├── library.py   # picking a prompt or swarm and filling it in
     ├── writing.py   # writing a prompt, or putting a swarm together
     ├── results.py   # what's been run in the background, and what came of it
+    ├── pet.py       # your pet beside the list, and close up
     ├── modals.py    # the small boxes: a question, the settings, a group, a name
     └── clipboard.py # copying a prompt
 docs/
