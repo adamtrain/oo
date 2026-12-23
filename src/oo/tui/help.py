@@ -137,6 +137,7 @@ def fleet(on: str, stopped: bool = False, pet: bool = False) -> tuple[Section, .
         ("M", "Hide the messages agents send each other, or show them"),
         ("y", "Show only the messages to or from you, or everyone's again"),
         ("w", "Show agents' long messages to each other summed up, or as written"),
+        ("h", "Hide the merged pull requests in stacks, or show them"),
         ("p", "Your pet: feed it, play with it, or give it a name") if pet else None,
         *ALWAYS,
     )

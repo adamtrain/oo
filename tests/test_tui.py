@@ -17,6 +17,7 @@ import textual._wait
 import textual.app
 import textual.pilot
 from conftest import raw_env
+from fake_stacks import SERVER, FakeStacks
 from rich.console import Console
 from rich.text import Text
 from textual.containers import VerticalScroll
@@ -52,6 +53,7 @@ from oo import (
     ona,
     render,
     ssh,
+    stacks,
     store,
     summary,
     tmux,
@@ -2030,6 +2032,8 @@ def test_bk_is_left_alone_until_you_turn_that_on_in_the_settings(world, tmp_path
             "messages": True,
             "gists": True,
             "zippy": "",
+            "merged": True,
+            "unstack": False,
             "pet": False,
             "auto_update": False,
             "update_method": "merge",
@@ -5162,6 +5166,192 @@ def test_each_stack_is_bracketed_so_two_side_by_side_are_told_apart(world):
         ]
 
     drive(scenario, size=(140, 40))
+
+
+def pulls_listed(pilot: Pilot) -> list[tuple[str, str]]:
+    """Each row's environment and pull request."""
+    return [(cells(pilot, r)["Branch"], cells(pilot, r)["PR"]) for r in range(len(rows(pilot)))]
+
+
+def test_h_hides_the_merged_ones_in_stacks_and_shows_them_again(world, tmp_path):
+    stacked(world)
+
+    async def scenario(pilot: Pilot) -> None:
+        both = [("", "#5 merged"), ("sam/busy", "#7 ◂"), ("", "#9")]
+        assert pulls_listed(pilot)[:3] == both
+        await pilot.press("h")
+        await pilot.pause()
+        assert pulls_listed(pilot)[:2] == [("sam/busy", "#7 ◂"), ("", "#9")]
+        assert cells(pilot, 0)["divider"] == "┌─" and cells(pilot, 1)["divider"] == "└─"
+        assert chosen(pilot) == "1111-busy"
+        # Nor does what's under the list, or the menu for it on GitHub, say it's there.
+        said = shown(fleet(pilot).query_one("#detail", Static))
+        assert "Build on it" in said and "Finish it" in said and "Lay the ground" not in said
+        menu = await on_github(pilot, "escape")
+        assert [aim.label for aim in menu.aims] == ["#7", "#9"]
+        # oo still knows it's in the stack, and an environment's own that's merged shows.
+        status = fleet(pilot)._status(fleet(pilot).envs[0])
+        assert status is not None and len(status.stack) == 3
+        assert pulls_listed(pilot)[-1] == ("sam/wrapped", "#3 merged")
+        kept = json.loads((tmp_path / "prompts" / "settings.json").read_text())
+        assert kept["merged"] is False
+        await pilot.press("h")
+        await pilot.pause()
+        assert pulls_listed(pilot)[:3] == both
+
+    drive(scenario, size=(140, 40))
+
+
+def test_a_stack_with_one_left_looks_like_no_stack_with_the_merged_hidden(world, tmp_path):
+    bottom, middle, _ = stacked(world)
+    status = world.github["1111-busy"]
+    world.github["1111-busy"] = replace(status, stack=(bottom, middle), indents=(0, 0))
+    turned(tmp_path, merged=False)
+
+    async def scenario(pilot: Pilot) -> None:
+        assert pulls_listed(pilot)[0] == ("sam/busy", "#7")
+        assert cells(pilot, 0)["divider"] == "──"
+
+    drive(scenario, size=(140, 40))
+
+
+def turned(tmp_path: Path, **settings: Any) -> None:
+    """Have settings be so before oo opens."""
+    (tmp_path / "prompts").mkdir(exist_ok=True)
+    (tmp_path / "prompts" / "settings.json").write_text(json.dumps(settings))
+
+
+@pytest.fixture
+def hub(world, monkeypatch) -> FakeStacks:
+    """The stack of three that `stacked` makes, as GitHub has it too."""
+    bottom, middle, top = stacked(world)
+    middle = replace(middle, onto="main")  # as GitHub has it once what it was on has merged
+    world.github["1111-busy"] = replace(
+        world.github["1111-busy"], pr=middle, stack=(bottom, middle, top)
+    )
+    fake = FakeStacks(
+        (5, "sam/ground", "main", "MERGED"),
+        (7, "sam/busy", "main", "OPEN"),
+        (9, "sam/idle", "sam/busy", "OPEN"),
+        stacks={50: [5, 7, 9]},
+    )
+    monkeypatch.setattr(stacks.shutil, "which", lambda name: "/usr/bin/gh")
+    monkeypatch.setattr(stacks.subprocess, "run", fake.run)
+    monkeypatch.setattr(stacks, "PAUSE", 0)
+    monkeypatch.setattr(stacks, "GRACE", 0)
+    monkeypatch.setattr(tui, "SETTLE_FOR", 0)
+    return fake
+
+
+def test_stacks_are_left_as_they_are_until_you_turn_unstacking_on(world, hub):
+    async def scenario(pilot: Pilot) -> None:
+        await asked_again(pilot)
+        assert hub.looks == 0 and hub.done == []
+        await pilot.press("comma")
+        await pilot.pause()
+        settings = pilot.app.screen
+        assert isinstance(settings, SettingsScreen)
+        assert settings.query_one("#unstack", Checkbox).value is False
+        settings.query_one("#unstack", Checkbox).value = True
+        settings.query_one("#save", Button).press()
+        await until(pilot, lambda: hub.looks, "the stacks to be looked at")
+        await settle(pilot)
+        assert "✓ Taking pull requests out of your stacks once they merge" in logged(pilot)
+        # It's only touched once it's looked the same twice.
+        assert hub.done == []
+        await asked_again(pilot)
+        await until(pilot, lambda: len(hub.done) == 2, "it to be unstacked")
+
+    drive(scenario)
+
+
+def test_what_merged_is_taken_out_of_its_stack_and_forgotten(world, hub, tmp_path):
+    turned(tmp_path, unstack=True)
+    (tmp_path / "prompts" / "stacked.json").write_text(
+        json.dumps({"pulls": {PR_URL: STACK_URL % 5}})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await asked_again(pilot)
+        await until(pilot, lambda: "Took #5" in logged(pilot), "it to be said")
+        assert hub.done == [("unstack", ()), ("create", (7, 9))]
+        assert hub.stacks == {50: [5], 101: [7, 9]}
+        line = "✓ Took #5 out of the stack on sam/busy, now it's merged #7 and #9 are still stacked"
+        assert line in logged(pilot)
+        # What was seen of it before no longer keeps it in the list's stack.
+        assert STACK_URL % 5 not in fleet(pilot).stacked.values()
+        assert not (tmp_path / "prompts" / "parted.json").exists()
+        # And it's not done again.
+        await asked_again(pilot)
+        await settle(pilot)
+        assert len(hub.done) == 2
+
+    drive(scenario)
+
+
+def test_a_stack_still_changing_is_left_until_its_settled(world, hub, tmp_path, monkeypatch):
+    turned(tmp_path, unstack=True)
+    monkeypatch.setattr(tui, "SETTLE_FOR", 3600)
+
+    async def scenario(pilot: Pilot) -> None:
+        await asked_again(pilot)
+        await asked_again(pilot)
+        await settle(pilot)
+        assert hub.looks >= 2 and hub.done == []
+
+    drive(scenario)
+
+
+def test_a_stack_taken_apart_and_not_put_back_is_put_back_when_oo_next_can(world, hub, tmp_path):
+    turned(tmp_path, unstack=True)
+    kept = tmp_path / "prompts" / "parted.json"
+    hub.fail["create"] = [SERVER] * 1000
+
+    async def breaks(pilot: Pilot) -> None:
+        await asked_again(pilot)
+        await until(pilot, lambda: "aren't stacked yet" in logged(pilot), "it to be said")
+        assert hub.stacks == {50: [5]} and json.loads(kept.read_text())["stacks"]
+
+    drive(breaks)
+    # The next oo to open puts it right, even with the setting since turned off.
+    hub.fail.clear()
+    turned(tmp_path, unstack=False)
+
+    async def mends(pilot: Pilot) -> None:
+        await until(pilot, lambda: "Stacked #7 and #9 again" in logged(pilot), "the mending")
+        assert hub.stacks == {50: [5], 101: [7, 9]} and not kept.exists()
+
+    drive(mends)
+
+
+def test_what_github_wont_stack_again_is_left_to_you_with_how(world, hub, tmp_path, monkeypatch):
+    turned(tmp_path, unstack=True)
+    monkeypatch.setattr(stacks, "ROUNDS", 2)
+    hub.fail["create"] = ["Not today"] * 1000
+
+    async def scenario(pilot: Pilot) -> None:
+        for _ in range(6):
+            await asked_again(pilot)
+            await settle(pilot)
+        assert "that's yours: run gh stack link 7 9" in logged(pilot)
+        assert not (tmp_path / "prompts" / "parted.json").exists()
+
+    drive(scenario)
+
+
+def test_a_stack_github_wont_unstack_is_only_tried_so_often(world, hub, tmp_path):
+    turned(tmp_path, unstack=True)
+    hub.fail["unstack"] = ["Unstacking not allowed"] * 1000
+
+    async def scenario(pilot: Pilot) -> None:
+        for _ in range(8):
+            await asked_again(pilot)
+            await settle(pilot)
+        assert [step for step, _ in hub.done] == ["unstack"] * tui.UNSTACK_TRIES
+        assert "oo has stopped trying" in logged(pilot)
+        assert hub.stacks == {50: [5, 7, 9]}
+
+    drive(scenario)
 
 
 def test_o_then_capital_p_opens_the_whole_stack(world):

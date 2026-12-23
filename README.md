@@ -218,6 +218,7 @@ And these don't need one:
 | `r` | Ask Ona and GitHub again right now |
 | `m` | [Write a message](#messages-under-the-list) to your agents: all of them, or the ones you choose |
 | `M` | Hide the messages your agents send each other, or show them again |
+| `h` | Hide the merged pull requests in [stacks](#stacks), or show them again |
 | `L` | Show everything oo has done since it opened, and the messages agents were sent in that time |
 | `,` | Open the [settings](#settings) |
 | `p` | Look in on [your pet](#your-pet), if you keep one |
@@ -439,6 +440,41 @@ A merged pull request stays in its stack, in purple, until the whole stack has m
 once GitHub has had the next one merge into main instead: oo keeps what it's seen stacked
 on what in `stacked.json`, until each is done with.
 
+`h` hides the merged ones, and `h` again brings them back: oo remembers which you left it
+at. Hidden, there's no sign of them in the list, under it, or in what `g` and `o` offer to
+do with the stack. A stack with one pull request left looks like no stack at all, and one
+that forked at a merged pull request looks like two. An open one is never lost by it: where
+a fork would leave one with no environment on it, what's left stays in one bracket. An
+environment whose own pull request has merged still shows it, on a row of its own, or with
+the rest of the stack if no other environment is on any of that. It's only what's shown:
+they're in the stack on GitHub all the same, and what oo does by itself goes by that.
+
+##### Unstacking what has merged
+
+GitHub keeps stacks of its own, the ones `gh stack` and its site make, and a merged pull
+request stays in its stack there too. While it does, the rest can't have their branches
+updated one at a time. A [setting](#settings), off to begin with, has oo take merged ones
+out: with three in a stack and the first merged, the other two are left stacked together,
+and with two, the other is left on its own.
+
+GitHub can't take just one out. It unstacks every pull request that hasn't merged, and
+leaves the merged ones in the old stack by themselves. So oo has it do that, and then stack
+the rest again, in the same order, as a new stack with a new number. If GitHub turns down
+the first step, nothing has changed. If the second fails, oo tries it again at once, and
+then every minute. What's to go back together is kept in `parted.json` from before the first step until
+the second is done, so an `oo ui` that's closed in between finishes the job when it's next
+opened, even with the setting since turned off. oo says so when they're left apart, and
+looks at how GitHub has them before each try, so it doesn't undo anything you've done
+yourself since. If GitHub turns it down 5 minutes running, oo leaves it to you, with the `gh stack link`
+that does it.
+
+oo only touches a stack once it's looked the same for a minute, since GitHub rebases the
+rest itself when one merges, and only if every open pull request in it is yours and none is
+in a merge queue or set to merge itself, which GitHub won't unstack. If GitHub won't
+unstack one 3 times, oo leaves it be until it's next opened. It goes by GitHub's own stacks
+alone: branches that are only built on one another have nothing there to unstack, and `h` is
+what puts their merged ones out of sight.
+
 ##### On GitHub
 
 `g` asks what to do about the environment's pull request: move to one and press `Enter`, or
@@ -596,7 +632,8 @@ group in front, says how many it moved, and sets the file aside as `groups.moved
 
 `ignored.json` beside it holds the review threads you've said to ignore, `judged.json` what
 Claude made of each bot's comment, and `manual.json` the pull requests you've left out of
-[automatic updates](#updating-a-branch).
+[automatic updates](#updating-a-branch). `parted.json` is there only while oo has pull
+requests to [stack again](#unstacking-what-has-merged).
 
 oo forgets what's in those once nothing wants it: when `oo ui` starts, and every 15 minutes
 while it's open. It asks GitHub about every thread, comment and pull request it remembers,
@@ -647,6 +684,9 @@ dropped: that's likelier you signed in somewhere else than every environment gon
   updated by merging its base in, which leaves approvals standing. On, it's rebased onto
   its base, which rewrites its commits: oo counts approvals from before as stale, and
   GitHub may dismiss them. It goes for `g` then `m` as well as for the updates oo makes itself.
+- **Take merged pull requests out of their stacks.** Off to begin with. On, once one in a
+  GitHub stack of yours has merged, oo [unstacks it](#unstacking-what-has-merged) and keeps
+  the rest stacked together.
 - **Where your tickets live.** Empty to begin with. The address of a ticket, with `{}`
   where its name goes, like `https://example.atlassian.net/browse/{}`. It's what `o` then
   `j` opens for the ticket a branch is named for. Left empty, `OO_TICKET_URL` says where,
@@ -1490,7 +1530,10 @@ pull request's checks, its latest reviews with the commit each was of, its recen
 its review threads and the latest comments under it, with when each comment was made,
 whether it's yours and whether you've reacted to it, its place in the merge queue, and whether GitHub is set to merge it itself. A pull request with more than a hundred
 check runs is asked about again for the rest. An environment's details ask once more, for
-the one pull request's checks by name and what was said in its review threads. What a bot
+the one pull request's checks by name and what was said in its review threads. With merged pull requests
+to be [unstacked](#unstacking-what-has-merged), each repository is asked once more which
+stacks yours are in, and a stack is changed with a `POST` to its `unstack` and then one to
+the repository's `stacks`. What a bot
 wrote is asked for once more, by each comment's ID, the first time it's seen, to be sorted.
 
 `oo cp` hands the copy to `scp`, using the `<id>.ona.environment` host names that
@@ -1616,6 +1659,7 @@ src/oo/
 ├── projects.py  # choosing a project and environment class for `oo new`
 ├── ona.py       # runs the ona CLI
 ├── github.py    # asks GitHub about branches through gh
+├── stacks.py    # takes what has merged out of GitHub's own stacks, keeping the rest stacked
 ├── buildkite.py # reads your Buildkite token through bk, and signs bk in on an environment
 ├── ssh.py       # copies files over ssh and scp, for `oo cp`, `oo new`, `oo gh-hosts` and `oo bk-token`
 ├── claude.py    # hands an environment to the Claude desktop app, for `oo claude`

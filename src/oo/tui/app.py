@@ -39,6 +39,7 @@ from .. import (
     prompts,
     render,
     ssh,
+    stacks,
     store,
     tmux,
     zippy,
@@ -147,6 +148,12 @@ ON, OFF, OUT = "on", "off", "out"
 # Seconds after oo updates the branch of a pull request that had the merge queue's box ticked
 # in which it ticks the box again, if the queue unticks it for the new commit.
 RETICK_FOR = 5 * 60.0
+# Seconds a stack has to look the same before oo takes what's merged out of it, and how many
+# times it tries that with each before leaving it be until oo next opens.
+SETTLE_FOR = 45.0
+UNSTACK_TRIES = 3
+# How a stack looked, and since when, on the monotonic clock.
+StackSeen = tuple[tuple[stacks.Layer, ...], float]
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Agents", "Attention", "PR attention", "Review", "Active", "CI", "Changes")
 # What the columns whose headings aren't their names are headed. The divider has what's
@@ -163,6 +170,12 @@ ARMLESS, ARMLESS_CLOSES = "│", "└"
 OWN = " ◂"
 # What joins an environment to the heading of the group it's under: all but the last, and the last.
 BRANCH, LAST = "├─ ", "└─ "
+
+
+def listed(pulls: Iterable[stacks.Layer | int]) -> str:
+    """Pull requests by number, as they're said: `#5`, `#5 and #7`, or `#5, #7 and #9`."""
+    said = [f"#{pull if isinstance(pull, int) else pull.number}" for pull in pulls]
+    return " and ".join([", ".join(said[:-1]), said[-1]] if len(said) > 1 else said)
 
 
 def ssh_command(env: Env) -> list[str]:
@@ -325,6 +338,7 @@ class FleetScreen(Screen[None]):
         Binding("M", "messages", show=False),
         Binding("y", "yours", show=False),
         Binding("w", "gists", show=False),
+        Binding("h", "merged", show=False),
         Binding("r", "reload", show=False),
         Binding("S", "shut_down", show=False),
         Binding("p", "pet", show=False),
@@ -335,6 +349,8 @@ class FleetScreen(Screen[None]):
         super().__init__()
         self.envs: list[Env] = []
         self.github: dict[str, BranchStatus] | None = None  # None until GitHub has answered
+        # That as the list shows it: without the merged ones in stacks, if they're hidden.
+        self._shows: Mapping[str, BranchStatus] = {}
         self.say = _Say(self)
         self.settings = Settings.load()
         # Read off the environments' names on Ona, each time Ona lists them.
@@ -407,6 +423,12 @@ class FleetScreen(Screen[None]):
         # The pull requests whose box you've unticked, by address, and when: such a queue
         # is a while letting go of one, and its doing so then isn't news.
         self._let_go: dict[str, float] = {}
+        # The stacks with something merged to take out of them, by repository and number,
+        # each with how it looks and since when: it's only touched once it's settled. Then
+        # how many times that has failed for each, and whether it's being seen to now.
+        self._stacks_seen: dict[tuple[stacks.Repo, int], StackSeen] = {}
+        self._stacks_failed: dict[tuple[stacks.Repo, int], int] = {}
+        self._unstacking = False
         # The comments programs have left that are with Claude to be judged just now, by ID.
         self._judging: set[str] = set()
         self._judge_warned = False
@@ -732,6 +754,15 @@ class FleetScreen(Screen[None]):
         self.query_one(Messages).gist(self.settings.gists)
         way = "as Claude sums them up" if self.settings.gists else "as they were written"
         self.toast(f"Agents' long messages to each other show {way}.")
+
+    def action_merged(self) -> None:
+        """Hide the pull requests in stacks that have merged, or show them again. It's
+        remembered. It's only what's shown: they're in their stacks all the same."""
+        self.settings = replace(self.settings, merged=not self.settings.merged)
+        self.settings.save()
+        self.draw()
+        now = "show again" if self.settings.merged else "are hidden, until you press h again"
+        self.toast(f"Merged pull requests in stacks {now}.")
 
     def action_messages(self) -> None:
         """Put the messages under the list away, or bring them back. It's remembered."""
@@ -1233,6 +1264,7 @@ class FleetScreen(Screen[None]):
         if before is not None:
             self._news(before, found, back)  # the first answer is how things stand, not news
         self._keep_up()
+        self._unstack()
         self.draw()
         self.judge(pair for _, pull in self._every(found) for pair in pull.unjudged)
         self._sweep_if_due()
@@ -1627,6 +1659,145 @@ class FleetScreen(Screen[None]):
         self.log_line(render.success_line(line, note))
         self.toast(f"{line}{', ' + note if note else ''}.", title="Pull request")
 
+    # Taking what has merged out of your stacks on GitHub, if the settings say to: see
+    # `stacks`. It's looked at each time GitHub answers.
+
+    def _unstack(self) -> None:
+        """Look for stacks to do that to, off to one side, and see to any taken apart
+        earlier that never got put back together, which is finished whatever the settings
+        say now."""
+        parted = store.load_parted()
+        if self._unstacking or not (self.settings.unstack or parted):
+            return
+        pulls: dict[stacks.Repo, dict[int, str]] = {}
+        busy: set[str] = set()
+        for env, pull in self._every() if self.settings.unstack else ():
+            if pull.open and pull.mine and (repo := github.repo_of(env.repo_url)):
+                pulls.setdefault(repo, {})[pull.number] = render.names([env])
+            if pull.in_queue and pull.url:
+                busy.add(pull.url)
+        self._unstacking = True
+        self.spawn(partial(self._unstack_all, parted, pulls, busy))
+
+    def _unstack_all(
+        self,
+        parted: list[stacks.Parted],
+        pulls: dict[stacks.Repo, dict[int, str]],
+        busy: set[str],
+    ) -> None:
+        """Do that for what's `parted`, and then the stacks `pulls` are in. Runs off to one
+        side. `pulls` has the environment each one is for, by its number."""
+        try:
+            for each in parted:
+                self._put_together(each)
+            apart = {(each.repo, each.stack) for each in store.load_parted()}
+            seen: dict[tuple[stacks.Repo, int], StackSeen] = {}
+            now = time.monotonic()
+            for repo, numbers in pulls.items():
+                try:
+                    found = stacks.look(repo, numbers)
+                except GitHubError:
+                    # It says nothing of stacks, or not just now. It's asked again next time.
+                    seen |= {k: v for k, v in self._stacks_seen.items() if k[0] == repo}
+                    continue
+                for stack in {s.number: s for _, s in found.values() if s}.values():
+                    key = (repo, stack.number)
+                    if key in apart or not stack.due(busy):
+                        continue
+                    # GitHub is a while rebasing the rest once one merges, so nothing is
+                    # done till it looks to have finished.
+                    was = self._stacks_seen.get(key)
+                    same = was is not None and was[0] == stack.layers
+                    seen[key] = was if was and same else (stack.layers, now)
+                    settled = same and now - seen[key][1] >= SETTLE_FOR
+                    if settled and self._stacks_failed.get(key, 0) < UNSTACK_TRIES:
+                        where = next(numbers[p.number] for p in stack.rest if p.number in numbers)
+                        self._part(stack, where)
+            self._stacks_seen = seen
+            self._stacks_failed = {k: v for k, v in self._stacks_failed.items() if k in seen}
+        except OSError:
+            pass  # what's to be put back couldn't be kept or read, which waits for next time
+        finally:
+            self._unstacking = False
+            self.say.doing("")
+
+    def _part(self, stack: stacks.Stack, where: str) -> None:
+        """Take what has merged out of `stack`, and say how it went. Runs off to one side."""
+        key = (stack.repo, stack.number)
+        noted: list[stacks.Parted] = []
+
+        def note(parted: stacks.Parted | None) -> None:
+            if parted is not None:
+                store.save_parted(parted)
+                noted.append(parted)
+            elif noted:
+                store.save_parted(noted.pop(), over=True)
+
+        merged, rest = listed(stack.merged), listed(stack.rest)
+        self.say.doing(f"Taking {merged} out of the stack on {where}…")
+        try:
+            stacks.part(stack, note)
+        except (GitHubError, OSError) as e:
+            tries = self._stacks_failed[key] = self._stacks_failed.get(key, 0) + 1
+            if noted:
+                said = f"Took the stack of {merged} and {rest} apart, but {rest} aren't stacked yet"
+                then = "oo will keep trying to stack them again."
+                self.on_ui(self._not_updated, f"{said}.", False, f"{e} {then}")
+            elif tries in (1, UNSTACK_TRIES):
+                last = " oo has stopped trying." if tries == UNSTACK_TRIES else ""
+                said = f"Couldn't take {merged} out of the stack on {where}."
+                self.on_ui(self._not_updated, said, True, f"{e}{last}")
+        else:
+            self.on_ui(self._unstacked, stack, where)
+
+    def _unstacked(self, stack: stacks.Stack, where: str) -> None:
+        """What has merged is out of `stack` on GitHub, so it's out of it here as well."""
+        merged = {layer.url for layer in stack.merged}
+        rest = {layer.url for layer in stack.rest}
+        tied = {up for up, down in self.stacked.items() if up in rest and down in merged}
+        for upper in tied:
+            del self.stacked[upper]
+        if tied:
+            store.save_stacked(self.stacked)
+        for url in rest:
+            # An update GitHub turned down for its being stacked on them is worth another go.
+            self._updated.pop(url, None)
+            self._tries.pop(url, None)
+        verb = "it's merged" if len(merged) == 1 else "they've merged"
+        said = f"Took {listed(stack.merged)} out of the stack on {where}, now {verb}"
+        if len(rest) > 1:
+            then = f"{listed(stack.rest)} are still stacked"
+        else:
+            then = f"{listed(stack.rest)} is on its own"
+        self.log_line(render.success_line(said, then))
+        self.toast(f"{said}: {then}.", title="Pull request")
+        self._sync_github(at_once=True)
+
+    def _put_together(self, parted: stacks.Parted) -> None:
+        """Stack again what was taken out of a stack and wasn't then, when something went
+        wrong. Runs off to one side."""
+        if (datetime.now(UTC) - parted.at).total_seconds() < stacks.GRACE:
+            return  # it's only just been tried, or another oo is on it
+        rest = listed(parted.pulls)
+        self.say.doing(f"Stacking {rest} again…")
+        try:
+            ended = stacks.put_back(parted)
+        except GitHubError as e:
+            refused = parted.refused + isinstance(e, stacks.Refused)
+            if refused < stacks.ROUNDS:
+                store.save_parted(replace(parted, at=datetime.now(UTC), refused=refused))
+                return
+            store.save_parted(parted, over=True)
+            command = f"gh stack link {' '.join(str(n) for n in parted.pulls)}"
+            said = f"Couldn't stack {rest} again, so that's yours: run {command}."
+            self.on_ui(self._not_updated, said, False, str(e))
+            return
+        store.save_parted(parted, over=True)
+        if ended == stacks.TOGETHER:
+            line = render.success_line(f"Stacked {rest} again on GitHub", "after it failed before")
+            self.on_ui(self.log_line, line)
+            self.on_ui(partial(self._sync_github, at_once=True))
+
     def _put_back(self) -> set[str]:
         """Tick the merge queue's box again on each pull request that had it ticked when oo
         updated its branch, and has had it unticked since. Gives the ones it's doing that
@@ -1762,8 +1933,9 @@ class FleetScreen(Screen[None]):
         self.app.push_screen(GitHubScreen(what, aims=aims, at=at, whole=whole), chosen)
 
     def _stack(self, env: Env) -> list[PullRequest]:
-        """`env`'s pull request and the rest of its stack, bottom first, or just its own."""
-        status = self._status(env)
+        """`env`'s pull request and the rest of its stack, bottom first, or just its own:
+        what the list shows of it, since it's for what you do to what you see there."""
+        status = self._shown_status(env)
         if status is not None and status.stack:
             return list(status.stack)
         return [status.pr] if status is not None and status.pr is not None else []
@@ -2204,8 +2376,16 @@ class FleetScreen(Screen[None]):
     def _status(self, env: Env) -> BranchStatus | None:
         return (self.github or {}).get(env.id)
 
+    def _shown_status(self, env: Env) -> BranchStatus | None:
+        """How `env`'s branch stands as the list shows it, which may be with no sign of the
+        merged ones in its stack. What oo does of its own accord goes by `_status`."""
+        return self._shows.get(env.id)
+
     def draw(self) -> None:
         """Bring the table in line with what we know, keeping the cursor on what it was on."""
+        self._shows = self.github or {}
+        if not self.settings.merged:
+            self._shows = github.without_merged(self._shows, self.stacked)
         table = self.query_one(EnvTable)
         now = datetime.now(UTC)
         sections = self.groups.sections(self.envs)
@@ -2386,7 +2566,7 @@ class FleetScreen(Screen[None]):
         blocks: list[tuple[list[Env], list[PullRequest | None], tuple[int, ...]]] = []
         at: dict[tuple[str, ...], int] = {}
         for env in members:
-            status = self._status(env)
+            status = self._shown_status(env)
             if status is None or not status.stack:
                 blocks.append(([env], [status.pr if status else None], ()))
                 continue
@@ -2581,6 +2761,7 @@ class FleetScreen(Screen[None]):
             listed = ", ".join(env.changes[:4]) + (f" and {more} more" if more > 0 else "")
             lines.append(Text(f"Uncommitted: {listed}", style=render.FAINT))
         pull = status.pr if status else None
+        status = self._shown_status(env)
         if status is not None and status.stack:
             # Each in the stack gets a line, bottom first, with the one its branch is on in bold.
             ours = self._address(env, pull) if pull else ""
@@ -3112,6 +3293,12 @@ class FleetScreen(Screen[None]):
                 self._keep_up()
             elif was.auto_update and not settings.auto_update:
                 self.log_line(render.success_line("No longer updating branches of its own accord"))
+            if settings.unstack and not was.unstack:
+                said = "Taking pull requests out of your stacks once they merge"
+                self.log_line(render.success_line(said))
+                self._unstack()
+            elif was.unstack and not settings.unstack:
+                self.log_line(render.success_line("No longer changing your stacks as they merge"))
             if settings.keep_bk == was.keep_bk:
                 return
             if settings.keep_bk:

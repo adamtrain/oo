@@ -513,6 +513,21 @@ class SettingsScreen(ModalScreen[Settings | None]):
                     classes="hint",
                     markup=False,
                 )
+                yield Checkbox(
+                    "Take merged pull requests out of their stacks",
+                    value=self.settings.unstack,
+                    id="unstack",
+                    compact=True,
+                )
+                yield Static(
+                    "On, once one in a GitHub stack of yours has merged, oo has GitHub unstack "
+                    "it and keeps the rest stacked together. GitHub can only do that by taking "
+                    "the stack apart, so oo makes a new one of the rest, and keeps at it if "
+                    "that fails. It waits while any are in a merge queue or set to auto-merge, "
+                    "and leaves a stack with anyone else's open pull requests in it alone.",
+                    classes="hint",
+                    markup=False,
+                )
                 yield Label("Where your tickets live")
                 yield Input(
                     self.settings.ticket_url,
@@ -616,6 +631,8 @@ class SettingsScreen(ModalScreen[Settings | None]):
                 zippy=where,
                 messages=self.settings.messages,  # m's to turn, in the list
                 gists=self.settings.gists,  # and w's
+                merged=self.settings.merged,  # and h's
+                unstack=self.query_one("#unstack", Checkbox).value,
                 pet=self.query_one("#pet", Checkbox).value,
             )
         )

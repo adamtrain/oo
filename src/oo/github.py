@@ -8,7 +8,7 @@ import shutil
 import subprocess
 from collections.abc import Collection, Iterable, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any
 
@@ -725,7 +725,7 @@ class BranchStatus:
         return pull.ready and not self.holding(pull)
 
 
-def _repo(url: str) -> tuple[str, str] | None:
+def repo_of(url: str) -> tuple[str, str] | None:
     match = REPO_URL.match(url)
     return (match[1], match[2]) if match else None
 
@@ -928,6 +928,11 @@ def _stacks(
     stacked on the same one, the newer comes straight after it, set in further, and the
     older follows once that's done with. A stack with nothing in it open is left out too.
     """
+    return _ordered(pulls, _under(pulls, stacked))
+
+
+def _under(pulls: Mapping[int, PullRequest], stacked: Mapping[str, str]) -> dict[int, PullRequest]:
+    """What each of `pulls` is stacked on, by number, as `_stacks` has it."""
     by_branch: dict[str, PullRequest] = {}
     for pull in sorted(pulls.values(), key=lambda p: (p.open, p.number)):
         if pull.branch:
@@ -938,6 +943,13 @@ def _stacks(
         below = by_branch.get(pull.onto) or by_url.get(stacked.get(pull.url, ""))
         if below is not None and below.number != pull.number:
             under[pull.number] = below
+    return under
+
+
+def _ordered(
+    pulls: Mapping[int, PullRequest], under: Mapping[int, PullRequest]
+) -> dict[int, tuple[tuple[PullRequest, ...], tuple[int, ...]]]:
+    """The stack each of `pulls` is in, as `_stacks` has it, going by what's `under` each."""
     on: dict[int, list[PullRequest]] = {}
     for n, below in under.items():
         on.setdefault(below.number, []).append(pulls[n])
@@ -957,6 +969,82 @@ def _stacks(
             for p, _ in order:
                 stacks[p.number] = stack
     return stacks
+
+
+def without_merged(
+    statuses: Mapping[str, BranchStatus], stacked: Mapping[str, str]
+) -> dict[str, BranchStatus]:
+    """`statuses` as if no pull request in a stack had ever been there once it's merged:
+    for showing, and no more than that, since GitHub still has them in the stack.
+
+    What's left of a stack is one still, or more than one where it forked at one that's
+    merged. One left on its own is in no stack at all, and nor is an environment's own
+    that's merged: that's still its pull request. `stacked` is as `lookup` has it.
+
+    No open one is lost by it. If any would be in no stack of an environment's, what's left
+    is kept together, with each set in as far as it was. If no environment is on any of
+    what's left, that's with the merged one of an environment that's on the stack.
+    """
+
+    def key(status: BranchStatus) -> tuple[tuple[str, int], ...]:
+        return tuple((pull.url, pull.number) for pull in status.stack)
+
+    own: dict[tuple[tuple[str, int], ...], set[int]] = {}
+    for status in statuses.values():
+        if status.stack and status.pr is not None:
+            own.setdefault(key(status), set()).add(status.pr.number)
+    left: dict[tuple[tuple[str, int], ...], dict[int, Any]] = {}
+    shown = {}
+    for id, status in statuses.items():
+        if status.stack and status.pr is not None:
+            if (which := key(status)) not in left:
+                left[which] = _left(status.stack, status.indents, own[which], stacked)
+            stack, indents = left[which].get(status.pr.number, ((), ()))
+            status = replace(status, stack=stack, indents=indents)
+        shown[id] = status
+    return shown
+
+
+def _left(
+    stack: tuple[PullRequest, ...],
+    indents: tuple[int, ...],
+    own: set[int],
+    stacked: Mapping[str, str],
+) -> dict[int, tuple[tuple[PullRequest, ...], tuple[int, ...]]]:
+    """The stacks `stack` comes to without its merged ones, by the number of each in them.
+    `own` is the numbers of the ones that are environments' own: see `without_merged`."""
+    pulls = {pull.number: pull for pull in stack}
+    under = _under(pulls, stacked)
+
+    def down(n: int) -> list[int]:
+        """What's under one, nearest first, all the way down."""
+        found: list[int] = []
+        while (below := under.get(n)) is not None and below.number not in (*found, n):
+            found.append(n := below.number)
+        return found
+
+    def only(kept: set[int]) -> dict[int, tuple[tuple[PullRequest, ...], tuple[int, ...]]]:
+        """The stacks of the `kept` ones, each on the nearest under it that's kept too."""
+        nearest = {n: next((b for b in down(n) if b in kept), None) for n in kept}
+        return _ordered(
+            {n: pulls[n] for n in kept},
+            {n: pulls[below] for n, below in nearest.items() if below is not None},
+        )
+
+    kept = {n for n, pull in pulls.items() if pull.state != "merged"}
+    found = only(kept)
+    reached = own & kept
+    reached |= {pull.number for n in reached for pull in found.get(n, ((), ()))[0]}
+    if kept <= reached:
+        return found
+    if not own & kept:
+        kept |= own & pulls.keys()
+    left = [
+        (pull, indent) for pull, indent in zip(stack, indents, strict=True) if pull.number in kept
+    ]
+    least = min(indent for _, indent in left)
+    whole = (tuple(pull for pull, _ in left), tuple(indent - least for _, indent in left))
+    return dict.fromkeys(kept, whole)
 
 
 def _climb(
@@ -1077,7 +1165,7 @@ def lookup(
         raise NoGh("gh isn't installed.")
     by_repo: dict[tuple[str, str], list[Env]] = {}
     for env in envs:
-        if env.branch and env.branch != "main" and (repo := _repo(env.repo_url)):
+        if env.branch and env.branch != "main" and (repo := repo_of(env.repo_url)):
             by_repo.setdefault(repo, []).append(env)
     statuses: dict[str, BranchStatus] = {}
     with ThreadPoolExecutor() as pool:
@@ -1259,7 +1347,7 @@ def detail(
     """One pull request's checks and review threads. Raises GitHubError if GitHub won't say."""
     if not shutil.which("gh"):
         raise NoGh("gh isn't installed.")
-    repo = _repo(repo_url)
+    repo = repo_of(repo_url)
     if repo is None:
         raise GitHubError("That repository isn't on GitHub.")
     data, problem = _gh(DETAIL, owner=repo[0], name=repo[1], number=number)

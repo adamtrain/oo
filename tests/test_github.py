@@ -59,7 +59,7 @@ def test_changes_are_requested_until_whoever_asked_is_asked_to_review_again(revi
     ],
 )
 def test_repo_from_clone_url(url, expected):
-    assert github._repo(url) == expected
+    assert github.repo_of(url) == expected
 
 
 class FakeGh:
@@ -1238,3 +1238,59 @@ def test_instances_on_one_stack_each_have_all_of_it(repo):
     found = github.lookup([widgets("a", "e0"), widgets("c", "e1")], stacked={})
     assert numbers(found["e0"]) == numbers(found["e1"]) == [1, 2, 3]
     assert [found[e].pr for e in ("e0", "e1")] == [found["e0"].stack[0], found["e0"].stack[2]]
+
+
+def hidden(repo, *branches: str, stacked: dict[int, int] | None = None, pulls=()):
+    """What `without_merged` makes of environments on `branches` of a repository."""
+    repo(*pulls)
+    url = "https://github.com/acme/widgets/pull/%d"
+    seen = {url % upper: url % lower for upper, lower in (stacked or {}).items()}
+    found = github.lookup([widgets(b, b) for b in branches], stacked=seen)
+    return found, github.without_merged(found, seen)
+
+
+def test_hiding_what_merged_leaves_the_rest_of_the_stack(repo):
+    pulls = [(1, "a", "main", "MERGED"), (2, "b", "main", "OPEN"), (3, "c", "b", "OPEN")]
+    before, shown = hidden(repo, "c", stacked={2: 1}, pulls=pulls)
+    assert numbers(before["c"]) == [1, 2, 3]  # which is as it was
+    assert numbers(shown["c"]) == [2, 3] and shown["c"].indents == (0, 0)
+
+
+def test_one_left_once_the_merged_are_hidden_is_on_no_stack(repo):
+    pulls = [(1, "a", "main", "MERGED"), (2, "b", "main", "OPEN")]
+    _, shown = hidden(repo, "b", stacked={2: 1}, pulls=pulls)
+    assert shown["b"].stack == () and shown["b"].pr.number == 2
+
+
+def test_one_merged_into_the_middle_leaves_the_rest_joined_across_it(repo):
+    pulls = [(1, "a", "main", "OPEN"), (2, "b", "a", "MERGED"), (3, "c", "b", "OPEN")]
+    _, shown = hidden(repo, "c", pulls=pulls)
+    assert numbers(shown["c"]) == [1, 3]
+
+
+def test_a_fork_at_a_merged_one_is_two_stacks_once_its_hidden(repo):
+    pulls = [
+        (1, "a", "main", "MERGED"),
+        (2, "b", "a", "OPEN"),
+        (3, "c", "b", "OPEN"),
+        (4, "fork", "a", "OPEN"),
+    ]
+    _, shown = hidden(repo, "c", "fork", pulls=pulls)
+    assert numbers(shown["c"]) == [2, 3] and shown["fork"].stack == ()
+    # An open one that no environment is on would be lost by that, so they stay together.
+    _, shown = hidden(repo, "c", pulls=pulls)
+    assert numbers(shown["c"]) == [4, 2, 3] and shown["c"].indents == (1, 0, 0)
+
+
+def test_an_environments_own_merged_one_only_stays_with_a_stack_that_needs_it(repo):
+    pulls = [
+        (1, "a", "main", "MERGED"),
+        (2, "b", "a", "MERGED"),
+        (3, "c", "b", "OPEN"),
+        (4, "d", "c", "OPEN"),
+    ]
+    _, shown = hidden(repo, "b", "d", pulls=pulls)
+    assert shown["b"].stack == () and shown["b"].pr.number == 2
+    assert numbers(shown["d"]) == [3, 4]
+    _, shown = hidden(repo, "b", pulls=pulls)
+    assert numbers(shown["b"]) == [2, 3, 4]

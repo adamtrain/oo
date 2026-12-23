@@ -11,6 +11,7 @@ from conftest import raw_env
 
 from oo import pet, store, tmux
 from oo.envs import Env
+from oo.stacks import Parted
 from oo.store import Groups, Settings
 
 
@@ -39,6 +40,8 @@ def test_keeping_bk_signed_in_is_off_until_you_turn_it_on(folder):
         "messages": True,
         "gists": True,
         "zippy": "",
+        "merged": True,
+        "unstack": False,
         "pet": False,
         "auto_update": False,
         "update_method": "merge",
@@ -68,6 +71,32 @@ def test_a_pet_is_kept_only_once_you_say_so_and_goes_when_you_stop(folder):
     store.save_pet(None)
     assert not (folder / "pet.json").exists()
     store.save_pet(None)  # one that isn't there is none the worse
+
+
+def test_merged_ones_show_in_stacks_and_stay_in_them_until_you_say_otherwise(folder):
+    assert (Settings.load().merged, Settings.load().unstack) == (True, False)
+    Settings(merged=False, unstack=True).save()
+    assert (Settings.load().merged, Settings.load().unstack) == (False, True)
+
+
+def test_what_is_to_be_stacked_again_is_kept_until_it_is(folder):
+    at = datetime(2026, 12, 1, tzinfo=UTC)
+    one = Parted(("acme", "widgets"), 50, (2, 3), at)
+    other = Parted(("acme", "gadgets"), 50, (7, 8, 9), at, refused=2)
+    assert store.load_parted() == []
+    store.save_parted(one, over=True)  # one that isn't there is none the worse
+    assert not folder.exists()
+    store.save_parted(one)
+    store.save_parted(other)
+    assert store.load_parted() == [one, other]
+    store.save_parted(replace(one, refused=1))
+    assert store.load_parted() == [other, replace(one, refused=1)]
+    store.save_parted(one, over=True)
+    assert store.load_parted() == [other]
+    store.save_parted(other, over=True)
+    assert not (folder / "parted.json").exists()
+    (folder / "parted.json").write_text('{"stacks": [{"repo": "x"}, 3]}')
+    assert store.load_parted() == []
 
 
 def test_unresolved_threads_flag_whats_new_to_you_until_you_choose_otherwise(folder):

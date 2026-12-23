@@ -21,6 +21,7 @@ from typing import Any
 from . import attention, pet, prompts, tmux
 from .envs import Env, by_branch, clean_group
 from .github import MERGE, REBASE
+from .stacks import Parted
 
 SETTINGS = "settings.json"
 GROUPS = "groups.json"  # where an earlier oo kept your groups
@@ -29,6 +30,7 @@ IGNORED = "ignored.json"
 JUDGED = "judged.json"
 MANUAL = "manual.json"
 STACKED = "stacked.json"
+PARTED = "parted.json"
 GISTS = "gists.json"
 RAN = "ran.json"
 ASLEEP = "asleep.json"
@@ -129,6 +131,11 @@ class Settings:
     # Whether what agents send each other that's long shows as Claude puts it in a line or
     # two, rather than as it was written. w turns it.
     gists: bool = True
+    # Whether the pull requests in a stack that have merged show in oo ui's list. h turns it.
+    merged: bool = True
+    # Whether oo ui has GitHub take the merged ones out of a stack of yours, leaving the
+    # rest stacked: see `stacks`. It changes your stacks unasked, so it's yours to turn on.
+    unstack: bool = False
     # Whether oo ui keeps a pet in the corner of its list, that lives on the pull requests
     # you merge.
     pet: bool = False
@@ -161,6 +168,8 @@ class Settings:
             zippy=zippy.strip().rstrip("/") if isinstance(zippy, str) else "",
             messages=kept.get("messages") is not False,
             gists=kept.get("gists") is not False,
+            merged=kept.get("merged") is not False,
+            unstack=kept.get("unstack") is True,
             pet=kept.get("pet") is True,
         )
 
@@ -173,6 +182,8 @@ class Settings:
         rest["messages"] = self.messages
         rest["gists"] = self.gists
         rest["zippy"] = self.zippy
+        rest["merged"] = self.merged
+        rest["unstack"] = self.unstack
         rest["pet"] = self.pet
         _write(SETTINGS, {**kept, **checks, **rest, **updates})
 
@@ -323,6 +334,35 @@ def load_stacked() -> dict[str, str]:
 
 def save_stacked(stacked: dict[str, str]) -> None:
     _write(STACKED, {"pulls": dict(sorted(stacked.items()))})
+
+
+def load_parted() -> list[Parted]:
+    """The pull requests oo has taken out of a stack and still has to stack again."""
+    found = []
+    kept = _read(PARTED).get("stacks")
+    for each in kept if isinstance(kept, list) else ():
+        try:
+            owner, name = each["repo"]
+            pulls = tuple(int(n) for n in each["pulls"])
+            at = datetime.fromisoformat(each["at"]).astimezone(UTC)
+            refused = int(each.get("refused", 0))
+            found.append(Parted((str(owner), str(name)), int(each["stack"]), pulls, at, refused))
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return found
+
+
+def save_parted(parted: Parted, over: bool = False) -> None:
+    """Keep that some pull requests are to be stacked again, or once it's `over`, forget it.
+    The rest are left as they are on disk: another oo's could be among them. With none left
+    the file goes."""
+    which = (parted.repo, parted.stack)
+    kept = [each for each in load_parted() if (each.repo, each.stack) != which]
+    kept += [] if over else [parted]
+    if kept:
+        _write(PARTED, {"stacks": [{**asdict(each), "at": each.at.isoformat()} for each in kept]})
+    elif (prompts.folder() / PARTED).exists():
+        _remove(PARTED)
 
 
 # How something run in the background stands: still at it, finished, ended badly, or cut
