@@ -154,6 +154,9 @@ SETTLE_FOR = 45.0
 UNSTACK_TRIES = 3
 # How a stack looked, and since when, on the monotonic clock.
 StackSeen = tuple[tuple[stacks.Layer, ...], float]
+# Two pull requests oo remembers as stacked: the upper's address, then the number of the one
+# that's open and of the one that's merged.
+Tie = tuple[str, int, int]
 # The columns a narrow pane does without, in the order they go.
 SPARE = ("Agents", "Attention", "PR attention", "Review", "Active", "CI", "Changes")
 # What the columns whose headings aren't their names are headed. The divider has what's
@@ -1676,30 +1679,59 @@ class FleetScreen(Screen[None]):
                 pulls.setdefault(repo, {})[pull.number] = render.names([env])
             if pull.in_queue and pull.url:
                 busy.add(pull.url)
+        ties = self._ties() if self.settings.unstack else {}
         self._unstacking = True
-        self.spawn(partial(self._unstack_all, parted, pulls, busy))
+        self.spawn(partial(self._unstack_all, parted, pulls, busy, ties))
+
+    def _ties(self) -> dict[stacks.Repo, list[Tie]]:
+        """What only oo's memory still has stacked: an open pull request and a merged one,
+        where the upper isn't to be merged into the lower's branch any more."""
+        known = {
+            pull.url: (repo, pull)
+            for env, pull in self._every()
+            if pull.url and (repo := github.repo_of(env.repo_url))
+        }
+        ties: dict[stacks.Repo, list[Tie]] = {}
+        for up, down in self.stacked.items():
+            if up not in known or down not in known:
+                continue
+            (repo, upper), (_, lower) = known[up], known[down]
+            still, merged = (upper, lower) if upper.open else (lower, upper)
+            if upper.onto == lower.branch or not still.open or merged.state != "merged":
+                continue
+            ties.setdefault(repo, []).append((up, still.number, merged.number))
+        return ties
 
     def _unstack_all(
         self,
         parted: list[stacks.Parted],
         pulls: dict[stacks.Repo, dict[int, str]],
         busy: set[str],
+        ties: dict[stacks.Repo, list[Tie]],
     ) -> None:
-        """Do that for what's `parted`, and then the stacks `pulls` are in. Runs off to one
-        side. `pulls` has the environment each one is for, by its number."""
+        """Do that for what's `parted`, and then the stacks `pulls` are in, and forget those
+        of `ties` that GitHub doesn't have stacked. Runs off to one side. `pulls` has the
+        environment each one is for, by its number."""
         try:
             for each in parted:
                 self._put_together(each)
             apart = {(each.repo, each.stack) for each in store.load_parted()}
             seen: dict[tuple[stacks.Repo, int], StackSeen] = {}
             now = time.monotonic()
-            for repo, numbers in pulls.items():
+            loose: dict[str, tuple[int, int]] = {}
+            for repo in pulls.keys() | ties.keys():
+                numbers = pulls.get(repo, {})
+                tied = ties.get(repo, [])
                 try:
-                    found = stacks.look(repo, numbers)
+                    found = stacks.look(repo, {*numbers, *(still for _, still, _ in tied)})
                 except GitHubError:
                     # It says nothing of stacks, or not just now. It's asked again next time.
                     seen |= {k: v for k, v in self._stacks_seen.items() if k[0] == repo}
                     continue
+                for up, still, merged in tied:
+                    home = found[still][1]
+                    if home is None or (home.whole and merged not in home.numbers):
+                        loose[up] = (still, merged)
                 for stack in {s.number: s for _, s in found.values() if s}.values():
                     key = (repo, stack.number)
                     if key in apart or not stack.due(busy):
@@ -1715,11 +1747,27 @@ class FleetScreen(Screen[None]):
                         self._part(stack, where)
             self._stacks_seen = seen
             self._stacks_failed = {k: v for k, v in self._stacks_failed.items() if k in seen}
+            if loose:
+                self.on_ui(self._untie, loose)
         except OSError:
             pass  # what's to be put back couldn't be kept or read, which waits for next time
         finally:
             self._unstacking = False
             self.say.doing("")
+
+    def _untie(self, loose: dict[str, tuple[int, int]]) -> None:
+        """Forget what oo has seen stacked and GitHub no longer has so, since one of the two
+        merged: it was unstacked somewhere else, or was only ever stacked by its branch.
+        `loose` has the open one and the merged one, by the address of the upper."""
+        gone = {up: pair for up, pair in loose.items() if self.stacked.pop(up, None)}
+        if not gone:
+            return
+        store.save_stacked(self.stacked)
+        still = listed(sorted({still for still, _ in gone.values()}))
+        merged = listed(sorted({merged for _, merged in gone.values()}))
+        said = f"No longer showing {still} stacked with {merged}"
+        self.log_line(render.success_line(said, "merged, and not stacked on GitHub"))
+        self._sync_github(at_once=True)
 
     def _part(self, stack: stacks.Stack, where: str) -> None:
         """Take what has merged out of `stack`, and say how it went. Runs off to one side."""

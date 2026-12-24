@@ -471,9 +471,13 @@ that does it.
 oo only touches a stack once it's looked the same for a minute, since GitHub rebases the
 rest itself when one merges, and only if every open pull request in it is yours and none is
 in a merge queue or set to merge itself, which GitHub won't unstack. If GitHub won't
-unstack one 3 times, oo leaves it be until it's next opened. It goes by GitHub's own stacks
-alone: branches that are only built on one another have nothing there to unstack, and `h` is
-what puts their merged ones out of sight.
+unstack one 3 times, oo leaves it be until it's next opened.
+
+With the setting on, the list goes by GitHub's stacks too. Once a merged pull request isn't
+in a stack there with the open ones, because you unstacked it yourself, say, or they were
+only ever built on one another's branches, oo forgets it was stacked with them and it goes from
+the list. An open one that was only listed for being stacked with it goes as well, if
+no environment is on it.
 
 ##### On GitHub
 

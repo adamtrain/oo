@@ -5289,6 +5289,61 @@ def test_what_merged_is_taken_out_of_its_stack_and_forgotten(world, hub, tmp_pat
     drive(scenario)
 
 
+def test_what_was_unstacked_somewhere_else_is_forgotten_too(world, hub, tmp_path):
+    turned(tmp_path, unstack=True)
+    hub.stacks = {50: [5], 60: [7, 9]}
+    kept = tmp_path / "prompts" / "stacked.json"
+    kept.write_text(json.dumps({"pulls": {PR_URL: STACK_URL % 5}}))
+
+    async def scenario(pilot: Pilot) -> None:
+        await until(pilot, lambda: "No longer showing #7 stacked with #5" in logged(pilot), "it")
+        assert STACK_URL % 5 not in json.loads(kept.read_text())["pulls"].values()
+        await asked_again(pilot)
+        await settle(pilot)
+        assert logged(pilot).count("No longer showing") == 1
+        assert hub.done == []  # there was nothing to do on GitHub
+
+    drive(scenario)
+
+
+@pytest.mark.parametrize("unstack", [True, False])
+def test_what_github_still_has_stacked_is_remembered(world, hub, tmp_path, monkeypatch, unstack):
+    """And so is anything at all, with the setting off."""
+    turned(tmp_path, unstack=unstack)
+    monkeypatch.setattr(tui, "SETTLE_FOR", 3600)
+    if not unstack:
+        hub.stacks = {}
+    (tmp_path / "prompts" / "stacked.json").write_text(
+        json.dumps({"pulls": {PR_URL: STACK_URL % 5}})
+    )
+
+    async def scenario(pilot: Pilot) -> None:
+        await asked_again(pilot)
+        await settle(pilot)
+        assert fleet(pilot).stacked[PR_URL] == STACK_URL % 5
+
+    drive(scenario)
+
+
+def test_one_that_merged_on_top_of_an_open_one_is_forgotten_too(world, hub, tmp_path):
+    turned(tmp_path, unstack=True)
+    status = world.github["1111-busy"]
+    bottom, middle, top = status.stack
+    top = replace(top, state="merged", onto="main")
+    world.github["1111-busy"] = replace(status, stack=(bottom, middle, top))
+    hub.pulls[9] |= {"state": "MERGED", "onto": "main"}
+    hub.stacks = {}
+    kept = tmp_path / "prompts" / "stacked.json"
+    kept.write_text(json.dumps({"pulls": {PR_URL: STACK_URL % 5, top.url: PR_URL}}))
+
+    async def scenario(pilot: Pilot) -> None:
+        said = "No longer showing #7 stacked with #5 and #9"
+        await until(pilot, lambda: said in logged(pilot), "it to be said")
+        assert json.loads(kept.read_text())["pulls"] == {}
+
+    drive(scenario)
+
+
 def test_a_stack_still_changing_is_left_until_its_settled(world, hub, tmp_path, monkeypatch):
     turned(tmp_path, unstack=True)
     monkeypatch.setattr(tui, "SETTLE_FOR", 3600)

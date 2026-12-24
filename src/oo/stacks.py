@@ -60,6 +60,10 @@ class Stack:
     whole: bool = True  # whether those are all of it: GitHub only lists so many at once
 
     @property
+    def numbers(self) -> set[int]:
+        return {layer.number for layer in self.layers}
+
+    @property
     def merged(self) -> tuple[Layer, ...]:
         return tuple(layer for layer in self.layers if layer.state == "merged")
 
